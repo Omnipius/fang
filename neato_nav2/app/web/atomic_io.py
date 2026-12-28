@@ -125,7 +125,11 @@ def _backup_existing(dst_a: str) -> str:
     try:
         os.link(dst_a, bak_a)
     except OSError:
-        _copy_backup_fsync(dst_a, bak_a)
+        try:
+            _copy_backup_fsync(dst_a, bak_a)
+        except OSError:
+            rm_quiet(bak_a)
+            raise
     return bak_a
 
 

@@ -365,12 +365,18 @@ def _restore_dshape_laser_offsets(out: dict, raw) -> None:
     _restore_offset_if_unset(out, raw, "laser_y_offset", "NEATO_LASER_Y_OFFSET", -0.0007)
 
 
+def _round_radius_from_raw(out: dict, raw) -> float:
+    if isinstance(raw, dict) and "chassis_radius_m" not in raw and "d_half_w" in raw:
+        return float(out["d_half_w"])
+    return float(out["chassis_radius_m"])
+
+
 def sync_derived_turret_dims(out: dict, raw=None) -> dict:
     from chassis_geom import normalize_chassis_shape, normalize_wall_sensor
     out["chassis_shape"] = normalize_chassis_shape(out)
     out["wall_sensor"] = normalize_wall_sensor(out)
     if out["chassis_shape"] == "round":
-        r = float(out["chassis_radius_m"])
+        r = _round_radius_from_raw(out, raw)
         out["d_front_x"] = out["d_half_w"] = out["d_rear_r"] = out["corner_r"] = r
         zero_unset_round_laser_offsets(out, raw)
     else:
@@ -392,11 +398,22 @@ def _bounded_env_float(env_name: str, default: float, lo: float, hi: float) -> f
     return max(lo, min(hi, val)) if math.isfinite(val) else default
 
 
+def require_wheel_positions(mot: dict, step: int) -> tuple:
+    raw_l, raw_r = mot.get("LeftWheel_PositionInMM"), mot.get("RightWheel_PositionInMM")
+    if raw_l is None or raw_r is None: raise RuntimeError(f"Missing wheel encoder readings at spin step {step}")
+    try: return int(raw_l), int(raw_r)
+    except (TypeError, ValueError) as exc: raise RuntimeError(f"Invalid wheel encoder readings at spin step {step}") from exc
+def _finite_float_or(val, default: float) -> float:
+    try: fv = float(val)
+    except (TypeError, ValueError): return default
+    return fv if math.isfinite(fv) else default
+
+
 def _clamp_lds_mm_from_tuning(t: dict):
     if "lds_min_range_m" not in t and "lds_max_range_m" not in t:
         return None
-    r_min = max(0.05, min(1.0, float(t.get("lds_min_range_m", 0.14))))
-    r_max = max(max(1.0, r_min + 0.5), min(30.0, float(t.get("lds_max_range_m", 5.0))))
+    r_min = max(0.05, min(1.0, _finite_float_or(t.get("lds_min_range_m", 0.14), 0.14)))
+    r_max = max(max(1.0, r_min + 0.5), min(30.0, _finite_float_or(t.get("lds_max_range_m", 5.0), 5.0)))
     return int(round(r_min * 1000.0)), int(round(r_max * 1000.0))
 
 

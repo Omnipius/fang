@@ -24,6 +24,8 @@ def _err_resp(exc: Exception):
         return web.json_response({"success": False, "message": str(exc)}, status=404)
     if isinstance(exc, RuntimeError):
         return web.json_response({"success": False, "message": str(exc)}, status=409)
+    if isinstance(exc, OSError):
+        return web.json_response({"success": False, "message": str(exc)}, status=500)
     return web.json_response({"success": False, "message": str(exc)}, status=400)
 
 
@@ -169,7 +171,8 @@ def calib_reset_locked(mgr, mission, calibrator) -> dict:
 
 
 async def _h_robots_list(_mgr, _request):
-    return web.json_response(await run_bg(list_robots))
+    try: return web.json_response(await run_bg(list_robots))
+    except (OSError, RuntimeError) as exc: return _err_resp(exc)
 
 
 async def _h_robots_create(_mgr, request):
@@ -179,7 +182,7 @@ async def _h_robots_create(_mgr, request):
     try:
         robot = await run_bg(create_robot, body)
         return web.json_response({"success": True, "robot": robot, **(await run_bg(list_robots))})
-    except (ValueError, TypeError, KeyError, RuntimeError) as exc:
+    except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
         return _err_resp(exc)
 
 
@@ -220,7 +223,7 @@ async def _h_robots_update(mgr, mission, calibrator, request):
     try:
         robot, listing = await run_bg(_update_robot_locked, mgr, mission, calibrator, rid, body)
         return web.json_response({"success": True, "robot": robot, **listing})
-    except (ValueError, TypeError, KeyError, RuntimeError) as exc:
+    except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
         return _err_resp(exc)
 
 
@@ -240,7 +243,7 @@ async def _h_robots_delete(mgr, mission, request):
     try:
         res = await run_bg(_delete_robot_locked, mgr, mission, request.match_info["id"])
         return web.json_response({"success": True, **res, **(await run_bg(list_robots))})
-    except (ValueError, TypeError, KeyError, RuntimeError) as exc:
+    except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
         return _err_resp(exc)
 
 
@@ -340,13 +343,14 @@ async def _h_robots_activate(mgr, mission, calibrator, request):
         switch_floor = _parse_switch_floor(body)
         robot = await run_bg(_activate_robot_locked, mgr, mission, calibrator, request.match_info["id"], switch_floor)
         return web.json_response({"success": True, "robot": robot, **(await run_bg(list_robots))})
-    except (ValueError, TypeError, KeyError, RuntimeError) as exc:
+    except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
         return _err_resp(exc)
 
 
 async def _h_tuning_get(_mgr, request):
     rid = request.match_info["id"]
-    listing = await run_bg(list_robots)
+    try: listing = await run_bg(list_robots)
+    except (OSError, RuntimeError) as exc: return _err_resp(exc)
     robot = next((r for r in listing["robots"] if r.get("id") == rid), None)
     if robot is None:
         return web.json_response({"success": False, "message": f"Robot '{rid}' not found"}, status=404)
@@ -387,7 +391,7 @@ async def _h_tuning_update(mgr, request):
     try:
         tuning = await run_bg(_update_tuning_and_sync, mgr, rid, body)
         return web.json_response({"success": True, "robot_id": rid, "tuning": tuning})
-    except (ValueError, TypeError, KeyError, RuntimeError) as exc:
+    except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
         return _err_resp(exc)
 
 
@@ -411,7 +415,7 @@ async def _h_tuning_reset(mgr, request):
     try:
         tuning = await run_bg(_reset_tuning_and_sync, mgr, rid, key)
         return web.json_response({"success": True, "robot_id": rid, "tuning": tuning})
-    except (ValueError, TypeError, KeyError, RuntimeError) as exc:
+    except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
         return _err_resp(exc)
 
 
@@ -437,7 +441,7 @@ async def _h_calib_manual(mgr, mission, calibrator, request):
     try:
         saved = await run_bg(_calib_manual_locked, mgr, mission, calibrator, body)
         return web.json_response({"success": True, "saved": saved, "status": await run_bg(calibrator.get_status)})
-    except (ValueError, TypeError, KeyError, RuntimeError) as exc:
+    except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
         return _err_resp(exc)
 
 
@@ -448,7 +452,7 @@ async def _h_calib_preset(mgr, mission, calibrator, request):
     try:
         model, saved = await run_bg(_calib_preset_locked, mgr, mission, calibrator, body.get("model", ""))
         return web.json_response({"success": True, "model": model, "saved": saved, "status": await run_bg(calibrator.get_status)})
-    except (ValueError, TypeError, KeyError, RuntimeError) as exc:
+    except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
         return _err_resp(exc)
 
 

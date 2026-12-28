@@ -291,7 +291,7 @@ class StandardRos2Backend(RobotBackend):
         lin, ang = msg.twist.twist.linear, msg.twist.twist.angular
         if not self._valid_quat(ori):
             return
-        vals = (float(pos.x), float(pos.y), quat_to_yaw(ori), float(lin.x), float(ang.z))
+        vals = (_safe_scan_float(pos.x), _safe_scan_float(pos.y), quat_to_yaw(ori), _safe_scan_float(lin.x), _safe_scan_float(ang.z))
         if not all(math.isfinite(v) for v in vals):
             return
         d._apply_telem_pose(*vals)
@@ -315,7 +315,7 @@ class StandardRos2Backend(RobotBackend):
         d = self.driver
         pct = _safe_scan_float(getattr(msg, "percentage", float("nan")))
         if math.isfinite(pct):
-            scaled = pct * 100.0 if 0.0 <= pct <= 1.0 else pct
+            scaled = pct * 100.0 if 0.0 <= pct <= 1.05 else pct
             val = max(0.0, min(100.0, scaled))
             d.raw_fuel_pct = round(val, 1)
             d.fuel_pct = round(val, 1)
@@ -326,15 +326,28 @@ class StandardRos2Backend(RobotBackend):
     def _scan_frame_id(hdr) -> str:
         return "base_laser" if publish_laser_tf_enabled() else getattr(hdr, "frame_id", "")
 
+    @staticmethod
+    def _stamp_is_ros_nonzero(st) -> bool:
+        return int(getattr(st, "sec", 0) or 0) > 0 or int(getattr(st, "nanosec", 0) or 0) > 0
+
+    @classmethod
+    def _has_nonzero_stamp(cls, hdr) -> bool:
+        st = getattr(hdr, "stamp", None)
+        if st is None:
+            return False
+        if hasattr(st, "sec") or hasattr(st, "nanosec"):
+            return cls._stamp_is_ros_nonzero(st)
+        return True
+
     def _copy_scan_header(self, out, src_msg) -> None:
         out_hdr = getattr(out, "header", None)
         if out_hdr is None:
             return
         hdr = getattr(src_msg, "header", None)
-        if hasattr(self.driver, "get_clock"):
-            out_hdr.stamp = self.driver.get_clock().now().to_msg()
-        elif hdr is not None and hasattr(hdr, "stamp"):
+        if self._has_nonzero_stamp(hdr):
             out_hdr.stamp = hdr.stamp
+        elif hasattr(self.driver, "get_clock"):
+            out_hdr.stamp = self.driver.get_clock().now().to_msg()
         out_hdr.frame_id = self._scan_frame_id(hdr)
 
     def _publish_resampled_scan(self, src_msg, ranges: list, r_min: float, r_max: float) -> None:
@@ -379,6 +392,17 @@ class StandardRos2Backend(RobotBackend):
             d._reset_frozen_scan(sig, odom)
         return False
 
+    def _handle_empty_external_scan(self, d) -> None:
+        d.valid_rays = 0
+        d.last_ranges = []
+        d.latest_scan_xy = []
+        ev = getattr(d, "lds_stalled_ev", None)
+        if ev is not None:
+            ev.set()
+        self._stop_on_frozen_scan(d)
+        if hasattr(d, "_notify_motion"):
+            d._notify_motion()
+
     def ingest_external_scan(self, msg) -> None:
         """Resample external ROS 2 LaserScan into 360-degree array, republish /scan, and localize."""
         d = self.driver
@@ -387,7 +411,7 @@ class StandardRos2Backend(RobotBackend):
         ranges, valid = _resample_laser_scan(msg, r_min, r_max)
         valid = self._apply_external_blind_mask(d, ranges, valid)
         if valid == 0:
-            d.valid_rays = 0
+            self._handle_empty_external_scan(d)
             return
         odom = (float(getattr(d, "odom_x", 0.0)), float(getattr(d, "odom_y", 0.0)), float(getattr(d, "odom_th", 0.0)))
         now_m = time.monotonic()

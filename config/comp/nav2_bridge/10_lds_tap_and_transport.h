@@ -539,6 +539,7 @@ inline void reset_auto_motion_for_raw_wheels() {
   rotating_in_place = false;
   move_allow_rear_touch = false;
   pending_motor_update = false;
+  last_reverse_ms = 0;
 }
 
 inline void clear_wheels_after_stop() {

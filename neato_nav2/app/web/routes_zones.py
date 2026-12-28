@@ -49,8 +49,7 @@ def _snapshot_and_compile_keepout(mgr) -> tuple:
         _MAPPING_OP_LOCK.release()
 
 
-def _compute_preview(mgr, zone_ids: list) -> dict:
-    ap, meta, all_z = _snapshot_and_compile_keepout(mgr)
+def _build_preview_from_snapshot(mgr, zone_ids: list, ap: dict, meta: dict, all_z: list) -> dict:
     sel = _select_zones(all_z, zone_ids) if zone_ids else list(all_z)
     amcl = mgr.last_amcl or [0.0, 0.0, 0.0]
     pk = _active_plan_kwargs()
@@ -63,9 +62,14 @@ def _compute_preview(mgr, zone_ids: list) -> dict:
     )
 
 
+def _compute_preview(mgr, zone_ids: list) -> dict:
+    ap, meta, all_z = _snapshot_and_compile_keepout(mgr)
+    return _build_preview_from_snapshot(mgr, zone_ids, ap, meta, all_z)
+
+
 def _compute_simulation(mgr, zone_ids: list) -> dict:
-    ap, meta, _ = _snapshot_and_compile_keepout(mgr)
-    plan = _compute_preview(mgr, zone_ids)
+    ap, meta, all_z = _snapshot_and_compile_keepout(mgr)
+    plan = _build_preview_from_snapshot(mgr, zone_ids, ap, meta, all_z)
     amcl = mgr.last_amcl or [0.0, 0.0, 0.0]
     sxy = (float(amcl[0]), float(amcl[1]))
     syaw = float(amcl[2]) if len(amcl) >= 3 else 0.0

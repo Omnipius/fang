@@ -325,6 +325,7 @@ async def h_calib_reset(request):
     c = _ctx(request)
     try: saved = await run_bg(calib_reset_locked, c["mgr"], c["mission"], c["calibrator"])
     except RuntimeError as exc: return web.json_response({"error": str(exc)}, status=409)
+    except OSError as exc: return web.json_response({"error": str(exc)}, status=500)
     return web.json_response({"success": True, "saved": saved, "status": await run_bg(c["calibrator"].get_status)})
 
 

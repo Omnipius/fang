@@ -226,6 +226,21 @@ class TestProfileHelpersAndStandbyCache(unittest.TestCase):
             corrupt.write_text("{x", encoding="utf-8")
             bak = rph.backup_corrupt_file(str(corrupt))
             self.assertTrue(pathlib.Path(bak).is_file())
+            bak2 = rph.backup_corrupt_file(str(corrupt))
+            self.assertEqual(bak2, bak)
+            self.assertEqual(len(list(pathlib.Path(td).glob("robots.json.corrupt.*"))), 1)
+        self.assertFalse(rp._valid_raw_robots({"robots": [{"name": "MissingId"}]}))
+        self.assertTrue(rp._valid_raw_robots({"robots": [{"id": "bot1"}]}))
+
+    def test_battery_cal_inverted_bounds_and_floor_monotonic_restore(self):
+        import battery_cal
+        from web import routes_floors
+        pct = battery_cal.calibrate_battery_pct(55.0, empty_raw=90.0, full_raw=50.0, profile="custom")
+        self.assertEqual(pct, 50.0)
+        mgr = SimpleNamespace(zones_version=9, meta={}, zones_mgr=None, last_amcl=[0, 0, 0], has_known_pose=False, last_preview={}, _last_pose_save_ts=0.0, _last_saved_pose=None, error_state=None, latest_status={})
+        snap = ({}, None, [0, 0, 0], False, {}, 0.0, None, 3, None, None, None)
+        routes_floors._restore_mgr_floor(mgr, snap)
+        self.assertEqual(mgr.zones_version, 10)
 
 
 if __name__ == "__main__":

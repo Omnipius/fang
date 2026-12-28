@@ -59,11 +59,18 @@ async def _shutdown_manager(mgr):
 
 
 def _toggle_brush_off_mqtt(mgr, bid: str, val):
-    mgr.zones_mgr.toggle_brush_off(bid, val)
-    mgr.zones_version = int(getattr(mgr, "zones_version", 0)) + 1
-    if mgr.mqtt_bridge:
-        mgr.mqtt_bridge.publish_discovery()
-        mgr.mqtt_bridge.publish_state()
+    from web.routes_map import _MAPPING_OP_LOCK
+    if not _MAPPING_OP_LOCK.acquire(blocking=False):
+        mgr.get_logger().warning(f"Ignoring MQTT brush-off toggle for '{bid}': mapping operation in progress")
+        return
+    try:
+        mgr.zones_mgr.toggle_brush_off(bid, val)
+        mgr.zones_version = int(getattr(mgr, "zones_version", 0)) + 1
+        if mgr.mqtt_bridge:
+            mgr.mqtt_bridge.publish_discovery()
+            mgr.mqtt_bridge.publish_state()
+    finally:
+        _MAPPING_OP_LOCK.release()
 
 
 def _persist_mqtt_suction(mgr, clean: str) -> None:

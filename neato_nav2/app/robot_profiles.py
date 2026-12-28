@@ -178,9 +178,13 @@ def _safe_port(raw, default: int = 9100) -> int:
     return p if 1 <= p <= 65535 else default
 
 
+def _valid_robot_entry(r) -> bool:
+    return isinstance(r, dict) and isinstance(r.get("id"), str) and bool(r.get("id").strip())
+
+
 def _valid_raw_robots(data) -> bool:
     robots = data.get("robots") if isinstance(data, dict) else None
-    return isinstance(robots, list) and bool(robots) and all(isinstance(r, dict) for r in robots)
+    return isinstance(robots, list) and bool(robots) and all(_valid_robot_entry(r) for r in robots)
 
 
 def _load_raw_index(path: str):

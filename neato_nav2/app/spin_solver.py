@@ -351,6 +351,8 @@ def _estimate_wheelbase(left_mm, right_mm, thetas):
     raw_steps = (_wb_step_if_turn(left_mm, right_mm, thetas, k) for k in range(1, len(thetas)))
     wb_steps = [v for v in raw_steps if v is not None]
     total_dtheta = thetas[-1] - thetas[0]
+    if abs(total_dtheta) < 1e-6:
+        raise ValueError("Total spin rotation too small to estimate wheelbase")
     wb_total = ((right_mm[-1] - right_mm[0]) - (left_mm[-1] - left_mm[0])) / total_dtheta
     wb_median, wb_std = _wb_stats(wb_steps, wb_total)
     return wb_total, wb_median, wb_std, float(total_dtheta)

@@ -33,14 +33,7 @@ from driver.auto_calibrator_helpers import (
 )
 from driver.dock_geometry import ols_y_of_x
 from driver.geom_utils import wrap_angle
-from kinematics_calibrator import (
-    analyze_front_wall,
-    analyze_rear_wall,
-    analyze_right_wall,
-    load_kinematics,
-    save_kinematics,
-    solve_spin_kinematics,
-)
+from kinematics_calibrator import analyze_front_wall, analyze_rear_wall, analyze_right_wall, load_kinematics, save_kinematics, solve_spin_kinematics
 
 
 def _merge_wrap_run(runs: list) -> list:
@@ -230,7 +223,11 @@ class AutoCalibrator:
         if th is not None and th.is_alive() and th is not threading.current_thread(): th.join(timeout=2.0)
 
     def _begin_auto_cal_locked(self, driver) -> bool:
-        if self.active or getattr(driver, "busy_maneuver", None) or not self._prepare_run_sync(driver, False)[0]: return False
+        if self.active or getattr(driver, "busy_maneuver", None): return False
+        ok, msg = driver_ready_for_cal(driver)
+        if not ok:
+            self.error, self.phase, self.message, self.active = msg, "error", msg, False
+            return False
         driver.busy_maneuver, self.active, self.error, self._driver = "auto_cal", True, "", driver
         self.phase, self.message = "starting", "Starting autonomous calibration"
         self._stop_ev.clear()

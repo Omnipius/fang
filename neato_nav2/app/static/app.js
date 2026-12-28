@@ -797,7 +797,7 @@ function syncTuningIfOpen() {
 }
 function syncDeleteOpLock() {
   if (!deleteOpInFlight) return;
-  ['btn_clean_sel', 'btn_clean_all', 'btn_map_home', 'btn_remap_home', 'btn_dock', 'btn_preview', 'btn_sim'].forEach((id) => setBtnDisabled(id, true));
+  ['btn_clean_sel', 'btn_clean_all', 'btn_map_home', 'btn_quiet_remap', 'btn_onboard_map', 'draw_save_btn', 'btn_dock', 'btn_preview', 'btn_sim'].forEach((id) => setBtnDisabled(id, true));
 }
 function syncButtonStates() {
   const s = st.status || {}, m = st.mission || {};
@@ -2091,6 +2091,7 @@ function recordOverlayVersions(res) {
 }
 function handleStalePlanRes(msg) {
   clearPlanOverlays();
+  draw();
   setPlanStatsLive('polite');
   setFoot(msg);
 }
@@ -3312,8 +3313,6 @@ function closeCalib() {
   calibModalEpoch++;
   calibLoadSeq++;
   clearCalibFlags();
-  autoCalActive = false;
-  activeCalibFlag = false;
   calibPreReopenInFlight = 0;
   calibLoading = false;
   const dlg = document.getElementById('calib_modal');
@@ -4413,7 +4412,7 @@ function bindMenuDismiss() {
 function onCalibModalClose() {
   if (calibModalVisible()) return;
   calibModalEpoch++;
-  calibLoadSeq++; clearCalibFlags(); autoCalActive = false; activeCalibFlag = false; calibLoading = false;
+  calibLoadSeq++; clearCalibFlags(); calibLoading = false;
   clearCalibTimer();
   syncButtonStates();
   renderStatus();

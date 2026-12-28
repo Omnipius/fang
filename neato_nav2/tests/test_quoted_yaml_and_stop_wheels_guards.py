@@ -197,7 +197,7 @@ class TestQuotedYamlAndStopWheelsGuardsWebRoutes(unittest.TestCase):
         snap = routes_floors._snapshot_mgr_floor(mgr, mission)
         routes_floors._reset_floor_overlays(mgr, mission)
         routes_floors._restore_mgr_floor(mgr, snap, mission)
-        self.assertEqual(mgr.zones_version, 7)
+        self.assertEqual(mgr.zones_version, 9)
         self.assertEqual(mission.active_tracker, "trk")
         self.assertEqual(mission.completed_zones, {"r1"})
         with patch.object(routes_map, "load_sensor_features", return_value=[{"id": "f1"}]), \

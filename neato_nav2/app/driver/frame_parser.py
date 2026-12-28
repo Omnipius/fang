@@ -67,19 +67,12 @@ class FrameParserMixin(FrameEventsMixin):
         return val
 
     def _set_opt_finite(self, attr: str, raw: str, fallback: float = 0.0):
-        try:
-            val = float(raw)
-        except ValueError:
-            setattr(self, attr, fallback)
-            return
+        try: val = float(raw)
+        except ValueError: setattr(self, attr, fallback); return
         setattr(self, attr, val if math.isfinite(val) else fallback)
-
     def _set_opt_int(self, attr: str, raw: str, fallback: int = 0):
-        try:
-            setattr(self, attr, int(raw))
-        except ValueError:
-            setattr(self, attr, fallback)
-
+        try: setattr(self, attr, int(raw))
+        except ValueError: setattr(self, attr, fallback)
     def _set_opt_gap_mm(self, parts: list):
         if len(parts) < 17:
             self.lds_wall_gap_mm = -1.0
@@ -87,10 +80,10 @@ class FrameParserMixin(FrameEventsMixin):
         self._set_opt_finite("lds_wall_gap_mm", parts[16], -1.0)
 
     def _apply_telem_rpms_and_wall(self, parts: list):
-        if len(parts) >= 13: self._set_opt_finite("vext_v", parts[12], 0.0)
-        if len(parts) >= 14: self._set_opt_int("vac_rpm", parts[13], 0)
-        if len(parts) >= 15: self._set_opt_int("brush_rpm", parts[14], 0)
-        if len(parts) >= 16: self._set_opt_finite("wall_sensor_mm", parts[15], -1.0)
+        self._set_opt_finite("vext_v", parts[12], 0.0) if len(parts) >= 13 else setattr(self, "vext_v", 0.0)
+        self._set_opt_int("vac_rpm", parts[13], 0) if len(parts) >= 14 else setattr(self, "vac_rpm", 0)
+        self._set_opt_int("brush_rpm", parts[14], 0) if len(parts) >= 15 else setattr(self, "brush_rpm", 0)
+        self._set_opt_finite("wall_sensor_mm", parts[15], -1.0) if len(parts) >= 16 else setattr(self, "wall_sensor_mm", -1.0)
 
     def _mark_tilt_event(self):
         self._last_tilt_ts = float(getattr(self, "_last_telem_ts", 0.0) or time.monotonic())
@@ -109,6 +102,8 @@ class FrameParserMixin(FrameEventsMixin):
         self._set_opt_gap_mm(parts)
         if len(parts) >= 19:
             self._record_telem_tilt_raw(parts[17], parts[18])
+        else:
+            self.tilt_pitch_deg, self.tilt_roll_deg = 0.0, 0.0
 
     def _record_telem_tilt_raw(self, raw_p: str, raw_r: str):
         try:
@@ -146,9 +141,20 @@ class FrameParserMixin(FrameEventsMixin):
         bmask, wd_raw, ep = int(parts[6]), int(parts[7]), int(parts[8])
         if not (0 <= bmask <= 63) or wd_raw not in (0, 1) or ep not in (0, 1):
             raise ValueError(f"out-of-range telemetry flags: bmask={bmask} wd={wd_raw} ep={ep}")
-        raw_fuel = self._finite_float(parts[9])
-        mode, wp_idx = int(parts[10]), int(parts[11])
+        raw_fuel = self._parse_telem_fuel(parts[9])
+        mode, wp_idx = self._parse_telem_mode_wp(parts[10], parts[11])
         return ox, oy, oth, vx_s, vth_s, bmask, bool(wd_raw), ep, raw_fuel, mode, wp_idx
+
+    def _parse_telem_fuel(self, raw: str) -> float:
+        val = self._finite_float(raw)
+        if not (0.0 <= val <= 100.0): raise ValueError(f"out-of-range raw_fuel: {val}")
+        return val
+
+    @staticmethod
+    def _parse_telem_mode_wp(raw_mode: str, raw_wp: str) -> tuple:
+        mode, wp_idx = int(raw_mode), int(raw_wp)
+        if not (0 <= mode <= 20) or wp_idx < -1: raise ValueError(f"out-of-range mode/wp: mode={mode} wp={wp_idx}")
+        return mode, wp_idx
 
     def _apply_telem_parts(self, parts: list):
         ox, oy, oth, vx_s, vth_s, bmask, wd, ep, raw_fuel, mode, wp_idx = self._parse_required_telem(parts)
@@ -465,16 +471,12 @@ class FrameParserMixin(FrameEventsMixin):
         msg.angle_max = 359.0 * msg.angle_increment
         msg.scan_time = min(2.0, max(0.2, dt))
         r_min, r_max = self._lds_range_bounds_m()
-        msg.range_min = r_min
-        msg.range_max = r_max
-        msg.ranges = ranges
+        msg.range_min, msg.range_max, msg.ranges = r_min, r_max, ranges
         return msg
 
     @staticmethod
     def _tilt_clear_val(dropped: bool, reach, lo_m: float = 0.16, hi_m: float = 4.5) -> float:
-        if dropped and math.isfinite(reach) and reach >= lo_m:
-            return min(float(reach), hi_m)
-        return float("nan")
+        return min(float(reach), hi_m) if (dropped and math.isfinite(reach) and reach >= lo_m) else float("nan")
 
     def _publish_tilt_clear_msg(self, tilt_dropped, clear_reach, dt: float, stamp):
         pub_clear = getattr(self, "pub_scan_tilt_clear", None)

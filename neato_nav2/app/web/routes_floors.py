@@ -66,13 +66,22 @@ def _maybe_recompute_floor_rooms(zm, fp: dict, meta: dict, synced: bool) -> None
         zm.recompute_rooms(meta, fp["map_pgm"])
 
 
+def _apply_compiled_keepout_status(mgr, compiled: dict) -> None:
+    if isinstance(compiled, dict) and compiled.get("skipped_corrupt"):
+        mgr.keepout_sync_ok, mgr.keepout_sync_msg = False, "Keepout sync skipped (corrupt zones.json)"
+        return
+    cnt = compiled.get("enabled_keepouts", 0) if isinstance(compiled, dict) else 0
+    mgr.keepout_sync_ok, mgr.keepout_sync_msg = True, f"Standby ({cnt} active)"
+
+
 def _reload_mgr_for_floor(mgr, fp: dict, mission=None, floor_id: str = "") -> dict:
     meta, synced = _load_floor_meta(fp, floor_id=floor_id)
     new_zm = ZonesManager(fp["zones_json"])
     _maybe_recompute_floor_rooms(new_zm, fp, meta, synced)
-    new_zm.compile_keepout_mask(meta, pgm_path=fp["keepout_pgm"], yaml_path=fp["keepout_yaml"])
+    compiled = new_zm.compile_keepout_mask(meta, pgm_path=fp["keepout_pgm"], yaml_path=fp["keepout_yaml"])
     mgr.meta = meta
     mgr.zones_mgr = new_zm
+    _apply_compiled_keepout_status(mgr, compiled)
     _reset_floor_overlays(mgr, mission=mission, pose_path=fp["last_pose_json"])
     _refresh_mqtt(mgr)
     return meta
@@ -131,7 +140,10 @@ def _stop_stack_if_running(mgr) -> None:
 
 
 async def _h_list_floors(_request):
-    return web.json_response(list_floors())
+    try:
+        return web.json_response(list_floors())
+    except (RuntimeError, OSError) as exc:
+        return web.json_response({"error": str(exc)}, status=_floor_err_status(exc))
 
 
 def _with_floor_lock(fn, *args) -> tuple:
@@ -244,9 +256,11 @@ def _snapshot_mgr_floor(mgr, mission=None) -> tuple:
 
 
 def _restore_mgr_floor(mgr, snap: tuple, mission=None) -> None:
+    cur_zv = int(getattr(mgr, "zones_version", 0) or 0)
     (mgr.meta, mgr.zones_mgr, mgr.last_amcl, mgr.has_known_pose,
      mgr.last_preview, mgr._last_pose_save_ts, mgr._last_saved_pose,
-     mgr.zones_version, mgr.error_state, amcl, msnap) = snap
+     prev_zv, mgr.error_state, amcl, msnap) = snap
+    mgr.zones_version = max(cur_zv, int(prev_zv or 0)) + 1
     if amcl is not None and isinstance(getattr(mgr, "latest_status", None), dict):
         mgr.latest_status["amcl"] = amcl
     _restore_mission(mission, msnap)

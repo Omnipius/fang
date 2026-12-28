@@ -118,10 +118,17 @@ def _default_bound(explicit_flag: bool, env_val: float, init_val: float, prof: s
     return env_val
 
 
+def _fallback_bounds_if_invalid(eff_empty: float, eff_full: float, prof: str) -> tuple:
+    if math.isfinite(eff_empty) and math.isfinite(eff_full) and eff_empty >= eff_full:
+        curve = BATTERY_PROFILES.get(prof)
+        return (curve[0][0], curve[-1][0]) if curve else (10.0, 100.0)
+    return eff_empty, eff_full
+
+
 def _resolve_batt_bounds(empty_raw: Optional[float], full_raw: Optional[float], prof: str = "") -> tuple:
     eff_empty = _default_bound(_EMPTY_RAW_EXPLICIT, BATT_EMPTY_RAW_PCT, _INIT_EMPTY_RAW_PCT, prof, 0) if empty_raw is None else float(empty_raw)
     eff_full = _default_bound(_FULL_RAW_EXPLICIT, BATT_FULL_RAW_PCT, _INIT_FULL_RAW_PCT, prof, -1) if full_raw is None else float(full_raw)
-    return eff_empty, eff_full
+    return _fallback_bounds_if_invalid(eff_empty, eff_full, prof)
 
 
 def _eval_battery_pct(raw: float, eff_empty: float, eff_full: float, prof: str) -> float:

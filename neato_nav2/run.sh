@@ -84,8 +84,11 @@ if [ -n "${ACTIVE_MIRROR_DIR}" ] && [ "${_CANON_MIRROR_DIR}" != "${_CANON_MAPS_D
             fi
         fi
         if [ "${HA_MAP_CHANGED}" = "1" ] || [ ! -f "${MIRROR_HASH_FILE}" ]; then
-            printf '%s\n' "${NEW_MIRROR_HASH}" > "${MIRROR_HASH_FILE}.tmp.$$"
-            mv -f "${MIRROR_HASH_FILE}.tmp.$$" "${MIRROR_HASH_FILE}"
+            COPIED_HASH="$(python3 -c "import sys; sys.path.insert(0, '/app'); from web.paths import compute_map_pair_sha256; print(compute_map_pair_sha256(sys.argv[1]))" "${ACTIVE_MAPS_DIR}" || true)"
+            if [ -n "${COPIED_HASH}" ]; then
+                printf '%s\n' "${COPIED_HASH}" > "${MIRROR_HASH_FILE}.tmp.$$"
+                mv -f "${MIRROR_HASH_FILE}.tmp.$$" "${MIRROR_HASH_FILE}"
+            fi
         fi
     fi
 else

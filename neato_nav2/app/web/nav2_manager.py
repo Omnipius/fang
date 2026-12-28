@@ -3,17 +3,7 @@
 """On-demand ROS 2 Jazzy + Nav2 stack supervisor with dock reconnect recovery."""
 
 from datetime import datetime, timezone
-import http.client
-import json
-import logging
-import math
-import os
-import signal
-import subprocess
-import threading
-import time
-import urllib.parse
-import urllib.request
+import http.client, json, logging, math, os, signal, subprocess, threading, time, urllib.parse, urllib.request
 
 from diagnostics import DiagnosticsStore
 from map_cleaner import clean_map_file
@@ -79,8 +69,13 @@ class Nav2Manager(MappingManagerMixin):
         self._state_cache_ts = 0.0
         self._state_cache_val = None
         compiled = self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
-        self.keepout_sync_ok = True
-        self.keepout_sync_msg = f"Standby ({compiled['enabled_keepouts']} active)"
+        self._apply_standby_keepout_status(compiled)
+
+    def _apply_standby_keepout_status(self, compiled: dict) -> None:
+        if compiled.get("skipped_corrupt"):
+            self.keepout_sync_ok, self.keepout_sync_msg = False, "Keepout sync skipped (corrupt zones.json)"
+            return
+        self.keepout_sync_ok, self.keepout_sync_msg = True, f"Standby ({compiled['enabled_keepouts']} active)"
 
     def _rebuild_clean_layers(self, res_m: float):
         ap = active_paths()
@@ -485,6 +480,10 @@ class Nav2Manager(MappingManagerMixin):
         ap = active_paths()
         with self.sync_lock:
             compiled = self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
+            if compiled.get("skipped_corrupt"):
+                msg_txt = "Keepout sync skipped (corrupt zones.json)"
+                self.keepout_sync_ok, self.keepout_sync_msg = False, msg_txt
+                return {"nav2_reload_ok": False, "result": -1, "enabled_keepouts": 0, "skipped_corrupt": True, "message": msg_txt}
             if not self.is_running():
                 msg_txt = f"Standby ({compiled['enabled_keepouts']} active)"
                 self.keepout_sync_ok, self.keepout_sync_msg = True, msg_txt

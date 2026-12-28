@@ -14,7 +14,7 @@ from chassis_geom import chassis_half_w_m, laser_y_offset_m, normalize_wall_sens
 from kinematics_calibrator_helpers import (
     apply_env_kinematics_defaults, coerce_kin_field, coerce_value, draft_half_w_mm, drain_socket_once,
     esphome_http_switch, format_geom2_fields, lds_tuple_valid, mirror_json_atomic,
-    parse_kv_entry, read_wall_sensor_sample, recv_chunk_into, resolved_kin_paths,
+    parse_kv_entry, read_wall_sensor_sample, recv_chunk_into, require_wheel_positions, resolved_kin_paths,
     safe_send_close_cmd, sync_derived_turret_dims, try_connect_once, try_load_json_file,
     wall_lds_mm_window,
 )
@@ -280,7 +280,9 @@ class KinematicsCalibrator:
 
     @staticmethod
     def _resolve_stop_dist(bridge_gen: int, stop_dist_mm) -> int:
-        return int(stop_dist_mm) if stop_dist_mm is not None else (0 if int(bridge_gen) == 2 else 1)
+        if stop_dist_mm is not None:
+            return max(0, int(stop_dist_mm))
+        return 0 if int(bridge_gen) == 2 else 1
     @classmethod
     def _close_raw_cmds(cls, with_lds: bool, with_motors: bool, bridge_gen: int = 3, stop_dist_mm=None) -> list:
         stop_d = cls._resolve_stop_dist(bridge_gen, stop_dist_mm)
@@ -386,7 +388,8 @@ class KinematicsCalibrator:
         if tripped:
             raise RuntimeError(f"Aborted at step {step}: tripped {tripped}")
         mot = _parse_kv(self._send_cmd(sock, buf, "GetMotors"))
-        item = {"step": step, "left_mm": int(mot.get("LeftWheel_PositionInMM", "0")), "right_mm": int(mot.get("RightWheel_PositionInMM", "0")), "scan": _parse_lds(self._send_cmd(sock, buf, "GetLDSScan"))}
+        wl, wr = require_wheel_positions(mot, step)
+        item = {"step": step, "left_mm": wl, "right_mm": wr, "scan": _parse_lds(self._send_cmd(sock, buf, "GetLDSScan"))}
         with self.lock:
             self.progress, self.message = step + 1, f"Spin capture {step + 1}/13 (L={item['left_mm']} R={item['right_mm']} mm)"
         return item
@@ -485,15 +488,8 @@ class KinematicsCalibrator:
         with self.lock:
             preview = self._compute_preview(self.draft, saved)
             return {
-                "active": self.active,
-                "current_step": self.current_step,
-                "progress": self.progress,
-                "total_steps": self.total_steps,
-                "message": self.message,
-                "error": self.error,
-                "draft": dict(self.draft),
-                "preview": preview,
-                "saved": saved,
-                "cpp_snippet": format_cpp_snippet(preview or saved),
-                "geom_cmd": format_geom_command(preview or saved),
+                "active": self.active, "current_step": self.current_step, "progress": self.progress,
+                "total_steps": self.total_steps, "message": self.message, "error": self.error,
+                "draft": dict(self.draft), "preview": preview, "saved": saved,
+                "cpp_snippet": format_cpp_snippet(preview or saved), "geom_cmd": format_geom_command(preview or saved),
             }

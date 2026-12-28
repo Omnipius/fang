@@ -114,9 +114,41 @@ def validate_default_floor(raw, data_dir: str = None) -> str:
     return s
 
 
+def _file_sha256(path: str) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as fp:
+        h.update(fp.read())
+    return h.hexdigest()
+
+
+def _is_matching_backup(parent: str, name: str, prefix: str, target_digest: str) -> bool:
+    if not name.startswith(prefix):
+        return False
+    cand = os.path.join(parent, name)
+    return os.path.isfile(cand) and _file_sha256(cand) == target_digest
+
+
+def _matching_corrupt_backup(path: str) -> str:
+    parent, prefix = os.path.dirname(path) or ".", f"{os.path.basename(path)}.corrupt."
+    try:
+        digest = _file_sha256(path)
+        for name in sorted(os.listdir(parent)):
+            if _is_matching_backup(parent, name, prefix, digest):
+                return os.path.join(parent, name)
+    except OSError:
+        pass
+    return ""
+
+
 def backup_corrupt_file(path: str) -> str:
+    if not os.path.isfile(path):
+        return f"{path}.corrupt.{int(time.time())}"
+    existing = _matching_corrupt_backup(path)
+    if existing:
+        return existing
     bak = f"{path}.corrupt.{int(time.time())}"
-    if os.path.isfile(path) and not os.path.exists(bak):
+    if not os.path.exists(bak):
         try:
             shutil.copy2(path, bak)
         except OSError:

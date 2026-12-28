@@ -474,7 +474,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       vac_rearm_cnt = 0;
       desired_vac_pct = 0;
       stop_clean_motor(uart, RAW_CLEAN_VAC, "Vacuum", "SetMotor VacuumOff");
-    } else if (wheel_drops || raw_wheel_drop || ext_pwr == 1) {
+    } else if (wheel_drops || raw_wheel_drop || is_docked_power()) {
       desired_vac_pct = 0;
       vac_rearm_cnt = 0;
       emit_frame("#E MOTOR_INTERLOCK vac\x1A");
@@ -506,7 +506,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       brush_rearm_cnt = 0;
       desired_brush_rpm = 0;
       stop_clean_motor(uart, RAW_CLEAN_BRUSH, "Brush", "SetMotor BrushDisable", "SideBrush");
-    } else if (wheel_drops || raw_wheel_drop || ext_pwr == 1) {
+    } else if (wheel_drops || raw_wheel_drop || is_docked_power()) {
       desired_brush_rpm = 0;
       brush_rearm_cnt = 0;
       emit_frame("#E MOTOR_INTERLOCK brush\x1A");
@@ -541,7 +541,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       side_brush_rearm_cnt = 0;
       desired_side_brush_pct = 0;
       stop_clean_motor(uart, RAW_CLEAN_SIDE, "SideBrush", "SetMotor SideBrushDisable");
-    } else if (wheel_drops || raw_wheel_drop || ext_pwr == 1) {
+    } else if (wheel_drops || raw_wheel_drop || is_docked_power()) {
       desired_side_brush_pct = 0;
       side_brush_rearm_cnt = 0;
       emit_frame("#E MOTOR_INTERLOCK side_brush\x1A");
@@ -699,7 +699,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       emit_frame("#E CAP_DISABLED side_brush\x1A");
       return;
     }
-    if (managed_mode && activates && (wheel_drops || raw_wheel_drop || ext_pwr == 1)) {
+    if (activates && (wheel_drops || raw_wheel_drop || is_docked_power())) {
       if (managed_wheel_stop) {
         rear_clear_until_ms = 0;
         clear_aux_wheel_cmds();

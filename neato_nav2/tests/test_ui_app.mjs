@@ -3444,7 +3444,7 @@ test('Auto-calibration status polling/cancel, robot switch floor unlock, tuning 
   assert.equal(vm.runInContext('robotsData.robots.length', sandbox), 2);
 });
 
-test('Calibration modal close unlocks UI, robot mutations guard active robot, cancel poll recovers, and modal focus restores', async () => {
+test('Calibration modal close preserves active calibration lock, robot mutations guard active robot, cancel poll recovers, and modal focus restores', async () => {
   const html = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'index.html'), 'utf8');
   assert.match(html, /id="btn_calib_cancel"[^>]*>Cancel Calibration</);
 
@@ -3454,12 +3454,21 @@ test('Calibration modal close unlocks UI, robot mutations guard active robot, ca
     return { ok: true, status: 200, json: async () => ({ success: true }) };
   });
 
-  // Closing calibration modal clears activeCalibFlag and unlocks main UI controls
+  // Closing calibration modal keeps activeCalibFlag/autoCalActive locked until next poll confirms idle
   getEl('calib_modal').open = true;
   vm.runInContext('activeCalibFlag = true; autoCalActive = true; st = { nav_state: "standby", status: { engaged: false }, mission: { state: "idle" } };', sandbox);
   sandbox.closeCalib();
-  assert.equal(vm.runInContext('activeCalibFlag', sandbox), false);
-  assert.equal(vm.runInContext('isCalibOn()', sandbox), false);
+  assert.equal(vm.runInContext('activeCalibFlag', sandbox), true);
+  assert.equal(vm.runInContext('autoCalActive', sandbox), true);
+  assert.equal(vm.runInContext('isCalibOn()', sandbox), true);
+  vm.runInContext('activeCalibFlag = false; autoCalActive = false;', sandbox);
+
+  // syncDeleteOpLock disables quiet remap, onboard map, and draw save controls
+  vm.runInContext('deleteOpInFlight = true; syncDeleteOpLock();', sandbox);
+  assert.equal(getEl('btn_quiet_remap').disabled, true);
+  assert.equal(getEl('btn_onboard_map').disabled, true);
+  assert.equal(getEl('draw_save_btn').disabled, true);
+  vm.runInContext('deleteOpInFlight = false;', sandbox);
 
   // Driver busy auto_cal state keeps calibration badge and lock active
   vm.runInContext('st = { nav_state: "nav", status: { engaged: true, busy: "auto_cal" }, mission: { state: "idle" } };', sandbox);

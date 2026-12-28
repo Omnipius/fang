@@ -224,9 +224,9 @@ def safe_mirror_restored_layers(maps_dir: str, hd: str, include_raw: bool, layer
     import logging
     from web.paths import write_mirror_hash
     try:
-        _copy_restored_companions(maps_dir, hd, include_raw, layer_files, copy_fn)
         if not mirror_map_pair_atomic(os.path.join(maps_dir, "map.pgm"), os.path.join(maps_dir, "map.yaml"), hd):
             return
+        _copy_restored_companions(maps_dir, hd, include_raw, layer_files, copy_fn)
         write_mirror_hash(maps_dir, hd)
     except OSError as exc:
         logging.getLogger("web.routes_map_helpers").warning("Failed to mirror restored map layers to %s: %s", hd, exc)

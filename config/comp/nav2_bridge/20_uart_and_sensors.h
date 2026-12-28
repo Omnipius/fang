@@ -17,6 +17,10 @@ inline bool parse_strict_int(const char *s, int &out) {
   return true;
 }
 
+inline bool is_docked_power() {
+  return ext_pwr == 1 || vext_v >= 10.0f;
+}
+
 inline void lds_ray_body_xy(int deg, float rm, float &bx, float &by) {
   float px_raw = rm * lut_cos_deg[deg];
   float py_raw = rm * lut_sin_deg[deg];
@@ -132,7 +136,11 @@ inline void parse_motors(const std::string &payload) {
     if (!nl) break;
     p = nl + 1;
   }
-  if (!got_l || !got_r) return;
+  if (!got_l || !got_r) {
+    vx = 0.0f;
+    vth = 0.0f;
+    return;
+  }
 
   uint32_t now_ms = esphome::millis();
   if (!odom_init) {
@@ -472,7 +480,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
              (ctrl_mode == MODE_MOVE && move_dir > 0.0f) || ctrl_mode == MODE_ROTATE)) {
           uint32_t lds_age_lim = lds_fresh_window_ms();
           bool lds_fresh = (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_age_lim));
-          bool live_rear_tight = lds_fresh && (lds_rear_m < (turret_to_rear_m() + 0.10f));
+          bool live_rear_tight = lds_fresh && !lds_rear_retract_clear(0.10f);
           bool rear_tight = !lds_fresh || live_rear_tight || bumper_rear_tight_latched;
           if (bumper_cooldown_ms == 0 || (now_ms - bumper_cooldown_ms > 450)) {
             bumper_cooldown_ms = now_ms;
@@ -578,7 +586,7 @@ inline bool handle_cliff_sensor(esphome::uart::UARTComponent *uart, char side_ch
   if (!auto_mode || ctrl_mode == MODE_DOCK_BACK || !active_drive || dm <= cliff_thresh_mm) return false;
   uint32_t lds_age_lim = lds_fresh_window_ms();
   bool lds_fresh = (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_age_lim));
-  bool can_retract = (v_cmd > 0.01f && lds_fresh && lds_rear_m >= (turret_to_rear_m() + 0.10f));
+  bool can_retract = (v_cmd > 0.01f && lds_fresh && lds_rear_retract_clear(0.10f));
   if (can_retract) {
     brake_and_retract(uart, -35, -35, 60);
   } else {
@@ -929,9 +937,9 @@ inline void ingest_lds_scan_360(
       if (deg >= 155 && deg <= 205) {
         if (rm < mrear) mrear = rm;
       }
-      float bx = laser_x_offset + rm * lut_cos_deg[deg];
+      float bx = 0.0f, by = 0.0f;
+      lds_ray_body_xy(deg, rm, bx, by);
       if (bx >= 0.0f && bx <= lat_x_max) {
-        float by = laser_y_offset + rm * lut_sin_deg[deg];
         if (by > 0.0f && by < ml_lat) ml_lat = by;
         else if (by < 0.0f && (-by) < mr_lat) mr_lat = -by;
       }

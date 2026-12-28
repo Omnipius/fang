@@ -236,6 +236,43 @@ class KinematicsCalibratorTests(unittest.TestCase):
         self.assertEqual(kch.read_wall_sensor_sample(type("_C", (), {"_send_cmd": lambda *a: "a", "_parse_kv_fn": lambda _s, _t: {"WallSensorInMM": "60"}})(), None, bytearray()), 60.0)
         self.assertFalse(json.dumps(cal.get_status()) == "")
 
+    def test_auto_calibrator_start_no_deadlock_and_restart_after_cancel(self):
+        import threading
+        from driver.auto_calibrator import AutoCalibrator
+        ac = AutoCalibrator()
+        drv = type("_D", (), {
+            "ctrl_lock": threading.Lock(), "engaged": True, "wheel_drops": False,
+            "busy_maneuver": None, "goal_cancel_ev": threading.Event(),
+            "last_ranges": [2.0] * 360, "valid_rays": 360, "nav_state": "ready",
+        })()
+        started = threading.Event()
+        with patch.object(ac, "run_sync", side_effect=lambda *_a, **_k: started.set()), \
+             patch("driver.auto_calibrator.driver_ready_for_cal", return_value=(True, "")):
+            ac.stop()  # sets _stop_ev from a previous cancelled run
+            self.assertTrue(ac.start(drv))
+            self.assertTrue(started.wait(timeout=2.0))
+        with patch("driver.auto_calibrator.driver_ready_for_cal", return_value=(False, "not ready")):
+            ac.active = False
+            drv.busy_maneuver = None
+            self.assertFalse(ac.start(drv))
+            self.assertEqual(ac.phase, "error")
+            self.assertEqual(ac.error, "not ready")
+
+    def test_stop_dist_clamp_missing_wheels_and_zero_dtheta_guard(self):
+        import spin_solver
+        import kinematics_calibrator_helpers as kch
+        self.assertEqual(kc.KinematicsCalibrator._resolve_stop_dist(3, -5), 0)
+        cal = kc.KinematicsCalibrator("127.0.0.1", 9999, "", "")
+        with patch.object(cal, "_send_cmd", side_effect=["", ""]):
+            with self.assertRaises(RuntimeError):
+                cal._capture_one_spin_step(None, bytearray(), 0)
+        with self.assertRaises(ValueError):
+            spin_solver._estimate_wheelbase([0.0, 0.0], [0.0, 0.0], [0.0, 0.0])
+        nk = kch.sync_derived_turret_dims({"chassis_shape": "round", "d_half_w": 0.21, "chassis_radius_m": 0.16, "d_front_x": 0.21, "d_rear_r": 0.21, "laser_x_offset": 0.0, "laser_y_offset": 0.0}, {"chassis_shape": "round", "d_half_w": 0.21})
+        self.assertAlmostEqual(nk["chassis_radius_m"], 0.16)
+        self.assertAlmostEqual(nk["d_half_w"], 0.21)
+        self.assertEqual(kch._clamp_lds_mm_from_tuning({"lds_min_range_m": float("nan"), "lds_max_range_m": float("nan")}), (140, 5000))
+
 
 if __name__ == "__main__":
     unittest.main()

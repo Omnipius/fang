@@ -36,6 +36,31 @@ def _stage_yaml_tmp(dst_path: str, text: str) -> str:
     return tmp
 
 
+def _rollback_companions(baks: list) -> None:
+    from web.atomic_io import _restore_backup
+    for dst_p, bak_p in reversed(baks):
+        _restore_backup(dst_p, bak_p)
+
+
+def _commit_companions_with_backup(pairs: list) -> list:
+    from web.atomic_io import _backup_existing
+    baks = []
+    try:
+        for tmp_p, dst_p in pairs:
+            baks.append((dst_p, _backup_existing(dst_p)))
+            os.replace(tmp_p, dst_p)
+    except OSError:
+        _rollback_companions(baks)
+        raise
+    return baks
+
+
+def _cleanup_companion_backups(baks: list) -> None:
+    from web.atomic_io import rm_quiet
+    for _, bak_p in baks:
+        rm_quiet(bak_p)
+
+
 def write_map_dir(d: str, raw_img, img, disp_img, yaml_text: str):
     from web.atomic_io import replace_file_pair_with_rollback, rm_quiet
     os.makedirs(d, exist_ok=True)
@@ -47,9 +72,9 @@ def write_map_dir(d: str, raw_img, img, disp_img, yaml_text: str):
         t_disp = _stage_ppm_tmp(disp_p, disp_img); tmps.append(t_disp)
         t_pgm = _stage_ppm_tmp(pgm_p, img); tmps.append(t_pgm)
         t_yml = _stage_yaml_tmp(yml_p, yaml_text); tmps.append(t_yml)
-        os.replace(t_raw, raw_p)
-        os.replace(t_disp, disp_p)
         replace_file_pair_with_rollback(t_pgm, t_yml, pgm_p, yml_p)
+        baks = _commit_companions_with_backup([(t_raw, raw_p), (t_disp, disp_p)])
+        _cleanup_companion_backups(baks)
     finally:
         for tp in tmps:
             rm_quiet(tp)
