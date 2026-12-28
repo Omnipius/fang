@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Omnipius
-"""Unit tests for ReplanGuard v2, loop isolation, recharge ordering, and file-sig caching."""
+"""Unit tests for ReplanGuard, loop isolation, recharge ordering, and file-sig caching."""
 
 import os
 import sys
@@ -58,7 +58,7 @@ def _make_runner(status=None):
     return r
 
 
-class TestReplanGuardV2(unittest.TestCase):
+class TestReplanGuardBehavior(unittest.TestCase):
     def test_unlimited_room_wide_replans(self):
         guard = ReplanGuard("stripe", plan_env_ver=0)
         for i in range(1, 28):

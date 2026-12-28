@@ -407,7 +407,7 @@ class ZeroPriorMappingAndAutoCalTests(unittest.TestCase):
         exp._thread = threading.current_thread()
         exp.stop(timeout_s=0.1)
 
-    def test_pro_review_guards_blind_arc_cancel_and_teardown(self):
+    def test_blind_arc_cancel_and_teardown_guards(self):
         import threading
         from driver.auto_calibrator import _arc_min
         from driver.frontier_explorer import _arc_min_range

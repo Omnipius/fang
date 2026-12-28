@@ -230,7 +230,7 @@ class TestFurnitureRecognition(unittest.TestCase):
         self.assertEqual(int(nav[20, 11]), 0)
         self.assertEqual(int(nav[40, 11]), 254)
 
-    def test_pro_review_v154_harmonize_and_jitter_guards(self):
+    def test_furniture_harmonize_and_jitter_guards(self):
         from map_furniture_fit import wall_dist_8
         from map_furniture_harmonize import _in_same_room, _cluster_similar_items
         # 1. Shared 8-conn Chebyshev distance gives d=3 on diagonal stub (matches split_thin_wall_keep)

@@ -208,7 +208,7 @@ class TestMapPolish(unittest.TestCase):
         self.assertEqual(int(nav[dr + 12, wc + 2]), 205)
         self.assertEqual(int(nav[dr - 10, wc + 2]), 205)
 
-    def test_pro_review_regression_guards(self):
+    def test_wall_leg_and_bevel_regression_guards(self):
         # 1. extract_wall_adjacent_legs(None, ...) must not crash
         self.assertEqual(extract_wall_adjacent_legs(None, None).size, 0)
         # 2. build_island_mask(..., snapped_only=False) keeps non-rectangular islands
@@ -287,7 +287,7 @@ class TestMapPolish(unittest.TestCase):
     def _xs_under(poly: list, x_lim: float) -> list:
         return sorted({round(pt[0], 1) for pt in poly if pt[0] < x_lim})
 
-    def test_pro_review_v154_poly_safety_guards(self):
+    def test_polygon_straighten_safety_guards(self):
         from poly_straighten import _square_corner_bevels
         bevel = [[0, 0], [50, 0], [50, 2], [52, 2], [52, 50], [0, 50]]
         snap = [list(pt) for pt in bevel]
@@ -302,7 +302,7 @@ class TestMapPolish(unittest.TestCase):
         self.assertEqual(self._xs_under(straighten_cardinal_wall_runs(alcove, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear), 20.0), [10.0, 12.0])
 
     @staticmethod
-    def _v155_thin_wall_fixture():
+    def _thin_wall_fixture():
         arr = np.full((60, 60), 205, dtype=np.uint8)
         arr[10:50, 10:50] = 254
         close = np.zeros_like(arr, dtype=bool)
@@ -318,7 +318,7 @@ class TestMapPolish(unittest.TestCase):
         raw_occ[25, 10] = False
         return raw_occ, nav_free, close
 
-    def test_v155_preserves_cabinet_tabs_noisy_sliding_door_and_stair_post(self):
+    def test_preserves_cabinet_tabs_noisy_sliding_door_and_stair_post(self):
         cab = [[10, 480], [10, 415], [60, 415], [60, 414], [100, 414], [100, 416], [103, 416], [103, 410], [115, 410], [115, 480]]
         self.assertIn((103.0, 416.0), {(round(x, 1), round(y, 1)) for x, y in straighten_cardinal_wall_runs(cab, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)})
         noisy_door = [[70, 140], [70, 92], [90, 92], [90, 88], [115, 88], [115, 89], [135, 89], [135, 87], [155, 87], [155, 88], [180, 88], [180, 85], [205, 85], [205, 86], [228, 86], [228, 85], [250, 85], [250, 140]]
@@ -327,10 +327,10 @@ class TestMapPolish(unittest.TestCase):
         self.assertEqual(min(ys_top), 85.0)
         stair_post = [[45, 1000], [45, 934], [88, 934], [88, 937], [98, 937], [98, 860], [140, 860], [140, 1000]]
         self.assertIn(937.0, {round(y, 1) for x, y in straighten_cardinal_wall_runs(stair_post, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)})
-        self._assert_v155_thin_and_ccw(cab)
+        self._assert_thin_wall_and_ccw(cab)
 
-    def _assert_v155_thin_and_ccw(self, cab: list):
-        raw_occ, nav_free, close = self._v155_thin_wall_fixture()
+    def _assert_thin_wall_and_ccw(self, cab: list):
+        raw_occ, nav_free, close = self._thin_wall_fixture()
         tk = mc._preserve_thin_wall_features(raw_occ, nav_free, resolution=0.02, close_occ=close)
         self.assertTrue(bool(np.any(tk[25:29, 10:14])))
         self.assertFalse(bool(np.any(tk[40:42, 10])))
@@ -347,7 +347,7 @@ class TestMapPolish(unittest.TestCase):
     def _mid_ys_below(poly: list, x_lo: float, x_hi: float, y_lim: float) -> list:
         return sorted({round(y, 1) for x, y in poly if x_lo <= x < x_hi and y < y_lim})
 
-    def test_v156_gradual_drift_flattens_and_jamb_wobble_cleans(self):
+    def test_gradual_drift_flattens_and_jamb_wobble_cleans(self):
         kit = [[86, 480], [86, 416.5], [102, 416.5], [102, 414.5], [151, 414.5], [151, 413.0], [156, 413.0], [156, 412.0], [179, 412.0], [179, 413.0], [201, 413.0], [201, 416.0], [204, 416.0], [204, 410.0], [220, 410.0], [220, 480]]
         out_k = straighten_cardinal_wall_runs(kit, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
         self.assertEqual(len(self._mid_ys_below(out_k, 86, 201, 440)), 1)
@@ -356,7 +356,7 @@ class TestMapPolish(unittest.TestCase):
         out_j = straighten_cardinal_wall_runs(jamb, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
         self.assertEqual(self._mid_ys_below(out_j, 60.0001, 9999.0, 110), [93.0])
 
-    def test_v156_glass_door_panel_alignment_and_negative_cases(self):
+    def test_glass_door_panel_alignment_and_negative_cases(self):
         from map_glass_panels import align_glass_door_panels
         h, w, res = 140, 260, 0.02
         fe = np.zeros((h, w), dtype=bool)
@@ -412,7 +412,7 @@ class TestMapPolish(unittest.TestCase):
         co3[48:50, 159:162] = True
         self.assertFalse(align_glass_door_panels(fe3, pruned_out, co3, vis, co3.copy(), res))
 
-    def test_v156_diagonal_corner_noise_off_island_not_restored(self):
+    def test_diagonal_corner_noise_off_island_not_restored(self):
         h, w = 80, 80
         nav_free = np.ones((h, w), dtype=bool)
         nav_free[20:41, 20:41] = False  # interior island (coffee table) r=20..40, c=20..40

@@ -393,3 +393,61 @@ def find_js_cog_violations(path: str, max_cog: int) -> list:
         depth = max(0, depth + _brace_delta(toks[idx][0], "{", "}"))
         idx += 1
     return bad
+
+
+_SEQ_NAME_RE = re.compile(
+    r"(?:^|_)(?:wave|review|sprint|ticket|iter|pass_?\d+|pr_?\d+|v\d+|[shup]\d+)(?=_|$)",
+    re.I,
+)
+_JS_TITLE_SEQ_RE = re.compile(r"\b(?:wave\b|review\b|sprint\b|ticket\b|v\d+\b)", re.I)
+
+
+def _strip_allowed_words(name: str) -> str:
+    for ok in ("preview", "Preview", "nav2", "Nav2", "vext", "Vext"):
+        name = name.replace(ok, "")
+    return name
+
+
+def _check_ast_symbol(node, rel: str):
+    import ast
+    if not isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None
+    return f"{rel}:{node.lineno} symbol {node.name}" if _SEQ_NAME_RE.search(_strip_allowed_words(node.name)) else None
+
+
+def _py_name_violations(path: str, rel: str) -> list:
+    import ast
+    with open(path, encoding="utf-8-sig") as fp:
+        tree = ast.parse(fp.read(), filename=path)
+    return [msg for node in ast.walk(tree) if (msg := _check_ast_symbol(node, rel))]
+
+
+def _js_title_violations(mjs_path: str, rel: str) -> list:
+    out = []
+    with open(mjs_path, encoding="utf-8-sig") as fp:
+        for idx, line in enumerate(fp, 1):
+            m = re.match(r"^\s*test\(\s*(['\"])(.+?)\1", line)
+            if m and _JS_TITLE_SEQ_RE.search(_strip_allowed_words(m.group(2))):
+                out.append(f"{rel}:{idx} title {m.group(2)!r}")
+    return out
+
+
+def _check_one_test_file(full: str, name: str, rel: str) -> list:
+    import os
+    out = [f"{rel}: filename"] if _SEQ_NAME_RE.search(_strip_allowed_words(os.path.splitext(name)[0])) else []
+    if name.startswith("test_") and name.endswith(".py"):
+        out.extend(_py_name_violations(full, rel))
+    elif name.endswith(".mjs"):
+        out.extend(_js_title_violations(full, rel))
+    return out
+
+
+def find_semantic_naming_violations(tests_dir: str, repo_root: str) -> list:
+    """Reject sequential wave/review/version identifiers in test filenames, symbols, and JS titles."""
+    import os
+    bad = []
+    for name in sorted(os.listdir(tests_dir)):
+        full = os.path.join(tests_dir, name)
+        if os.path.isfile(full) and name != "test_code_quality.py":
+            bad.extend(_check_one_test_file(full, name, os.path.relpath(full, repo_root).replace("\\", "/")))
+    return bad

@@ -7,7 +7,7 @@ import os
 import subprocess
 import unittest
 
-from _quality_helpers import find_js_cog_violations, py_cognitive_complexity
+from _quality_helpers import find_js_cog_violations, find_semantic_naming_violations, py_cognitive_complexity
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 NEATO_ROOT = os.path.join(REPO_ROOT, "neato_nav2")
@@ -143,6 +143,10 @@ class CodeQualityGateTests(unittest.TestCase):
     def test_no_version_assertions_in_tests(self):
         violations = [f"{rel}:{hit}" for rel, full in _iter_python_files() if _is_checked_test_file(rel, full) for hit in _find_version_assertions(full)]
         self.assertEqual(violations, [], "Version assertions found in tests:\n" + "\n".join(violations))
+
+    def test_semantic_test_naming(self):
+        violations = find_semantic_naming_violations(os.path.join(NEATO_ROOT, "tests"), REPO_ROOT)
+        self.assertEqual(violations, [], "Sequential/non-semantic test names found:\n" + "\n".join(violations))
 
     def test_no_tracked_pyc_files(self):
         if not os.path.isdir(os.path.join(REPO_ROOT, ".git")):

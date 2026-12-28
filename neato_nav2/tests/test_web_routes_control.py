@@ -314,39 +314,40 @@ class RoutesControlHandlerTests(unittest.TestCase):
 
     def test_all_registered_handlers_execute(self):
         app, mgr, mission, cal = self._make_app_ctx(running=False, engaged=False)
-        self.assertGreater(len(app.router.routes), 20)
-        rc._INDEX_HTML_CACHE[0] = None
-        with patch("builtins.open", unittest.mock.mock_open(read_data="<h1>__ROBOT_NAME__ __ASSET_VER__</h1>")), \
-             patch("web.routes_control._compute_asset_ver", return_value="1.0-abc12345"):
-            idx_resp = asyncio.run(rch.h_index(_FakeReq(app=app)))
-            self.assertEqual(idx_resp.status, 200)
-        rc._INDEX_HTML_CACHE[0] = None
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"NEATO_DATA_DIR": td}):
+            self.assertGreater(len(app.router.routes), 20)
+            rc._INDEX_HTML_CACHE[0] = None
+            with patch("builtins.open", unittest.mock.mock_open(read_data="<h1>__ROBOT_NAME__ __ASSET_VER__</h1>")), \
+                 patch("web.routes_control._compute_asset_ver", return_value="1.0-abc12345"):
+                idx_resp = asyncio.run(rch.h_index(_FakeReq(app=app)))
+                self.assertEqual(idx_resp.status, 200)
+            rc._INDEX_HTML_CACHE[0] = None
 
-        prep_resp = SimpleNamespace(headers={})
-        asyncio.run(rc._on_static_response_prepare(_FakeReq(path="/static/app.js"), prep_resp))
-        self.assertEqual(prep_resp.headers["Cache-Control"], "no-cache")
+            prep_resp = SimpleNamespace(headers={})
+            asyncio.run(rc._on_static_response_prepare(_FakeReq(path="/static/app.js"), prep_resp))
+            self.assertEqual(prep_resp.headers["Cache-Control"], "no-cache")
 
-        self.assertEqual(asyncio.run(rch.h_calib_step(_FakeReq(app=app, body={"step": "front_wall"}))).status, 200)
-        cal.fail = True
-        self.assertEqual(asyncio.run(rch.h_calib_step(_FakeReq(app=app, body={"step": "front_wall"}))).status, 409)
-        self.assertEqual(asyncio.run(rch.h_calib_apply(_FakeReq(app=app))).status, 400)
-        cal.fail = False
-        self.assertEqual(asyncio.run(rch.h_calib_apply(_FakeReq(app=app))).status, 200)
-        self.assertEqual(asyncio.run(rch.h_calib_reset(_FakeReq(app=app))).status, 200)
-        self.assertEqual(asyncio.run(rch.h_calibration(_FakeReq(app=app))).status, 200)
-        self.assertEqual(asyncio.run(rch.h_calib_step(_FakeReq(app=app, body={"step": "x"}))).status, 200)
+            self.assertEqual(asyncio.run(rch.h_calib_step(_FakeReq(app=app, body={"step": "front_wall"}))).status, 200)
+            cal.fail = True
+            self.assertEqual(asyncio.run(rch.h_calib_step(_FakeReq(app=app, body={"step": "front_wall"}))).status, 409)
+            self.assertEqual(asyncio.run(rch.h_calib_apply(_FakeReq(app=app))).status, 400)
+            cal.fail = False
+            self.assertEqual(asyncio.run(rch.h_calib_apply(_FakeReq(app=app))).status, 200)
+            self.assertEqual(asyncio.run(rch.h_calib_reset(_FakeReq(app=app))).status, 200)
+            self.assertEqual(asyncio.run(rch.h_calibration(_FakeReq(app=app))).status, 200)
+            self.assertEqual(asyncio.run(rch.h_calib_step(_FakeReq(app=app, body={"step": "x"}))).status, 200)
 
-        mgr._running = True
-        self.assertEqual(asyncio.run(rch.h_calib_step(_FakeReq(app=app, body={"step": "x"}))).status, 409)
-        self.assertEqual(asyncio.run(rch.h_diag_run(_FakeReq(app=app, match_info={"id": "ok"}))).status, 200)
-        self.assertEqual(asyncio.run(rch.h_diag_run(_FakeReq(app=app, match_info={"id": "miss"}))).status, 404)
-        self.assertTrue(_resp_json(asyncio.run(rch.h_stop(_FakeReq(app=app, body={"dock": True}))))["docking"])
-        self.assertTrue(_resp_json(asyncio.run(rch.h_nav(_FakeReq(app=app, body={"x": 1.0, "y": 2.0, "yaw": 0.5}))))["success"])
-        self.assertTrue(_resp_json(asyncio.run(rch.h_initialpose(_FakeReq(app=app, body={"x": 1.0, "y": 2.0}))))["success"])
-        self.assertTrue(_resp_json(asyncio.run(rch.h_relocalize(_FakeReq(app=app, body={"force_global": True}))))["success"])
-        for fn in (rch.h_meta, rch.h_state, rch.h_wake, rch.h_sleep, rch.h_engage, rch.h_undock, rch.h_uart_recover, rch.h_error_clear, rch.h_diag, rch.h_disengage, rch.h_estop, rch.h_dock, rch.h_auto_cal_start, rch.h_auto_cal_stop, rch.h_auto_cal_status):
-            self.assertEqual(asyncio.run(fn(_FakeReq(app=app))).status, 200)
-        self.assertEqual(asyncio.run(rch.make_driver_post_handler("vacuum_on")(_FakeReq(app=app))).status, 200)
+            mgr._running = True
+            self.assertEqual(asyncio.run(rch.h_calib_step(_FakeReq(app=app, body={"step": "x"}))).status, 409)
+            self.assertEqual(asyncio.run(rch.h_diag_run(_FakeReq(app=app, match_info={"id": "ok"}))).status, 200)
+            self.assertEqual(asyncio.run(rch.h_diag_run(_FakeReq(app=app, match_info={"id": "miss"}))).status, 404)
+            self.assertTrue(_resp_json(asyncio.run(rch.h_stop(_FakeReq(app=app, body={"dock": True}))))["docking"])
+            self.assertTrue(_resp_json(asyncio.run(rch.h_nav(_FakeReq(app=app, body={"x": 1.0, "y": 2.0, "yaw": 0.5}))))["success"])
+            self.assertTrue(_resp_json(asyncio.run(rch.h_initialpose(_FakeReq(app=app, body={"x": 1.0, "y": 2.0}))))["success"])
+            self.assertTrue(_resp_json(asyncio.run(rch.h_relocalize(_FakeReq(app=app, body={"force_global": True}))))["success"])
+            for fn in (rch.h_meta, rch.h_state, rch.h_wake, rch.h_sleep, rch.h_engage, rch.h_undock, rch.h_uart_recover, rch.h_error_clear, rch.h_diag, rch.h_disengage, rch.h_estop, rch.h_dock, rch.h_auto_cal_start, rch.h_auto_cal_stop, rch.h_auto_cal_status):
+                self.assertEqual(asyncio.run(fn(_FakeReq(app=app))).status, 200)
+            self.assertEqual(asyncio.run(rch.make_driver_post_handler("vacuum_on")(_FakeReq(app=app))).status, 200)
 
 
 if __name__ == "__main__":

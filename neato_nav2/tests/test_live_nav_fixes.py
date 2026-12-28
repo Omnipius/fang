@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Omnipius
-"""Unit tests for v172 live-run fixes: anti-double-back, close-range hit-only live_env, post-skip entry."""
+"""Unit tests for anti-double-back, close-range hit-only live_env, and post-skip entry."""
 
 import json
 import math
@@ -191,7 +191,7 @@ class TestFixDTerrainHazard(unittest.TestCase):
         # Normal flat floor driving
         ok, _, _ = eval_terrain_hazard({"tier": 1, "dpos": 0.02, "dyaw_deg": 1.5, "cur_err": 0.04, "best_err": 0.03}, [], 10.0, 0.05, 0.0, 0.5)
         self.assertFalse(ok)
-        # Exact v175 single-scan translational spike followed by clean scan clears window
+        # Single-scan translational spike followed by clean scan clears window
         ok_spk, _, win = eval_terrain_hazard({"tier": 1, "dpos": 0.25, "dyaw_deg": 1.0, "cur_err": 0.100, "best_err": 0.012}, [], 10.0, 0.05, 0.0, 0.5)
         self.assertFalse(ok_spk)
         self.assertEqual(len(win), 1)
@@ -322,7 +322,7 @@ class _GuardHarness(LocalizationMixin):
         self.sent.append(line)
 
 
-class TestV175LiveRunFixes(unittest.TestCase):
+class TestLiveNavigationRecoveryGuards(unittest.TestCase):
     def test_zone_live_env_sig_is_json_serializable(self):
         base = np.full((20, 20), 254, dtype=np.uint8)
         live = np.array(base, copy=True)

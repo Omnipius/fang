@@ -650,7 +650,7 @@ test('onboarding shows on unmapped meta and floor CRUD/revert work cleanly', asy
   assert.ok(fetches.length >= 0);
 });
 
-test('Wave E: toasts, HTTP 200 success:false honesty, theme, rotation, a11y, and round hull', async () => {
+test('Toasts, HTTP 200 success:false honesty, theme, rotation, a11y, and round hull', async () => {
   const { sandbox, getEl, storageMap } = loadAppSandbox();
   // HTTP 200 {success:false} shows toast & does not overwrite preview or claim success
   vm.runInContext(`preview = { segments: [[0, 0, 'stripe']] };`, sandbox);
@@ -737,7 +737,7 @@ test('Wave E: toasts, HTTP 200 success:false honesty, theme, rotation, a11y, and
   assert.match(html, /<details class="legend-sec"/);
 });
 
-test('Wave G UI fixes: upright rotated text, zoom+rotate recompute, Ctrl+Z guards, sorted dividerLabel, standby docked', () => {
+test('Upright rotated text, zoom+rotate recompute, Ctrl+Z guards, sorted dividerLabel, standby docked', () => {
   const { sandbox, getEl } = loadAppSandbox();
   const rots = [];
   sandbox.__rots = rots;
@@ -782,7 +782,7 @@ test('Wave G UI fixes: upright rotated text, zoom+rotate recompute, Ctrl+Z guard
   assert.doesNotMatch(css, /button:disabled\{opacity:0\.45/);
 });
 
-test('Wave H UI fixes: right-click/blur pointer reset, calib draft button, divider undo, engaged invalid fuel', async () => {
+test('Right-click/blur pointer reset, calib draft button, divider undo, engaged invalid fuel', async () => {
   const { sandbox, getEl } = loadAppSandbox();
   // Right-click ignored by handlePointerDown
   vm.runInContext(`meta = { width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }; activePointers.clear();`, sandbox);
@@ -957,7 +957,7 @@ test('bidirectional divider/zone highlight, room .selected, Escape/prune/reset c
   assert.equal(vm.runInContext('highlightedItem', sandbox), null);
 
   assert.equal(sandbox.formatHeaderStatus({ engaged: true }, null)[0], 'Ready');
-  // Wave I: Mission fault/recharging/stopping header status, Raw Fuel 0%, and pose selection
+  // Mission fault/recharging/stopping header status, Raw Fuel 0%, and pose selection
   vm.runInContext(`st = { mission: { state: 'fault' }, status: { engaged: false } };`, sandbox);
   assert.equal(sandbox.formatHeaderStatus({ engaged: false }, null)[0], 'Fault');
   vm.runInContext(`st = { mission: { state: 'recharging' }, status: { engaged: false } };`, sandbox);
@@ -1012,7 +1012,7 @@ test('bidirectional divider/zone highlight, room .selected, Escape/prune/reset c
   assert.match(css, /\.item\.selectable\{/);
 });
 
-test('Wave J UI fixes: role=button Enter guard, mapping Stop, startup banner, large path delta, Escape menu, calib failure, fault priority', async () => {
+test('Role=button Enter guard, mapping Stop, startup banner, large path delta, Escape menu, calib failure, fault priority', async () => {
   const ctx = loadAppSandbox((url) => {
     if (url.includes('api/meta')) return { ok: false, status: 503, json: async () => ({ error: 'Meta down' }) };
     if (url.includes('api/floors')) return { ok: false, status: 404, json: async () => ({ error: 'Not found' }) };
@@ -1067,7 +1067,7 @@ test('Wave J UI fixes: role=button Enter guard, mapping Stop, startup banner, la
   assert.doesNotThrow(() => sandbox.restoreFocusedKey('ko:a"b\\c'));
 });
 
-test('Wave K UI fixes: Stop Map label/confirm, docking block, suffix mismatch refetch, alignMenuBody, focus return, malformed meta, non-404 floors', async () => {
+test('Stop Map label/confirm, docking block, suffix mismatch refetch, alignMenuBody, focus return, malformed meta, non-404 floors', async () => {
   const ctx = loadAppSandbox((url) => {
     if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 0, height: 0, origin: null }) };
     if (url.includes('api/floors')) return { ok: false, status: 500, json: async () => ({ error: 'Boom' }) };
@@ -1125,7 +1125,7 @@ test('Wave K UI fixes: Stop Map label/confirm, docking block, suffix mismatch re
   assert.equal(focused, true);
 });
 
-test('Wave L UI fixes: inactive floor delete, startup error isolation, pollEpoch, safe mutations, calib busy, live-region guard, simPath clear, h1/wrap', async () => {
+test('Inactive floor delete, startup error isolation, pollEpoch, safe mutations, calib busy, live-region guard, simPath clear, h1/wrap', async () => {
   let failFloors = false;
   let failMeta = false;
   const ctx = loadAppSandbox((url, opt) => {
@@ -1210,7 +1210,7 @@ test('Wave L UI fixes: inactive floor delete, startup error isolation, pollEpoch
   assert.match(css, /--map-max-h:58vh/);
 });
 
-test('Wave M UI fixes: epoch-safe fetchMissionState, syncActiveFloor self-reload, img seq/onerror, horizontal wheel, active preview disabled, menu clamp, calib aria', async () => {
+test('Epoch-safe fetchMissionState, syncActiveFloor self-reload, img seq/onerror, horizontal wheel, active preview disabled, menu clamp, calib aria', async () => {
   let stateResp = { active_floor: 'f1', mission: { state: 'idle', actual_path_offset: 0, actual_path: [[1, 1, 1]] }, status: { engaged: false } };
   let failActivate = false;
   let failReloadMeta = false;
@@ -1278,7 +1278,7 @@ test('Wave M UI fixes: epoch-safe fetchMissionState, syncActiveFloor self-reload
   assert.match(html, /id="btn_calib_cpp"[^>]*aria-controls="calib_cpp"/);
 });
 
-test('Wave N UI fixes: stale epoch guard in applySyncedState, touch pinch guard, cleaned onErr reset, preview preserve on failed clean, fallback focus', async () => {
+test('Stale epoch guard in applySyncedState, touch pinch guard, cleaned onErr reset, preview preserve on failed clean, fallback focus', async () => {
   let cleanResp = { ok: false, status: 500, json: async () => ({ success: false, message: 'Clean failed' }) };
   const ctx = loadAppSandbox((url) => {
     if (url.includes('api/clean_zones')) return cleanResp;
@@ -1345,7 +1345,7 @@ test('Wave N UI fixes: stale epoch guard in applySyncedState, touch pinch guard,
   assert.equal(summaryFocused, true);
 });
 
-test('Wave O UI fixes: floor reload epoch guards, touchPinching unwedge, clearPlanOverlays, drawEpoch save race, undo drag reset, drawbar focus return, zone op guard, clean empty resp', async () => {
+test('Floor reload epoch guards, touchPinching unwedge, clearPlanOverlays, drawEpoch save race, undo drag reset, drawbar focus return, zone op guard, clean empty resp', async () => {
   let cleanResp = { ok: true, status: 200, json: async () => ({}) };
   let holdSave = null;
   const ctx = loadAppSandbox((url) => {
@@ -1416,7 +1416,7 @@ test('Wave O UI fixes: floor reload epoch guards, touchPinching unwedge, clearPl
   sandbox.loadFloors = origLoadFloors;
 });
 
-test('Wave P UI fixes: loadFloors seq/bool guard, reload abort on failed loadFloors, undo focus return, save focus return, clean stats clear, mobile select 44px', async () => {
+test('LoadFloors seq/bool guard, reload abort on failed loadFloors, undo focus return, save focus return, clean stats clear, mobile select 44px', async () => {
   let failFloors = false;
   let holdFloors = null;
   let cleanResp = { ok: true, status: 200, json: async () => ({ success: true }) };
@@ -1465,7 +1465,7 @@ test('Wave P UI fixes: loadFloors seq/bool guard, reload abort on failed loadFlo
   assert.match(css, /@media\(max-width:760px\)\{[\s\S]*select,input\[type=text\],input\[type=number\],textarea\{min-height:44px;font-size:16px\}/);
 });
 
-test('Wave Q UI fixes: drawbar focus capture/restore, non-stealing focus, preview clear, floor commit guard, startup error, fallback select sync, mobile 44px', async () => {
+test('Drawbar focus capture/restore, non-stealing focus, preview clear, floor commit guard, startup error, fallback select sync, mobile 44px', async () => {
   let failZoneSave = true;
   let failMeta = false;
   let failFloors = false;
@@ -1563,7 +1563,7 @@ test('Wave Q UI fixes: drawbar focus capture/restore, non-stealing focus, previe
   assert.match(css, /@media\(max-width:760px\)\{[\s\S]*\.adv-box>summary\{min-height:44px/);
 });
 
-test('Wave R UI fixes: running preview clear, retry guard, quiet rollback, calib paused/stopping, stale preview/sim drop, mission stats clear, mobile labels/dlg wrap', async () => {
+test('Running preview clear, retry guard, quiet rollback, calib paused/stopping, stale preview/sim drop, mission stats clear, mobile labels/dlg wrap', async () => {
   let holdPreview = null;
   let floorStatus = 404;
   const ctx = loadAppSandbox((url) => {
@@ -1628,7 +1628,7 @@ test('Wave R UI fixes: running preview clear, retry guard, quiet rollback, calib
   assert.match(css, /@media\(max-width:760px\)\{[\s\S]*\.item>label,\.item\.selectable>\.row-lbl\{min-height:44px/);
 });
 
-test('Wave S UI fixes: stale poll keeps clean stats, pollPending re-poll, preview duplicate guard & busy check, retryApiStartup safety, 409 poll resync, label wrap', async () => {
+test('Stale poll keeps clean stats, pollPending re-poll, preview duplicate guard & busy check, retryApiStartup safety, 409 poll resync, label wrap', async () => {
   let holdPreview = null;
   let resolveCount = 0;
   let failFloors = true;
@@ -1699,7 +1699,7 @@ test('Wave S UI fixes: stale poll keeps clean stats, pollPending re-poll, previe
   assert.match(css, /\.item label\{[^}]*overflow-wrap:anywhere/);
 });
 
-test('Wave T UI fixes: withBusy re-enable & focus restore, runApiRetry pollPending/timer recovery, calib 409 resync, banner flicker guard, room toggle planOverlaySeq', async () => {
+test('WithBusy re-enable & focus restore, runApiRetry pollPending/timer recovery, calib 409 resync, banner flicker guard, room toggle planOverlaySeq', async () => {
   let statePolls = 0;
   let calibGets = 0;
   let calibStatus = 409;
@@ -1751,7 +1751,7 @@ test('Wave T UI fixes: withBusy re-enable & focus restore, runApiRetry pollPendi
   assert.equal(vm.runInContext('planOverlaySeq', sandbox), seq0 + 2);
 });
 
-test('Wave U UI fixes: calibLoadSeq stale guard, applyCalib okMsg, menu focus, pollLoadError banner & retry focus, room toggle overlay clear', async () => {
+test('CalibLoadSeq stale guard, applyCalib okMsg, menu focus, pollLoadError banner & retry focus, room toggle overlay clear', async () => {
   let resolveStaleCalib = null;
   let stateFail = false;
   const ctx = loadAppSandbox((url) => {
@@ -1826,7 +1826,7 @@ test('Wave U UI fixes: calibLoadSeq stale guard, applyCalib okMsg, menu focus, p
   assert.ok(vm.runInContext('preview', sandbox) !== null);
 });
 
-test('Wave V UI fixes: retry real withBusy focus, hidden ancestor check, calib 409 persist, immediate abort, preview dismiss, pollPending drain, pinch click suppress', async () => {
+test('Retry real withBusy focus, hidden ancestor check, calib 409 persist, immediate abort, preview dismiss, pollPending drain, pinch click suppress', async () => {
   let stateOk = true;
   let calibActive = true;
   let stepRefreshFail = false;
@@ -1906,7 +1906,7 @@ test('Wave V UI fixes: retry real withBusy focus, hidden ancestor check, calib 4
   assert.ok(vm.runInContext('suppressClickUntil', sandbox) >= beforeTs + 300);
 });
 
-test('Wave W UI fixes: normal clicks pass through endPinch, calibApply disabled during action, focus restore & modal guard, deep/drawbar hidden, err_banner focus, hidden finishApiRetry', async () => {
+test('Normal clicks pass through endPinch, calibApply disabled during action, focus restore & modal guard, deep/drawbar hidden, err_banner focus, hidden finishApiRetry', async () => {
   let holdCalib = null;
   let calibGets = 0;
   let stateGets = 0;
@@ -1991,7 +1991,7 @@ test('Wave W UI fixes: normal clicks pass through endPinch, calibApply disabled 
   doc.hidden = false;
 });
 
-test('Wave X UI fixes: calibModalEpoch survives poll, cancel clears on idle, pointerup id guard, click clears suppressUntil, hidden finishPollCycle, banner/toast focus, engage inMap, calibApply html disabled', async () => {
+test('CalibModalEpoch survives poll, cancel clears on idle, pointerup id guard, click clears suppressUntil, hidden finishPollCycle, banner/toast focus, engage inMap, calibApply html disabled', async () => {
   let rejectCancel = null;
   let cancelGetResp = { active: false, draft: {}, message: 'Cancelled' };
   let stateCalls = 0;
@@ -2069,7 +2069,7 @@ test('Wave X UI fixes: calibModalEpoch survives poll, cancel clears on idle, poi
   assert.match(html, /id="btn_calib_apply"[^>]*disabled/);
 });
 
-test('Wave Y UI fixes: pointerId move guard, clearDragPanState, calibTimer cleared on error, calibCancelPending persists while active, openCalib resets text, visibilitychange clears pollTimer', async () => {
+test('PointerId move guard, clearDragPanState, calibTimer cleared on error, calibCancelPending persists while active, openCalib resets text, visibilitychange clears pollTimer', async () => {
   let rejectCancel = null;
   let calGet = { active: false, draft: {}, message: 'Spin complete' };
   const ctx = loadAppSandbox((url) => {
@@ -2139,7 +2139,7 @@ test('Wave Y UI fixes: pointerId move guard, clearDragPanState, calibTimer clear
   doc.hidden = false;
 });
 
-test('Wave Z review v23: active calib error polling, visibility pause, openCalib reset, idle cancel, and touch pinch guard', async () => {
+test('Active calib error polling, visibility pause, openCalib reset, idle cancel, and touch pinch guard', async () => {
   let cancelReply = { success: false, error: 'cancel busy' };
   let calGets = 0;
   let calGet = { active: true, draft: { right_wall: { wall_sensor_zero_mm: 42 } }, progress: 1, total_steps: 4, message: 'Measuring' };
@@ -2193,7 +2193,7 @@ test('Wave Z review v23: active calib error polling, visibility pause, openCalib
   assert.equal(vm.runInContext('activePointers.size', sandbox), 0);
 });
 
-test('Wave AA review v24: transient refreshCalib retry, pinch click release, real cancel idle shape, openCalib loading disable, colorWithAlpha', async () => {
+test('Transient refreshCalib retry, pinch click release, real cancel idle shape, openCalib loading disable, colorWithAlpha', async () => {
   let failCalib = false;
   let calReply = { active: true, draft: {}, progress: 1, total_steps: 4, message: 'Spinning' };
   const ctx = loadAppSandbox(async (url) => {
@@ -2242,7 +2242,7 @@ test('Wave AA review v24: transient refreshCalib retry, pinch click release, rea
   assert.equal(sandbox.colorWithAlpha('#112233', '55', 'fallback'), '#11223355');
 });
 
-test('Wave AB review v25: renameToggleZone fresh state, cancel 503 recovery, and defensive render guards', async () => {
+test('RenameToggleZone fresh state, cancel 503 recovery, and defensive render guards', async () => {
   const posts = [];
   let failCal = false;
   const ctx = loadAppSandbox(async (url, opts) => {
@@ -2288,7 +2288,7 @@ test('Wave AB review v25: renameToggleZone fresh state, cancel 503 recovery, and
   sandbox.drawOneRoomZone({ id: 'empty', name: 'Empty', polygon: [] }, '#112233');
 });
 
-test('Wave AC review v26: calibPollErrShown precedence, unified zone lock/epoch/update_only, strict meta & pinch residual', async () => {
+test('CalibPollErrShown precedence, unified zone lock/epoch/update_only, strict meta & pinch residual', async () => {
   const posts = [];
   let calReply = { active: true, draft: {}, progress: 1, total_steps: 4, message: 'Spinning' };
   const ctx = loadAppSandbox(async (url, opts) => {
@@ -2348,7 +2348,7 @@ test('Wave AC review v26: calibPollErrShown precedence, unified zone lock/epoch/
   assert.ok(vm.runInContext('suppressClickUntil', sandbox) > Date.now());
 });
 
-test('Wave AD review v27: loadMeta strictness, malformed zones normalization, cancel bypass, resetPointerState, and render guards', async () => {
+test('LoadMeta strictness, malformed zones normalization, cancel bypass, resetPointerState, and render guards', async () => {
   let metaResp = { width: 10, height: 10, resolution: true, origin: [0, 0] };
   let cancelCalled = false;
   let zonesResp = { cleaning_zones: [null, { id: 'r1', name: 'R1', polygon: [[0, 0], [2, 0], [2, 2]] }], keepout_zones: [], brush_off_zones: [], room_dividers: [null] };
@@ -2403,7 +2403,7 @@ test('Wave AD review v27: loadMeta strictness, malformed zones normalization, ca
   sandbox.drawLiveScan({});
 });
 
-test('Wave AE review v28: calib concurrency refcount, cancel err preservation, eventWorldXY null guards, strict zones/meta, floor switch, and render guards', async () => {
+test('Calib concurrency refcount, cancel err preservation, eventWorldXY null guards, strict zones/meta, floor switch, and render guards', async () => {
   let resolveStep, resolveCancel, zonesRefreshCalls = 0, navCalls = 0;
   let badZonesMode = 'none';
   const ctx = loadAppSandbox(async (url) => {
@@ -2492,7 +2492,7 @@ test('Wave AE review v28: calib concurrency refcount, cancel err preservation, e
   sandbox.drawRobotHull({ amcl: [NaN, 0, 0], odom: [0.5, 0.5, 0] });
 });
 
-test('Wave AF review v29: stale active calib refresh, focus restore, strict isFinitePose/floors, cleanZoneItems parity, __default__ lock, and calib hints', async () => {
+test('Stale active calib refresh, focus restore, strict isFinitePose/floors, cleanZoneItems parity, __default__ lock, and calib hints', async () => {
   let resolveStep, resolveCancel, calibGets = 0, floorsResp = {};
   const ctx = loadAppSandbox(async (url) => {
     if (url === 'api/calibration/step') return new Promise((r) => { resolveStep = r; });
@@ -2563,7 +2563,7 @@ test('Wave AF review v29: stale active calib refresh, focus restore, strict isFi
   assert.equal(dupRan, false);
 });
 
-test('Wave AG review v30: reopened calib refresh, strict floors validation, isZoneEnabled parity, stale err preserve, scanAge, progress, highlight, drawRobotHull', async () => {
+test('Reopened calib refresh, strict floors validation, isZoneEnabled parity, stale err preserve, scanAge, progress, highlight, drawRobotHull', async () => {
   let resolveStep, calibGets = 0, floorsResp = { floors: [null], active_floor: 'main' };
   const posts = [];
   const ctx = loadAppSandbox(async (url, opts) => {
@@ -2633,7 +2633,7 @@ test('Wave AG review v30: reopened calib refresh, strict floors validation, isZo
   assert.ok(vm.runInContext('globalThis.__rx', sandbox) > 10);
 });
 
-test('Wave AH review v31: isStrEnabled Python parity, reopened cancel 409 preserve, active_floor validation, strict scan_age_s, and round hull radius', async () => {
+test('IsStrEnabled Python parity, reopened cancel 409 preserve, active_floor validation, strict scan_age_s, and round hull radius', async () => {
   let resolveStep, rejectCancel, floorsResp = { floors: [{ id: 'main', name: 'Main' }], active_floor: {} };
   const ctx = loadAppSandbox(async (url) => {
     if (url === 'api/calibration/step') return new Promise((r) => { resolveStep = r; });
@@ -2685,7 +2685,7 @@ test('Wave AH review v31: isStrEnabled Python parity, reopened cancel 409 preser
   assert.ok(radii.length === 2 && radii.every((r) => Number.isFinite(r) && r > 10));
 });
 
-test('Wave AI review v32: pre-reopen calib settle order, PEP 515 parity, floor null/trim/delete guards, round radius, battery & dock guards', async () => {
+test('Pre-reopen calib settle order, underscore numeric parity, floor null/trim/delete guards, round radius, battery & dock guards', async () => {
   let resolveStep, resolveCancel;
   let floorsResp = { floors: [{ id: 'main', name: 'Main' }, { id: 'up', name: 'Up' }], active_floor: null, active_floor_id: 'up' };
   const calls = [];
@@ -2742,7 +2742,7 @@ test('Wave AI review v32: pre-reopen calib settle order, PEP 515 parity, floor n
   assert.equal(sandbox.dockWorldOrigin({ x: '', y: false }), null);
 });
 
-test('Wave AJ review v33: floor reset clears zones, calib_active locks, multi-sign radix, whitespace active_floor, battery/raw/dock/calib summary guards', async () => {
+test('Floor reset clears zones, calib_active locks, multi-sign radix, whitespace active_floor, battery/raw/dock/calib summary guards', async () => {
   const calls = [];
   const ctx = loadAppSandbox(async (url, opts) => {
     calls.push({ url, method: opts?.method || 'GET' });
@@ -2790,7 +2790,7 @@ test('Wave AJ review v33: floor reset clears zones, calib_active locks, multi-si
   assert.equal(vm.runInContext('highlightedItem', sandbox), null);
 });
 
-test('Wave AK review v34: st.calib_active modal/dock locks, draw floor guard, switchFloor sync, stopClean recheck, trim/name/rawFuel/array parity', async () => {
+test('Calib_active modal/dock locks, draw floor guard, switchFloor sync, stopClean recheck, trim/name/rawFuel/array parity', async () => {
   const posts = [];
   let resolveConfirm = null;
   const ctx = loadAppSandbox(async (url, opts) => {
@@ -2829,7 +2829,7 @@ test('Wave AK review v34: st.calib_active modal/dock locks, draw floor guard, sw
   assert.equal(renameBtn.getAttribute('aria-label'), 'Rename r1');
 });
 
-test('Wave AL review v35: empty-zone preview/sim, dock floorPending, floor_select lock, meta reset, poll order, stopMapping recheck, fuel/calib/nav guards', async () => {
+test('Empty-zone preview/sim, dock floorPending, floor_select lock, meta reset, poll order, stopMapping recheck, fuel/calib/nav guards', async () => {
   const posts = [];
   const ctx = loadAppSandbox(async (url, opts) => {
     if ((opts?.method || 'GET') !== 'GET') posts.push(url);
@@ -2925,7 +2925,7 @@ test('Room rename dialog includes color swatches and custom color picker with pe
   assert.notEqual(sandbox.distinctRoomColor({ id: 'd', color: '#12ab34' }, 1, used2), '#12ab34');
 });
 
-test('Wave AM review v36: U1-U10 plan abort/mutual-exclusion, dirty color flag, arrow keys, invalid hex, live_obs poll gate, raw fuel', async () => {
+test('Plan abort/mutual-exclusion, dirty color flag, arrow keys, invalid hex, live_obs poll gate, raw fuel', async () => {
   const posts = [];
   const ctx = loadAppSandbox(async (url, opts) => {
     if ((opts?.method || 'GET') !== 'GET') posts.push({ url, body: JSON.parse(opts.body) });
@@ -2975,7 +2975,7 @@ test('Wave AM review v36: U1-U10 plan abort/mutual-exclusion, dirty color flag, 
   assert.equal(ctx.createdImages.length, prevImgs);
 });
 
-test('Wave AN review v37: U1 HTMLCollection swatches, U2-U5/U7 plan abort/timeout/aria-live, H7 auto_cal', async () => {
+test('HTMLCollection swatches, plan abort/timeout/aria-live, and auto_cal guard', async () => {
   const toasts = [];
   const intervals = [];
   let pendingResolve = null;
@@ -3046,7 +3046,7 @@ test('Wave AN review v37: U1 HTMLCollection swatches, U2-U5/U7 plan abort/timeou
   assert.equal(getEl('preview_stats').innerText, '');
 });
 
-test('Wave AO user findings: Set Pose drag & aim, rect/round/d_shape hull, multi-robot, tuning, manual/preset calib', async () => {
+test('Set Pose drag & aim, rect/round/d_shape hull, multi-robot, tuning, manual/preset calib', async () => {
   const calls = [];
   const ctx = loadAppSandbox(async (url, opts) => {
     const body = opts?.body ? JSON.parse(opts.body) : null;
@@ -3132,7 +3132,7 @@ test('Wave AO user findings: Set Pose drag & aim, rect/round/d_shape hull, multi
   assert.equal(getEl('menu_settings').open, false);
 });
 
-test('Wave AP: v38 UI/UX fixes (hidden CSS, pointercancel, validation, dirty guard, tuning defaults)', async () => {
+test('Hidden CSS, pointercancel, validation, dirty guard, and tuning defaults', async () => {
   const css = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
   const html = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'index.html'), 'utf8');
   assert.match(css, /\.menu-field\[hidden\],\.dlg-color-wrap\[hidden\]\{display:none\}/);
@@ -3241,7 +3241,7 @@ test('Wave AP: v38 UI/UX fixes (hidden CSS, pointercancel, validation, dirty gua
   assert.equal(fakeBody.style.right, '');
 });
 
-test('Wave AQ: v39 UI/UX fixes (switchRobot map refresh, pose race, int tuning, epochs, aria-describedby)', async () => {
+test('SwitchRobot map refresh, pose race, int tuning, epochs, and aria-describedby', async () => {
   const css = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
   const html = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'index.html'), 'utf8');
   assert.match(css, /\.tuning-row button,\.tuning-row input\[type="checkbox"\]\{justify-self:start\}/);
@@ -3295,7 +3295,7 @@ test('Wave AQ: v39 UI/UX fixes (switchRobot map refresh, pose race, int tuning, 
   assert.equal(vm.runInContext('activeCalibFlag', sandbox), true);
 });
 
-test('Wave AR: v40 UI/UX fixes (autoCal polling/cancel, switchRobot reload check, tuning pin/disable, pose hint, error fallback)', async () => {
+test('AutoCal polling/cancel, switchRobot reload check, tuning pin/disable, pose hint, error fallback', async () => {
   const css = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
   assert.match(css, /\.tuning-row>label\{min-height:44px;display:flex;align-items:center\}/);
 
