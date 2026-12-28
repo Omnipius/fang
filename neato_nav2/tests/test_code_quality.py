@@ -161,8 +161,8 @@ class CodeQualityGateTests(unittest.TestCase):
         self.assertEqual(tracked, [], f"Tracked .pyc files found: {tracked}")
 
     def test_nav2_bridge_bundle_in_sync(self):
-        parts_dir = os.path.join(REPO_ROOT, "config", "comp", "nav2_bridge")
-        out_path = os.path.join(REPO_ROOT, "config", "comp", "nav2_tcp_bridge.h")
+        parts_dir = os.path.join(REPO_ROOT, "firmware", "esp32_bridge", "parts")
+        out_path = os.path.join(REPO_ROOT, "firmware", "esp32_bridge", "nav2_tcp_bridge.h")
         bundler = os.path.join(REPO_ROOT, "scripts", "bundle_nav2_bridge.py")
         if not (os.path.isdir(parts_dir) and os.path.exists(out_path) and os.path.exists(bundler)):
             self.skipTest("nav2_bridge bundle files not present")

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Omnipius
-"""Deterministic bundler for config/comp/nav2_bridge/*.h -> config/comp/nav2_tcp_bridge.h."""
+"""Deterministic bundler for firmware/esp32_bridge/parts/*.h -> firmware/esp32_bridge/nav2_tcp_bridge.h."""
 
 import argparse
 import hashlib
@@ -9,8 +9,8 @@ import shutil
 import sys
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-DEFAULT_PARTS_DIR = os.path.join(REPO_ROOT, "config", "comp", "nav2_bridge")
-DEFAULT_OUT_PATH = os.path.join(REPO_ROOT, "config", "comp", "nav2_tcp_bridge.h")
+DEFAULT_PARTS_DIR = os.path.join(REPO_ROOT, "firmware", "esp32_bridge", "parts")
+DEFAULT_OUT_PATH = os.path.join(REPO_ROOT, "firmware", "esp32_bridge", "nav2_tcp_bridge.h")
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -58,7 +58,7 @@ def _write_bundle(out_path: str, bundled: bytes, ha_copy: str) -> int:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="Bundle nav2_bridge/*.h into nav2_tcp_bridge.h")
+    ap = argparse.ArgumentParser(description="Bundle firmware/esp32_bridge/parts/*.h into nav2_tcp_bridge.h")
     ap.add_argument("--parts-dir", default=DEFAULT_PARTS_DIR)
     ap.add_argument("--out", default=DEFAULT_OUT_PATH)
     ap.add_argument("--ha-copy", default="")

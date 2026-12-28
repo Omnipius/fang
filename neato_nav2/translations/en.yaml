@@ -76,7 +76,7 @@ configuration:
     description: Drop-sensor distance threshold triggering brake/retract and cliff exclusion stamping.
   robot_backend:
     name: Robot Backend
-    description: Hardware transport backend (fang_esp32 for Fang TCP:9100 bridge, or ros2_cmd_vel for generic ROS 2 /cmd_vel robots).
+    description: Hardware transport backend (esp32_bridge for the standalone ESP32 TCP:9100 bridge, ros2_cmd_vel for generic ROS 2 /cmd_vel robots, or legacy fang_esp32 alias).
   chassis_shape:
     name: Chassis Shape
     description: Robot footprint geometry used for clearance checks and Nav2 planning (d_shape or round).

@@ -10,8 +10,8 @@ import types
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(TESTS_DIR, "..", ".."))
 APP_DIR = os.path.abspath(os.path.join(TESTS_DIR, "..", "app"))
-BRIDGE_PARTS_DIR = os.path.join(REPO_ROOT, "config", "comp", "nav2_bridge")
-BRIDGE_BUNDLE_PATH = os.path.join(REPO_ROOT, "config", "comp", "nav2_tcp_bridge.h")
+BRIDGE_PARTS_DIR = os.path.join(REPO_ROOT, "firmware", "esp32_bridge", "parts")
+BRIDGE_BUNDLE_PATH = os.path.join(REPO_ROOT, "firmware", "esp32_bridge", "nav2_tcp_bridge.h")
 
 
 def read_repo_text(*parts: str) -> str:
@@ -22,12 +22,12 @@ def read_repo_text(*parts: str) -> str:
 
 def read_fw_header(name: str) -> str:
     """Read a firmware bridge header part by filename."""
-    return read_repo_text("config", "comp", "nav2_bridge", name)
+    return read_repo_text("firmware", "esp32_bridge", "parts", name)
 
 
 def read_fw_bundle() -> str:
     """Read the bundled single-file firmware bridge header."""
-    return read_repo_text("config", "comp", "nav2_tcp_bridge.h")
+    return read_repo_text("firmware", "esp32_bridge", "nav2_tcp_bridge.h")
 
 
 class FakeWebResp:

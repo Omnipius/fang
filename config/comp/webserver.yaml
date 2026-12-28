@@ -1,3 +1,0 @@
-web_server:
-  port: 80
-  js_url: "https://cdn.jsdelivr.net/gh/philip2809/neato-brainslug@main/config/js/${version}.js"

@@ -80,7 +80,7 @@ class YamlPropsAndFirmwareSafetyTests(unittest.TestCase):
                 self.assertFalse((mir / name).exists())
 
     def test_firmware_raw_clean_analyzer_queue_guards_and_recovery_stops(self):
-        bundle = (REPO / "config" / "comp" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
+        bundle = (REPO / "firmware" / "esp32_bridge" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
         self.assertIn("inline void set_raw_clean_state(", bundle)
         self.assertIn("inline void analyze_raw_clean_motor_cmd(", bundle)
         vac_blk = bundle[bundle.index('if (starts_with(line, "#VAC "))'):bundle.index('if (starts_with(line, "#BRUSH "))')]
@@ -186,7 +186,7 @@ class YamlPropsAndFirmwareSafetyTests(unittest.TestCase):
             self.assertEqual(out["dock_wall_side"], "none")
 
     def test_firmware_safe_stop_token_strip_dequeue_and_ros2_disengage_cancel(self):
-        bundle = (REPO / "config" / "comp" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
+        bundle = (REPO / "firmware" / "esp32_bridge" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
         for needle in (
             "inline std::string strip_setmotor_tokens(",
             "inline void clear_wheels_after_stop()",

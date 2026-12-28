@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Omnipius
-"""Pluggable robot hardware backends: Fang ESP32 TCP:9100 bridge vs generic ROS 2 /cmd_vel."""
+"""Pluggable robot hardware backends: ESP32 TCP:9100 bridge vs generic ROS 2 /cmd_vel."""
 
 import math
 import os
@@ -63,10 +63,10 @@ class RobotBackend:
         return dict(_DEFAULT_ESP_CAPS)
 
 
-class FangEsp32Backend(RobotBackend):
-    """Default backend wrapping the Fang ESP32 TCP:9100 serial-bridge protocol."""
+class Esp32BridgeBackend(RobotBackend):
+    """Default backend wrapping the standalone ESP32 TCP:9100 serial-bridge protocol."""
 
-    name = "fang_esp32"
+    name = "esp32_bridge"
     uses_nav2_controller = False
 
     def is_connected(self) -> bool:
@@ -74,10 +74,10 @@ class FangEsp32Backend(RobotBackend):
         return bool(getattr(d, "engaged", False) and getattr(d, "auto_mode", False) and getattr(d, "sock", None))
 
     def engage(self) -> tuple[bool, str]:
-        return True, "Handled by Fang ESP32 handshake"
+        return True, "Handled by ESP32 bridge handshake"
 
     def disengage(self) -> tuple[bool, str]:
-        return True, "Handled by Fang ESP32 disengage"
+        return True, "Handled by ESP32 bridge disengage"
 
     def stop(self) -> tuple[bool, str]:
         d = self.driver
@@ -425,11 +425,14 @@ class StandardRos2Backend(RobotBackend):
         d._queue_chamfer_scan(ranges, odom, None, None)
 
 
+FangEsp32Backend = Esp32BridgeBackend
+
+
 def create_robot_backend(driver, backend_name: str = None) -> RobotBackend:
-    """Instantiate FangEsp32Backend or StandardRos2Backend from name or NEATO_ROBOT_BACKEND."""
-    raw = os.environ.get("NEATO_ROBOT_BACKEND", "fang_esp32") if backend_name is None else backend_name
+    """Instantiate Esp32BridgeBackend (or legacy fang_esp32 alias) or StandardRos2Backend."""
+    raw = os.environ.get("NEATO_ROBOT_BACKEND", "esp32_bridge") if backend_name is None else backend_name
     norm = str(raw).strip().lower()
-    return StandardRos2Backend(driver) if norm == "ros2_cmd_vel" else FangEsp32Backend(driver)
+    return StandardRos2Backend(driver) if norm == "ros2_cmd_vel" else Esp32BridgeBackend(driver)
 
 
 def dispatch_backend_trigger(driver, action: str) -> tuple[bool, str]:

@@ -60,11 +60,20 @@ class EspTransportMixin:
             if conn is not None:
                 conn.close()
 
+    def _tcp_bridge_reachable(self) -> bool:
+        host = str(getattr(self, "robot_host", "") or "").strip()
+        port = int(getattr(self, "robot_port", 9100) or 9100)
+        if not host: return False
+        try:
+            with socket.create_connection((host, port), timeout=0.25): return True
+        except OSError: return False
+    def _direct_tcp_ready(self, turn_on: bool) -> bool:
+        return bool(not self.bridge_switch_entity and turn_on and self._tcp_bridge_reachable())
     def ha_switch(self, turn_on: bool):
         svc = "turn_on" if turn_on else "turn_off"
+        if self._direct_tcp_ready(turn_on): return
         if not self.sup_token or not self.bridge_switch_entity:
-            self._esphome_http_switch(svc)
-            return
+            self._esphome_http_switch(svc); return
         supervisor_request("POST", f"/core/api/services/switch/{svc}", self.sup_token, {"entity_id": self.bridge_switch_entity}, timeout=8.0)
 
     def _probe_bridge_caps(self) -> dict:
@@ -422,25 +431,16 @@ class EspTransportMixin:
         self._finish_tier2_restore(saved_vac, saved_brush, saved_profile, saved_amcl, saved_side_brush)
 
     def _restore_tier2_vac(self):
-        vac_pct = self._vac_cmd_pct() if hasattr(self, "_vac_cmd_pct") else 65
-        self._send_line(f"#VAC {vac_pct}")
-        self.vacuum_on = True
-
+        self._send_line(f"#VAC {self._vac_cmd_pct() if hasattr(self, '_vac_cmd_pct') else 65}"); self.vacuum_on = True
     def _restore_tier2_brush(self):
-        brush_rpm = self._brush_cmd_rpm() if hasattr(self, "_brush_cmd_rpm") else 1200
-        self._send_line(f"#BRUSH {brush_rpm}")
-        self.brush_on = True
-
+        self._send_line(f"#BRUSH {self._brush_cmd_rpm() if hasattr(self, '_brush_cmd_rpm') else 1200}"); self.brush_on = True
     def _can_restore_side_brush(self, saved_side_brush: bool) -> bool:
         caps = getattr(self, "bridge_caps", None) or getattr(self, "caps", None) or {}
         return bool(saved_side_brush and caps.get("side_brush") and getattr(self, "side_brush_enabled", False))
-
     def _restore_tier2_side_brush(self, saved_side_brush: bool):
         if self._can_restore_side_brush(saved_side_brush):
-            self._send_line("#SIDE_BRUSH 100")
-            self.side_brush_on = True
-        else:
-            self.side_brush_on = False
+            self._send_line("#SIDE_BRUSH 100"); self.side_brush_on = True
+        else: self.side_brush_on = False
 
     def _restore_tier2_motors(self, saved_vac: bool, saved_brush: bool, saved_side_brush: bool = False):
         if saved_vac:

@@ -259,7 +259,7 @@ class RemapHardeningTests(unittest.TestCase):
         self.assertEqual(m.amcl_pose[:2], [2.5, 1.25])
 
     def test_firmware_header_contains_passive_safe_roaming_fixes(self):
-        hdr = os.path.abspath(os.path.join(APP_DIR, "..", "..", "config", "comp", "nav2_tcp_bridge.h"))
+        hdr = os.path.abspath(os.path.join(APP_DIR, "..", "..", "firmware", "esp32_bridge", "nav2_tcp_bridge.h"))
         with open(hdr, encoding="utf-8") as fp:
             src = fp.read()
         for token in (

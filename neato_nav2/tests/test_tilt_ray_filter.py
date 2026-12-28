@@ -239,7 +239,7 @@ class TestTiltRayFilterAndMapLayers(unittest.TestCase):
         self.assertAlmostEqual(drv._scan_hdr_tilt(["1", "0", "0", "0"])[0], 2.35, places=2)
         self.assertEqual(drv._scan_hdr_tilt(["1", "0", "0", "0", "1.20", "-0.40"]), (1.20, -0.40))
 
-        hdr_path = os.path.join(REPO_ROOT, "config", "comp", "nav2_tcp_bridge.h")
+        hdr_path = os.path.join(REPO_ROOT, "firmware", "esp32_bridge", "nav2_tcp_bridge.h")
         with open(hdr_path, "r", encoding="utf-8") as fp:
             hdr = fp.read()
         for tok in ("PitchInDegrees,", "GetAccel", "tilt_pitch_deg", "ACCEL_MOVING_INTERVAL_MS", "#DOCK_STEER ", "dock_init_max_m", "now_ms - dock_stall_ms > 3000"):

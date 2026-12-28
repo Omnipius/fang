@@ -33,7 +33,7 @@ from web.mission_helpers import MissionHelpersMixin
 from web.mission_ops_helpers import charger_ma_over_limit
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-BRIDGE_DIR = os.path.join(REPO_ROOT, "config", "comp", "nav2_bridge")
+BRIDGE_DIR = os.path.join(REPO_ROOT, "firmware", "esp32_bridge", "parts")
 
 def _read_text(path: str) -> str:
     with open(path, "r", encoding="utf-8") as fp:
@@ -136,19 +136,15 @@ def _extract_yaml_keys(yaml_text: str, section: str) -> set:
 
 class FirmwareSafetyAndOverlayTests(unittest.TestCase):
 
-    def test_yaml_safety_and_composable_wrappers(self):
-        gen3 = _read_text(os.path.join(REPO_ROOT, "config", "comp", "gen3.yaml"))
-        gen2 = _read_text(os.path.join(REPO_ROOT, "config", "comp", "gen2.yaml"))
-        gen3_n2 = _read_text(os.path.join(REPO_ROOT, "config", "comp", "gen3-nav2.yaml"))
-        gen2_n2 = _read_text(os.path.join(REPO_ROOT, "config", "comp", "gen2-nav2.yaml"))
-        overlay = _read_text(os.path.join(REPO_ROOT, "config", "comp", "nav2_bridge.yaml"))
-        self.assertNotIn("abort();", gen3)
-        self.assertNotIn("make-it-suck-again", gen3)
-        self.assertNotIn("make-it-suck-again", gen2)
-        self.assertLess(len(gen3_n2.splitlines()), 100)
-        self.assertIn("nav2_bridge.yaml", gen3_n2)
-        self.assertIn("nav2_bridge.yaml", gen2_n2)
-        self.assertIn("NAV2_LDS_TAP_RX_PIN", overlay)
+    def test_yaml_safety_and_standalone_config(self):
+        cfg = _read_text(os.path.join(REPO_ROOT, "firmware", "esphome", "neato-standalone.yaml"))
+        for board in ("esp32.yaml", "esp32c3.yaml", "esp32c6.yaml", "esp32s3.yaml"):
+            self.assertTrue(os.path.isfile(os.path.join(REPO_ROOT, "firmware", "esphome", "boards", board)))
+        self.assertNotIn("abort();", cfg)
+        self.assertNotIn("make-it-suck-again", cfg)
+        self.assertIn("poll(id(uart_bus), true);", cfg)
+        self.assertIn("NAV2_LDS_TAP_RX_PIN", cfg)
+        self.assertIn("on_boot:", cfg)
 
 class EntityAndBatteryConfigTests(unittest.TestCase):
     def test_ha_entity_derivation_and_override(self):

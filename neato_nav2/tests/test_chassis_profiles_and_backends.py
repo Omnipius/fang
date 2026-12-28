@@ -189,9 +189,14 @@ class PlannerTrackerBumperTests(unittest.TestCase):
         self.assertEqual(mc._move_reverse_with_ir_falloff(-0.1, 0.05, 50.0)["status"], "no_wall_sensor_skip")
 
 class RobotBackendAndLaunchTests(unittest.TestCase):
-    def test_fang_esp32_and_ros2_backends(self):
+    def test_esp32_bridge_and_ros2_backends(self):
+        from driver.robot_backend import Esp32BridgeBackend
+        d_new = _FakeDriver("esp32_bridge")
+        self.assertIsInstance(d_new.backend, Esp32BridgeBackend)
+        self.assertEqual(d_new.backend.name, "esp32_bridge")
         d_esp = _FakeDriver("fang_esp32")
-        self.assertIsInstance(d_esp.backend, FangEsp32Backend)
+        self.assertIsInstance(d_esp.backend, Esp32BridgeBackend)
+        self.assertIs(FangEsp32Backend, Esp32BridgeBackend)
         self.assertFalse(d_esp.backend.uses_nav2_controller)
         self.assertFalse(d_esp.backend.is_connected())
         d_esp.engaged = d_esp.auto_mode = True
@@ -258,6 +263,36 @@ class RobotBackendAndLaunchTests(unittest.TestCase):
             p = os.path.join(os.path.dirname(__file__), "..", "app", rel)
             with open(p, "r", encoding="utf-8") as f:
                 self.assertNotIn("slugo", f.read().lower())
+
+    def test_standalone_tcp_clear_err_standby_poll_and_switch_skip(self):
+        from web import mission_helpers_ops as mho
+        from web import standby_helpers as sh
+        from driver.esp_transport import EspTransportMixin
+        sent = []
+        class _FakeConn:
+            def __enter__(self): return self
+            def __exit__(self, *_a): return False
+            def settimeout(self, _t): pass
+            def sendall(self, data): sent.append(data)
+            def recv(self, _n): return b"#ACK CLEAR_ERR\x1a"
+        with patch("socket.create_connection", return_value=_FakeConn()):
+            self.assertTrue(mho.send_clear_err_via_tcp("10.0.0.5", 9100))
+        self.assertEqual(sent, [b"#CLEAR_ERR\n"])
+        with patch("socket.create_connection", side_effect=OSError("refused")):
+            self.assertFalse(mho.send_clear_err_via_tcp("10.0.0.5", 9100))
+        mgr = types.SimpleNamespace(_robot_target_synced=True, robot_host="10.0.0.5", robot_port=9100, bridge_switch_entity="", _tcp_standby_ts=None)
+        with tempfile.TemporaryDirectory() as td, \
+             patch.dict(os.environ, {"NEATO_DATA_DIR": td, "NEATO_STANDBY_TCP_POLL": "1"}), \
+             patch("web.config.SUPERVISOR_TOKEN", "tok"):
+            self.assertTrue(sh._tcp_standby_poll_due(mgr, 100.0))
+            mgr.bridge_switch_entity = "switch.bot_nav2_bridge"
+            self.assertFalse(sh._tcp_standby_poll_due(mgr, 100.0))
+        tx = EspTransportMixin()
+        tx.sup_token, tx.bridge_switch_entity, tx.robot_host, tx.robot_port = "tok", "", "10.0.0.5", 9100
+        with patch.object(tx, "_tcp_bridge_reachable", return_value=True), \
+             patch.object(tx, "_esphome_http_switch") as mock_http:
+            tx.ha_switch(True)
+            mock_http.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

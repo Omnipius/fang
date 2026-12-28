@@ -125,7 +125,7 @@ def _apply_map_path_overrides(text: str, map_paths: dict) -> str:
 
 def use_nav2_controller(backend: str = None) -> bool:
     """Return True when generic ROS 2 /cmd_vel backend requires nav2_controller."""
-    raw = os.environ.get("NEATO_ROBOT_BACKEND", "fang_esp32") if backend is None else backend
+    raw = os.environ.get("NEATO_ROBOT_BACKEND", "esp32_bridge") if backend is None else backend
     return str(raw).strip().lower() == "ros2_cmd_vel"
 
 

@@ -96,7 +96,7 @@ class YamlFlowAndQuoteTests(unittest.TestCase):
 
 class BridgeSafetyAndExplorerStopTests(unittest.TestCase):
     def test_firmware_tx_failure_interlock_clear_move_guard_and_raw_clean_off(self):
-        bundle = (REPO / "config" / "comp" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
+        bundle = (REPO / "firmware" / "esp32_bridge" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
         for needle in (
             "inline bool tcp_tx_failed = false;",
             "inline void flush_tx(esphome::uart::UARTComponent *uart = nullptr)",
@@ -240,7 +240,7 @@ class BridgeSafetyAndExplorerStopTests(unittest.TestCase):
         cal.stop.assert_called_once()
 
     def test_firmware_safe_stop_managed_aux_full_and_tx_fail_close(self):
-        bundle = (REPO / "config" / "comp" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
+        bundle = (REPO / "firmware" / "esp32_bridge" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
         for needle in (
             "inline void reset_auto_motion_for_raw_wheels()",
             "if (needs_safe_stop(false, false)) send_safe_stop(uart);",

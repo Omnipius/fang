@@ -116,12 +116,17 @@ def _refresh_ha_locked(mgr, now: float) -> None:
     mgr.last_known_charging = parse_ha_ext_pwr(_ha_get_state(chg_ent)) if chg_ent else None
 
 
-def _tcp_standby_poll_due(mgr, now: float) -> bool:
+def _tcp_standby_enabled(mgr) -> bool:
     from web.config import SUPERVISOR_TOKEN
-    host, _p, _sw = _effective_standby_target(mgr)
-    if SUPERVISOR_TOKEN or os.environ.get("NEATO_STANDBY_TCP_POLL", "").strip() != "1":
+    sw, ov = _standby_sw_overridden(mgr)
+    if os.environ.get("NEATO_STANDBY_TCP_POLL", "").strip() != "1":
         return False
-    if not host:
+    return not (SUPERVISOR_TOKEN and _has_ha_standby_target(sw, sw_overridden=ov))
+
+
+def _tcp_standby_poll_due(mgr, now: float) -> bool:
+    host, _p, _sw = _effective_standby_target(mgr)
+    if not host or not _tcp_standby_enabled(mgr):
         return False
     prev = getattr(mgr, "_tcp_standby_ts", None)
     return prev is None or (now - float(prev)) >= 120.0

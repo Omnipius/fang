@@ -381,34 +381,32 @@ class Nav2Manager(MappingManagerMixin):
             return False
         return bool(self.call_driver("POST", "/internal/clear_error", {}, timeout=5.0).get("robot_cleared"))
 
+    def _clear_via_tcp_standby(self, sw) -> bool:
+        if sw:
+            return False
+        from web.mission_helpers_ops import _robot_host_port, send_clear_err_via_tcp
+        host, port = _robot_host_port(self)
+        return bool(host and send_clear_err_via_tcp(host, port))
+
+    def _clear_via_ha_button(self, sw) -> bool:
+        btn = _ha_button_for("clear_errors") if sw is None else _ha_button_for("clear_errors", bridge_switch=sw)
+        if not _ha_press_button(btn): return False
+        _ha_press_button(_ha_button_for("update_status") if sw is None else _ha_button_for("update_status", bridge_switch=sw))
+        return True
     def _clear_robot_side_error(self) -> tuple:
-        if self._clear_via_tcp_bridge():
-            return True, "tcp_bridge"
+        if self._clear_via_tcp_bridge(): return True, "tcp_bridge"
         from robot_profiles_helpers import active_target_override
         sw = active_target_override(self)[2]
-        btn = _ha_button_for("clear_errors") if sw is None else _ha_button_for("clear_errors", bridge_switch=sw)
-        if _ha_press_button(btn):
-            _ha_press_button(_ha_button_for("update_status") if sw is None else _ha_button_for("update_status", bridge_switch=sw))
-            return True, "ha_button"
-        return False, "none"
+        if self._clear_via_tcp_standby(sw): return True, "tcp_standby"
+        return (True, "ha_button") if self._clear_via_ha_button(sw) else (False, "none")
 
     def clear_error(self) -> dict:
-        self.diag.clear_error()
-        self.error_state = None
-        if isinstance(self.latest_status, dict):
-            self.latest_status["last_error"] = ""
-        if not self.is_running():
-            self.stack_mode = "standby"
-            self.nav_state = "standby"
+        self.diag.clear_error(); self.error_state = None
+        if isinstance(self.latest_status, dict): self.latest_status["last_error"] = ""
+        if not self.is_running(): self.stack_mode = self.nav_state = "standby"
         robot_cleared, via = self._clear_robot_side_error()
-        if self.mqtt_bridge:
-            self.mqtt_bridge.publish_state()
-        return {
-            "success": True,
-            "robot_cleared": robot_cleared,
-            "robot_clear_via": via,
-            "message": "Error state and robot error cleared" if robot_cleared else "Error state cleared",
-        }
+        if self.mqtt_bridge: self.mqtt_bridge.publish_state()
+        return {"success": True, "robot_cleared": robot_cleared, "robot_clear_via": via, "message": "Error state and robot error cleared" if robot_cleared else "Error state cleared"}
 
     def publish_initial_pose(self, x: float, y: float, yaw: float) -> dict:
         fx, fy, fyaw = float(x), float(y), float(yaw)

@@ -39,11 +39,12 @@ class _CapDriver(FrameEventsMixin):
 
 class TestRos2BackendAndBoardGeometryFirmware(unittest.TestCase):
     def test_overlay_uses_framework_agnostic_on_boot_and_docs(self):
-        yaml_txt = _read_text(os.path.join(REPO_ROOT, "config", "comp", "nav2_bridge.yaml"))
+        yaml_txt = _read_text(os.path.join(REPO_ROOT, "firmware", "esphome", "neato-standalone.yaml"))
         self.assertNotIn("platformio_options:", yaml_txt)
         self.assertIn("on_boot:", yaml_txt)
         self.assertIn("NAV2_LDS_TAP_RX_PIN", yaml_txt)
         self.assertIn("USB_SERIAL_JTAG", yaml_txt)
+        self.assertIn("poll(id(uart_bus), true);", yaml_txt)
 
     def test_cap_disabled_event_updates_bridge_caps(self):
         drv = _CapDriver()

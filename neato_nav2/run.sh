@@ -132,7 +132,10 @@ if [ -f "${NEATO_DATA_DIR}/options.json" ]; then
     export NEATO_LDS_MAX_RANGE_M="$(jq -r '.lds_max_range_m // 5.05' "${OPTIONS_FILE}")"
     export NEATO_TERRAIN_TILT_DEG="$(jq -r '.terrain_tilt_thresh_deg // 3.5' "${OPTIONS_FILE}")"
     export NEATO_CLIFF_THRESH_MM="$(jq -r '.cliff_sensor_mm // 80.0' "${OPTIONS_FILE}")"
-    export NEATO_ROBOT_BACKEND="$(jq -r '.robot_backend // "fang_esp32"' "${OPTIONS_FILE}")"
+    export NEATO_ROBOT_BACKEND="$(jq -r '.robot_backend // "esp32_bridge"' "${OPTIONS_FILE}")"
+    if [ -z "${NEATO_BRIDGE_SWITCH}" ] && [ "${NEATO_ROBOT_BACKEND}" != "ros2_cmd_vel" ]; then
+        export NEATO_STANDBY_TCP_POLL="${NEATO_STANDBY_TCP_POLL:-1}"
+    fi
     export NEATO_CHASSIS_SHAPE="$(jq -r '.chassis_shape // "d_shape"' "${OPTIONS_FILE}")"
     export NEATO_CHASSIS_RADIUS_M="$(jq -r '.chassis_radius_m // 0.168' "${OPTIONS_FILE}")"
     export NEATO_BRUSH_OFFSET_X_M="$(jq -r '.brush_offset_x_m // 0.105' "${OPTIONS_FILE}")"

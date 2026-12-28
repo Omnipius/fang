@@ -222,6 +222,7 @@ HEADER_CONTRACTS = {
         'memcmp(p, "side_brush", 10) == 0',
     ),
     '50_scheduler_and_wifi.h': (
+        'set_wifi_active_ps(client_fd >= 0);',
         '#if !NAV2_WIFI_ROAM_ENABLED',
         't_front + 0.235f',
         't_front + 0.155f',
@@ -281,7 +282,7 @@ def _load_contract_source(name: str, bundle: str) -> str:
     if name == 'bundle':
         return bundle
     if name == 'overlay_yaml':
-        return read_repo_text('config', 'comp', 'nav2_bridge.yaml')
+        return read_repo_text('firmware', 'esphome', 'neato-standalone.yaml')
     return read_fw_header(name)
 
 

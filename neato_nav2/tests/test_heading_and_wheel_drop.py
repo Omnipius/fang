@@ -23,7 +23,7 @@ install_ros_stubs()
 import neato_driver  # noqa: E402
 
 REPO_HEADER = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "..", "config", "comp", "nav2_tcp_bridge.h")
+    os.path.join(os.path.dirname(__file__), "..", "..", "firmware", "esp32_bridge", "nav2_tcp_bridge.h")
 )
 HA_HEADER = r"\\homeassistant.local\config\esphome\nav2_tcp_bridge.h"
 

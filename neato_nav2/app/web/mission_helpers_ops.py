@@ -226,6 +226,20 @@ def _tcp_query_with_retry(host: str, port: int, timeout_s: float, retry_s: float
     return {}
 
 
+def send_clear_err_via_tcp(host: str, port: int, timeout_s: float = 3.0) -> bool:
+    """Send #CLEAR_ERR directly over TCP:9100 when running standalone without HA buttons."""
+    if not host:
+        return False
+    import socket
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout_s) as sock:
+            sock.settimeout(timeout_s)
+            sock.sendall(b"#CLEAR_ERR\n")
+            return "#ACK CLEAR_ERR" in _tcp_read_eom(sock, timeout_s=timeout_s)
+    except OSError:
+        return False
+
+
 def poll_charger_via_tcp(host: str, port: int, timeout_s: float = 4.0) -> dict:
     """Query GetCharger directly over TCP when running standalone without HA Supervisor."""
     if not host:

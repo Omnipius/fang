@@ -1,15 +1,15 @@
 # Neato ROS 2 Nav2 Add-on Documentation
 
-This add-on pairs Home Assistant OS (`ROS 2 Jazzy` + `Nav2`) with the onboard ESP32 smooth motion controller (`config/comp/nav2_tcp_bridge.h`) for local autonomous navigation, Keep-Out zones, Brush-Off zones, room-by-room boustrophedon cleaning, Quiet Auto-Map, and gentle LIDAR-assisted docking on Neato Gen3 (and experimental Gen2) vacuums running **fang**.
+This add-on pairs Home Assistant OS (`ROS 2 Jazzy` + `Nav2`) with the standalone onboard ESP32 motion controller (`firmware/esp32_bridge/nav2_tcp_bridge.h`) for local autonomous navigation, Keep-Out zones, Brush-Off zones, room-by-room boustrophedon cleaning, Quiet Auto-Map, and gentle LIDAR-assisted docking on Neato Gen3 (and experimental Gen2) or generic ROS 2 `/cmd_vel` vacuums.
 
-> **Generation support:** Neato Gen3 (D3/D4/D5/D6/D7/Botvac Connected) is supported with `config/comp/gen3-nav2.yaml`. Neato Gen2 (70/75/80/85/D80/D85) has an experimental composable overlay (`config/comp/gen2-nav2.yaml`) with `#CAPS` probing and `GetErr clear` / `SetMotor ... 0` handling. Neato Gen4 (D8/D9/D10) is **not currently supported**.
+> **Generation support:** Neato Gen3 (D3/D4/D5/D6/D7/Botvac Connected) is supported with `firmware/esphome/neato-standalone.yaml` (`bridge_gen: "3"`). Neato Gen2 (70/75/80/85/D80/D85) is supported experimentally (`bridge_gen: "2"`) with `#CAPS` probing and `GetErr clear` / `SetMotor ... 0` handling. Generic ROS 2 `/cmd_vel` robots are supported via `robot_backend: ros2_cmd_vel`. Neato Gen4 (D8/D9/D10) is **not currently supported**.
 
 ## Architecture
 
-1. **ESP32 Onboard Bridge (`config/comp/nav2_tcp_bridge.h` + `config/comp/nav2_bridge.yaml`)**
-   - Composable ESPHome overlay used by thin wrappers `config/comp/gen3-nav2.yaml` and `config/comp/gen2-nav2.yaml`.
-   - Listens on TCP port `9100` when the Home Assistant `Nav2 Bridge` diagnostic switch is enabled.
-   - Optional passive hardware LDS TX tap is opt-in (`#define NAV2_LDS_TAP_RX_PIN 21` on Seeed XIAO ESP32-C6 in a user header included before `comp/nav2_tcp_bridge.h`; default `-1` disabled). Never hijacks `UART_NUM_0`.
+1. **ESP32 Onboard Bridge (`firmware/esp32_bridge/nav2_tcp_bridge.h` + `firmware/esphome/neato-standalone.yaml`)**
+   - Self-contained ESPHome configuration — no external base packages required.
+   - Listens on TCP port `9100` (disabling Wi-Fi power-save only while a client is actively connected so idle dock standby stays cool).
+   - Optional passive hardware LDS TX tap is opt-in (`#define NAV2_LDS_TAP_RX_PIN 21` on Seeed XIAO ESP32-C6 in a local header included before `nav2_tcp_bridge.h`; default `-1` disabled). Never hijacks `UART_NUM_0`.
    - Probes optional UART commands (`GetAccel`, `GetAnalogSensors`) gracefully — `Unknown Cmd` disables only that capability instead of triggering `UART_DEAD`.
    - Supports `#CAPS` / `#GEOM2` handshake (with automatic fallback to legacy `#GEOM` on older firmware), `#SIDE_BRUSH`, `#CLEAR_ERR`, `#PASSIVE ON` streaming, 15-second deadman watchdog, front bumper arc back-off, wheel-snag / rear-collision clearing, and gentle two-stage wiggle docking.
 
@@ -23,7 +23,7 @@ This add-on pairs Home Assistant OS (`ROS 2 Jazzy` + `Nav2`) with the onboard ES
 
 ### 1. Flash ESPHome with the Nav2 Bridge
 
-Use [`../config/local-nav2.yaml`](../config/local-nav2.yaml) as a template (pick `comp/gen3-nav2.yaml` or experimental `comp/gen2-nav2.yaml`). To enable optional compile-time flags under ESP-IDF, include a small user header (e.g. `nav2_local_config.h`) before `comp/nav2_tcp_bridge.h` containing `#define NAV2_LDS_TAP_RX_PIN 21` (only if you have physically wired the LDS TX tap to GPIO21 on a Seeed XIAO ESP32-C6) and/or `#define NAV2_WIFI_ROAM_ENABLED 1` (only if you want proactive AP roaming).
+Use [`../firmware/esphome/neato-standalone.yaml`](../firmware/esphome/neato-standalone.yaml) as a template (set `bridge_gen: "3"` for Gen3 or `"2"` for experimental Gen2). To enable optional compile-time flags under ESP-IDF, include a small local header (e.g. `nav2_local_config.h`) before `nav2_tcp_bridge.h` containing `#define NAV2_LDS_TAP_RX_PIN 21` (only if you have physically wired the LDS TX tap to GPIO21 on a Seeed XIAO ESP32-C6) and/or `#define NAV2_WIFI_ROAM_ENABLED 1` (only if you want proactive AP roaming).
 
 Flash the ESP32 attached to your Neato vacuum, add it to Home Assistant, and note:
 - Its IP address or mDNS hostname (for `robot_host`)
@@ -84,7 +84,7 @@ Ensure Nav2/cleaning is idle, open the Ingress UI, and run **Calibrate** (4-step
 | `lds_max_range_m` | `5.05` | Maximum valid LIDAR range (m) |
 | `terrain_tilt_thresh_deg` | `3.5` | Minimum sustained tilt (deg) before terrain hazard recovery triggers |
 | `cliff_sensor_mm` | `80.0` | Drop-sensor threshold (mm) triggering brake/retract and cliff exclusion |
-| `robot_backend` | `fang_esp32` | Transport backend: `fang_esp32` (TCP:9100 bridge) or `ros2_cmd_vel` (generic ROS 2 `/cmd_vel`) |
+| `robot_backend` | `esp32_bridge` | Transport backend: `esp32_bridge` (standalone TCP:9100 bridge), `ros2_cmd_vel` (generic ROS 2 `/cmd_vel`), or legacy `fang_esp32` alias |
 | `chassis_shape` | `d_shape` | Footprint shape: `d_shape` or `round` |
 | `chassis_radius_m` | `0.168` | Outer chassis radius (m) when `chassis_shape` is `round` |
 | `brush_offset_x_m` | `0.105` | Forward offset (m) of main brush bar from `base_link` (`0.0` for center brush) |
@@ -101,5 +101,5 @@ Ensure Nav2/cleaning is idle, open the Ingress UI, and run **Calibrate** (4-step
 ## Attribution & License
 
 - MIT License ([`../LICENSE`](../LICENSE)).
-- Based on [`vacuula/fang`](https://github.com/vacuula/fang) (formerly `philip2809/neato-brainslug`).
+- Originally inspired by [`vacuula/fang`](https://github.com/vacuula/fang) (formerly `philip2809/neato-brainslug`).
 - Third-party dependency notices are listed in [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md).

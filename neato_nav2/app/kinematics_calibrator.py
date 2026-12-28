@@ -147,7 +147,7 @@ def format_geom2_command(k: dict, max_lin: float = 0.24, max_ang: float = 0.75, 
 
 
 def format_cpp_snippet(k: dict) -> str:
-    """Generate C++ constexpr defaults matching config/comp/nav2_tcp_bridge.h."""
+    """Generate C++ constexpr defaults matching firmware/esp32_bridge/nav2_tcp_bridge.h."""
     nk = _normalize_kinematics(k)
     return "\n".join([
         f"static constexpr float DEFAULT_WHEEL_BASE_M = {nk['wheel_base_m']:.4f}f;",

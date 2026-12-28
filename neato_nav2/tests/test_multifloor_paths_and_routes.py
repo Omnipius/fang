@@ -72,7 +72,7 @@ def _resp_json(resp) -> dict:
     return json.loads(resp.body.decode("utf-8"))
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-BRIDGE_DIR = os.path.join(REPO_ROOT, "config", "comp", "nav2_bridge")
+BRIDGE_DIR = os.path.join(REPO_ROOT, "firmware", "esp32_bridge", "parts")
 SLUGOS_ROOM_IDS = ["entryway", "hallway", "dining_room", "powder_room", "kitchen", "living_room"]
 
 def _read_text(path: str) -> str:

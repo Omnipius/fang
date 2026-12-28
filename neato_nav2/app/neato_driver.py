@@ -109,7 +109,7 @@ class NeatoDriver(
         self.get_logger().info(f"Neato async driver ready. Target ESP32 bridge {self.robot_host}:{self.robot_port}")
 
     def _init_backend_params(self):
-        self.robot_backend_name = os.environ.get("NEATO_ROBOT_BACKEND", "fang_esp32").strip().lower() or "fang_esp32"
+        self.robot_backend_name = os.environ.get("NEATO_ROBOT_BACKEND", "esp32_bridge").strip().lower() or "esp32_bridge"
         self.backend = create_robot_backend(self, self.robot_backend_name)
         def_caps = {"gen": 3, "proto": 1, "tap": False, "accel": True, "analog": True, "wall": True, "side_brush": False, "roam": False}
         self.bridge_caps = self.backend.capabilities() if self.backend.uses_nav2_controller else def_caps

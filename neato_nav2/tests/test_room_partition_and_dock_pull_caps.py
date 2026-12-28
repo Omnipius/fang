@@ -17,7 +17,7 @@ if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-FW_DIR = os.path.join(REPO_ROOT, "config", "comp", "nav2_bridge")
+FW_DIR = os.path.join(REPO_ROOT, "firmware", "esp32_bridge", "parts")
 
 def _read_fw(name: str) -> str:
     with open(os.path.join(FW_DIR, name), "r", encoding="utf-8") as f:

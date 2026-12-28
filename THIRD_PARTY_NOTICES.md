@@ -1,17 +1,10 @@
 # Third-Party Notices & Attributions
 
-This repository builds upon upstream open-source projects and includes runtime dependencies inside the `neato_nav2` Home Assistant OS add-on container.
+This repository ships standalone source code and builds a Home Assistant OS add-on container (`neato_nav2/Dockerfile`) using upstream open-source runtime packages.
 
-## Upstream Foundation
+## Historical Inspiration
 
-- **fang of vacuula** (`https://github.com/vacuula/fang`, formerly `philip2809/neato-brainslug`)
-  - License: MIT License
-  - Copyright (c) 2025 Philip Magyar
-  - Provides the ESPHome Neato UART integration, hardware documentation, and base `config/` packages (`config/comp/gen3.yaml`, `config/boards/*`, `config/comp/ha.yaml`, `config/comp/webserver.yaml`).
-- Upstream acknowledgements preserved from `vacuula/fang`:
-  - TU Darmstadt Secure Mobile Networking Lab (SEEMOO) Neato security & serial protocol research
-  - `jeroenterheerdt/neato-serial`
-  - `RobertSundling/neato-botvac`
+- Earlier iterations of this repository were inspired by **`vacuula/fang`** (`https://github.com/vacuula/fang`, formerly `philip2809/neato-brainslug`, MIT License, Copyright (c) 2025 Philip Magyar). No upstream `fang` source files or ESPHome base packages are bundled in this repository; optional `bridge_switch_entity` coexistence remains supported at runtime.
 
 ## Home Assistant Add-on Container Runtime Dependencies (`neato_nav2/Dockerfile`)
 

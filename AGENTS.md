@@ -1,7 +1,9 @@
 # Repository Quality Standards (`neato_nav2`)
 
-- **Cyclomatic complexity ceiling (hard gate):** **`CC <= 10`** (`MAX_CC = 10` in `neato_nav2/tests/test_code_quality.py`).
-- **Cyclomatic complexity target:** **`CC <= 5`** (`TARGET_CC = 5`) for all new and refactored functions.
+- **Cyclomatic complexity ceiling (hard gate):** **`CC <= 5`** (`MAX_CC = 5` in `neato_nav2/tests/test_code_quality.py`).
+- **Cognitive complexity ceiling (hard gate):** **`Python COG <= 5`**, **`JS COG <= 6`** (`MAX_COG = 5`, `MAX_JS_COG = 6`).
 - **File length limit (hard gate):** **`<= 500` lines** for every `.py` file under `neato_nav2/app/` and `neato_nav2/tests/` (`<= 1000` lines outside those directories).
+- **Semantic & functional naming:** Never name files, classes, functions, tests, or comments after versions, waves, passes, iterations, sprints, reviews, or tickets (`test_semantic_test_naming`).
+- **Firmware bundle sync:** Edit parts under `firmware/esp32_bridge/parts/*.h` and regenerate `firmware/esp32_bridge/nav2_tcp_bridge.h` via `scripts/bundle_nav2_bridge.py`.
 - **Hygiene:** Zero tracked `.pyc` files (run Python with `PYTHONDONTWRITEBYTECODE=1`) and zero hardcoded version assertions in tests.
 - **Reviews:** Fix all blocking and non-blocking findings from adversarial code reviews before committing/deploying.

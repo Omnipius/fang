@@ -1,7 +1,7 @@
 name: "Neato ROS 2 Nav2"
-version: "0.0.1-alpha.235"
+version: "0.0.1-alpha.236"
 slug: "neato_nav2"
-description: "ROS 2 Jazzy + Nav2 local navigation, keep-out zones, room cleaning, and gentle LIDAR docking for Neato vacuums running Fang"
+description: "ROS 2 Jazzy + Nav2 local navigation, keep-out zones, room cleaning, and gentle LIDAR docking for Neato and ROS 2 vacuums"
 url: "https://github.com/Omnipius/fang"
 arch:
   - aarch64
@@ -44,7 +44,7 @@ options:
   lds_max_range_m: 5.05
   terrain_tilt_thresh_deg: 3.5
   cliff_sensor_mm: 80.0
-  robot_backend: "fang_esp32"
+  robot_backend: "esp32_bridge"
   chassis_shape: "d_shape"
   chassis_radius_m: 0.168
   brush_offset_x_m: 0.105
@@ -77,7 +77,7 @@ schema:
   lds_max_range_m: "float(1.5,15.0)"
   terrain_tilt_thresh_deg: "float(2.0,12.0)"
   cliff_sensor_mm: "float(30.0,300.0)"
-  robot_backend: "list(fang_esp32|ros2_cmd_vel)"
+  robot_backend: "list(esp32_bridge|ros2_cmd_vel|fang_esp32)"
   chassis_shape: "list(d_shape|round|rect)"
   chassis_radius_m: "float(0.08,0.40)"
   brush_offset_x_m: "float(-0.20,0.25)"

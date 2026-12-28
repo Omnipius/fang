@@ -216,7 +216,7 @@ class TestOriginPrecisionAndYamlModesVacuumAndFirmware(unittest.TestCase):
         stop_wheels_for_guard(drv)
         self.assertEqual(stopped, [True])
         self.assertEqual(sent, [])
-        hdr = os.path.abspath(os.path.join(_APP_DIR, "..", "..", "config", "comp", "nav2_bridge", "40_tcp_protocol.h"))
+        hdr = os.path.abspath(os.path.join(_APP_DIR, "..", "..", "firmware", "esp32_bridge", "parts", "40_tcp_protocol.h"))
         with open(hdr, "r", encoding="utf-8") as fp:
             self.assertIn("cap_wall_sensor = (wall_sensor_side != 0) && cap_analog;", fp.read())
 

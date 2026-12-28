@@ -32,7 +32,7 @@ from web import transit_replan as tr
 
 class FirmwareProtocolSafetyTests(unittest.TestCase):
     def test_bundle_contains_per_motor_mask_lds_queue_rear_touch_and_side_brush_flush(self):
-        bundle = (REPO / "config" / "comp" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
+        bundle = (REPO / "firmware" / "esp32_bridge" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
         self.assertIn("inline uint8_t raw_clean_motor_mask = 0;", bundle)
         self.assertIn("inline uint8_t pending_clean_off_mask = 0;", bundle)
         self.assertIn("side_brush_needs_disable()", bundle)
@@ -212,7 +212,7 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
         self.assertFalse(np.any(small_full[0:10, 0:10]))
 
     def test_firmware_clean_off_order_brush_exclusion_and_rear_touch_reset(self):
-        bundle = (REPO / "config" / "comp" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
+        bundle = (REPO / "firmware" / "esp32_bridge" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
         def_pos = bundle.index("inline void disable_clean_motors_queue()")
         use_pos = bundle.index("handle_dock_power_check(")
         self.assertLess(def_pos, use_pos)
@@ -345,7 +345,7 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
             self.assertEqual(mr.call_count, 2)
 
     def test_firmware_pending_clean_off_mode_switches_and_raw_setmotor_safety(self):
-        bundle = (REPO / "config" / "comp" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
+        bundle = (REPO / "firmware" / "esp32_bridge" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
         q_fn = bundle[bundle.index("inline void queue_clean_motor_off("):bundle.index("inline void stop_clean_motor(")]
         self.assertIn("pending_clean_off_mask |= bit;", q_fn)
         self.assertNotIn("pending_clean_off_mask &= (uint8_t) ~bit;", q_fn)
@@ -425,7 +425,7 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
             mgr.mqtt_bridge.publish_discovery.assert_called_once()
 
     def test_firmware_managed_raw_setmotor_and_wheels_moving_guards(self):
-        bundle = (REPO / "config" / "comp" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
+        bundle = (REPO / "firmware" / "esp32_bridge" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
         for needle in (
             "inline int aux_free_slots()",
             "inline uint8_t raw_clean_off_mask_of(",
