@@ -1,35 +1,45 @@
-inline void clear_interlocked_aux_state(const char *tag) {
-  if (strcmp(tag, "vac") == 0) {
-    desired_vac_pct = 0;
-    vac_rearm_cnt = 0;
-    raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_VAC;
-  } else if (strcmp(tag, "brush") == 0) {
-    desired_brush_rpm = 0;
-    brush_rearm_cnt = 0;
-    raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;
-  } else if (strcmp(tag, "side_brush") == 0) {
-    desired_side_brush_pct = 0;
-    side_brush_rearm_cnt = 0;
-    raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_SIDE;
+inline bool pop_first_non_activating_aux(std::string &out_cmd) {
+  int idx = aux_head;
+  while (idx != aux_tail) {
+    if (aux_cmd_interlock_tag(aux_queue[idx]) == nullptr) {
+      out_cmd = aux_queue[idx];
+      int cur = idx;
+      int next_i = (cur + 1) % AUX_CAP;
+      while (next_i != aux_tail) {
+        aux_queue[cur] = aux_queue[next_i];
+        cur = next_i;
+        next_i = (cur + 1) % AUX_CAP;
+      }
+      aux_tail = (aux_tail - 1 + AUX_CAP) % AUX_CAP;
+      return true;
+    }
+    idx = (idx + 1) % AUX_CAP;
   }
+  return false;
 }
 
 inline bool drain_aux_if_safe(esphome::uart::UARTComponent *uart, uint32_t now_ms) {
   if (aux_head == aux_tail) return false;
+  std::string cmd;
   const std::string &peek_cmd = aux_queue[aux_head];
   const char *tag = aux_cmd_interlock_tag(peek_cmd);
   if (tag != nullptr) {
-    if (!(auto_digital_polled && auto_power_polled)) return false;
+    if (!(auto_digital_polled && auto_power_polled)) {
+      if (!pop_first_non_activating_aux(cmd)) return false;
+      apply_aux_dequeued_wheel_state(cmd, now_ms);
+      write_uart_line(uart, cmd);
+      wait_state = WAIT_AUX;
+      wait_sent_ms = now_ms;
+      return true;
+    }
     if (wheel_drops || raw_wheel_drop || is_docked_power()) {
+      cmd = aux_queue[aux_head];
       aux_head = (aux_head + 1) % AUX_CAP;
-      clear_interlocked_aux_state(tag);
-      char ib[48];
-      snprintf(ib, sizeof(ib), "#E MOTOR_INTERLOCK %s\x1A", tag);
-      emit_frame(ib);
+      clear_interlocked_cmd_state(cmd);
       return true;
     }
   }
-  std::string cmd = aux_queue[aux_head];
+  cmd = aux_queue[aux_head];
   aux_head = (aux_head + 1) % AUX_CAP;
   apply_aux_dequeued_wheel_state(cmd, now_ms);
   write_uart_line(uart, cmd);

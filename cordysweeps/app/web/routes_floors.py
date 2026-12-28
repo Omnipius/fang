@@ -29,7 +29,7 @@ def _reset_mission_overlays(mission) -> None:
     mission.wp_total = 0
 
 
-def _reset_floor_overlays(mgr, mission=None, pose_path: str = None) -> None:
+def _reset_floor_overlays(mgr, mission=None, pose_path: str = None, bump_zones: bool = True) -> None:
     mgr.preview_gen = int(getattr(mgr, "preview_gen", 0)) + 1
     mgr.last_preview = {"waypoints": [], "segments": [], "stats": {}}
     mgr.error_state = None
@@ -38,7 +38,9 @@ def _reset_floor_overlays(mgr, mission=None, pose_path: str = None) -> None:
     mgr._last_pose_save_ts, mgr._last_saved_pose = 0.0, None
     if isinstance(getattr(mgr, "latest_status", None), dict):
         mgr.latest_status["amcl"] = list(pose)
-    mgr.zones_version = int(getattr(mgr, "zones_version", 0)) + 1
+    if bump_zones:
+        from web.routes_zones import bump_zones_version
+        bump_zones_version(mgr)
     _reset_mission_overlays(mission)
 
 
@@ -91,7 +93,7 @@ def _commit_reloaded_floor(mgr, new_zm, fp: dict, meta: dict, mission=None) -> N
     mgr.meta = meta
     set_zones_mgr_and_bump(mgr, new_zm)
     _apply_compiled_keepout_status(mgr, compiled)
-    _reset_floor_overlays(mgr, mission=mission, pose_path=fp["last_pose_json"])
+    _reset_floor_overlays(mgr, mission=mission, pose_path=fp["last_pose_json"], bump_zones=False)
 
 
 def _reload_mgr_for_floor(mgr, fp: dict, mission=None, floor_id: str = "") -> dict:

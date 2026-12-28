@@ -209,8 +209,8 @@ class Nav2Manager(MappingManagerMixin):
         if (not keep_stack_on_fail) or reason == "exited": self._stop_on_timeout(reason)
         return {"success": False, "message": nav2_startup_error_msg(timeout_s, reason)}
 
-    def ensure_started(self, timeout_s: float = 45.0, allow_remap: bool = False, keep_stack_on_fail: bool = False) -> dict:
-        ok_res, err = prepare_or_hot_nav(self, timeout_s, allow_remap=allow_remap)
+    def ensure_started(self, timeout_s: float = 45.0, allow_remap: bool = False, keep_stack_on_fail: bool = False, _lock_held: bool = False) -> dict:
+        ok_res, err = prepare_or_hot_nav(self, timeout_s, allow_remap=allow_remap, _lock_held=_lock_held)
         if ok_res is not None or err is not None:
             return ok_res if ok_res is not None else err
         ready, reason = self._wait_driver_ready(timeout_s)
@@ -255,8 +255,8 @@ class Nav2Manager(MappingManagerMixin):
         else:
             self.stop_stack()
 
-    def engage(self, keep_stack_on_fail: bool = False, allow_remap: bool = False) -> dict:
-        wake = self.ensure_started(timeout_s=45.0, allow_remap=allow_remap, keep_stack_on_fail=keep_stack_on_fail)
+    def engage(self, keep_stack_on_fail: bool = False, allow_remap: bool = False, _lock_held: bool = False) -> dict:
+        wake = self.ensure_started(timeout_s=45.0, allow_remap=allow_remap, keep_stack_on_fail=keep_stack_on_fail, _lock_held=_lock_held)
         if not wake.get("success"):
             return wake
         eng_body = {"last_known_amcl": list(self.last_amcl)} if getattr(self, "has_known_pose", False) else None

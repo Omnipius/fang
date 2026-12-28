@@ -609,8 +609,43 @@ inline bool handle_cliff_sensor(esphome::uart::UARTComponent *uart, char side_ch
   return true;
 }
 
+inline void parse_passive_digital_sensors(esphome::uart::UARTComponent *uart, const std::string &payload) {
+  auto_digital_polled = true;
+  passive_last_dig_ms = esphome::millis();
+  bool left_drop = false, right_drop = false;
+  const char *p = payload.c_str();
+  while (*p) {
+    const char *nl = strchr(p, '\n');
+    size_t llen = nl ? (size_t) (nl - p) : strlen(p);
+    const char *lp = p;
+    size_t ll = llen;
+    while (ll > 0 && (*lp == '\r' || *lp == ' ')) { lp++; ll--; }
+    const char *comma = (const char *) memchr(lp, ',', ll);
+    if (comma) {
+      size_t klen = (size_t) (comma - lp);
+      bool is_one = false;
+      for (const char *q = comma + 1; q < lp + ll; ++q) {
+        if (*q == '1') { is_one = true; break; }
+        else if (*q != ' ' && *q != '\r') break;
+      }
+      if (is_one) {
+        if (klen == 24 && memcmp(lp, "SNSR_LEFT_WHEEL_EXTENDED", 24) == 0) left_drop = true;
+        else if (klen == 25 && memcmp(lp, "SNSR_RIGHT_WHEEL_EXTENDED", 25) == 0) right_drop = true;
+      }
+    }
+    if (!nl) break;
+    p = nl + 1;
+  }
+  bool any_drop = left_drop || right_drop;
+  raw_wheel_drop = any_drop;
+  wheel_drops = any_drop;
+  if (any_drop) {
+    if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) stop_wheels_only(uart);
+    clear_activating_aux();
+  }
+}
+
 inline void parse_charger(esphome::uart::UARTComponent *uart, const std::string &payload) {
-  auto_power_polled = true;
   int raw_ext = -1;
   float raw_vext = -1.0f;
   const char *p = payload.c_str();
@@ -633,6 +668,7 @@ inline void parse_charger(esphome::uart::UARTComponent *uart, const std::string 
     if (!nl) break;
     p = nl + 1;
   }
+  if (raw_vext >= 0.0f || raw_ext >= 0) auto_power_polled = true;
   if (!analog_seen) {
     if (raw_vext >= 0.0f) {
       vext_v = raw_vext;
@@ -712,7 +748,6 @@ inline void parse_accel(const std::string &payload) {
 }
 
 inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::string &payload) {
-  auto_power_polled = true;
   uint32_t now_ms = esphome::millis();
   bool cliff_tripped = false;
   const char *p = payload.c_str();
@@ -724,10 +759,10 @@ inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::
     while (ll > 0 && (*lp == '\r' || *lp == ' ')) { lp++; ll--; }
     if (ll > 19 && strncmp(lp, "ExternalVoltage,mV,", 19) == 0) {
       float mv = 0.0f;
-      if (parse_finite_float(lp + 19, mv)) { vext_v = mv * 0.001f; ext_pwr = (vext_v >= 10.0f) ? 1 : 0; analog_seen = true; }
+      if (parse_finite_float(lp + 19, mv)) { vext_v = mv * 0.001f; ext_pwr = (vext_v >= 10.0f) ? 1 : 0; analog_seen = true; auto_power_polled = true; }
     } else if (ll > 20 && strncmp(lp, "ExternalVoltageInmV,", 20) == 0) {
       float mv = 0.0f;
-      if (parse_finite_float(lp + 20, mv)) { vext_v = mv * 0.001f; ext_pwr = (vext_v >= 10.0f) ? 1 : 0; analog_seen = true; }
+      if (parse_finite_float(lp + 20, mv)) { vext_v = mv * 0.001f; ext_pwr = (vext_v >= 10.0f) ? 1 : 0; analog_seen = true; auto_power_polled = true; }
     } else if (ll > 14 && strncmp(lp, "WallSensor,mm,", 14) == 0) {
       float v = 0.0f;
       if (parse_finite_float(lp + 14, v)) { wall_sensor_mm = v; wall_sensor_ms = now_ms; if (wall_sensor_side != 0) cap_wall_sensor = true; }
@@ -1175,6 +1210,10 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
   if (auto_mode && !uart_recovering && !uart_dead &&
       (payload.find("Unknown Cmd") != std::string::npos ||
        payload.find("Unrecognized") != std::string::npos)) {
+    if (wait_interrupted_by_stop) {
+      wait_interrupted_by_stop = false;
+      return;
+    }
     if (wait_state == WAIT_ACCEL) {
       cap_accel = false;
       wait_state = WAIT_NONE;
@@ -1196,6 +1235,10 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
     return;
   }
 
+  if (wait_interrupted_by_stop) {
+    wait_interrupted_by_stop = false;
+    return;
+  }
   if (wait_state == WAIT_AUX) {
     wait_state = WAIT_NONE;
     return;
@@ -1233,7 +1276,9 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
   if (payload.find("SNSR_LEFT_WHEEL_EXTENDED") != std::string::npos ||
       payload.find("LFRONTBIT") != std::string::npos) {
     uart_bad_resp_streak = 0;
-    if (!passive_mode && !uart_recovering && !uart_dead) {
+    if (passive_mode && !uart_recovering && !uart_dead) {
+      parse_passive_digital_sensors(uart, payload);
+    } else if (!passive_mode && !uart_recovering && !uart_dead) {
       uint32_t now_rx = esphome::millis();
       last_telem_ms = now_rx;
       parse_digital_sensors(uart, payload);

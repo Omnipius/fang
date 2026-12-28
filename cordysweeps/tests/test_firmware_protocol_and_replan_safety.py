@@ -222,7 +222,7 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
         self.assertGreaterEqual(bundle.count("move_allow_rear_touch = false;"), 10)
         p_sched = bundle[bundle.index("inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {"):]
         self.assertLess(p_sched.index("pending_clean_off_mask & RAW_CLEAN_VAC"), p_sched.index("if (drain_aux_if_safe(uart, now_ms))"))
-        tm_off = bundle[bundle.index('if (line == "TestMode Off")'):bundle.index('} else if (starts_with(line, "SetMotor"))')]
+        tm_off = bundle[bundle.index('if (is_testmode_off_cmd(line))'):bundle.index('} else if (istarts_with_word(line, "setmotor"))')]
         self.assertIn("pending_clean_off_mask = 0;", tm_off)
         self.assertIn("desired_vac_pct = 0;", tm_off)
 
@@ -440,7 +440,7 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
             self.assertIn(needle, bundle)
         p_sched = bundle[bundle.index("inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {"):]
         self.assertLess(p_sched.index("if (pending_stop_wheels)"), p_sched.index("pending_clean_off_mask & RAW_CLEAN_VAC"))
-        tm_off = bundle[bundle.index('if (line == "TestMode Off")'):bundle.index('} else if (starts_with(line, "SetMotor"))')]
+        tm_off = bundle[bundle.index('if (is_testmode_off_cmd(line))'):bundle.index('} else if (istarts_with_word(line, "setmotor"))')]
         self.assertIn("clear_aux();", tm_off)
         self.assertIn("write_uart_line(uart, line);", tm_off)
         self.assertIn("auto_mode = false;", tm_off)

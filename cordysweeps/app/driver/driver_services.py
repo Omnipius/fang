@@ -45,20 +45,14 @@ class DriverServicesMixin:
         vac_pct, brush_rpm = SUCTION_PRESETS[key]
         self._apply_live_preset(vac_pct, brush_rpm)
         return {"success": True, "preset": key, "vac_pct": vac_pct, "brush_rpm": brush_rpm}
-    def _try_read_charger_once(self) -> bool:
-        chg = self._handshake_cmd("GetCharger", wait_s=2.0, expect="FuelPercent")
-        kv = self._parse_kv(chg)
-        if not any(k in kv for k in ("ExtPwrPresent", "FuelPercent", "VExtV")):
-            time.sleep(0.25)
-            return False
-        self._apply_charger_kv(kv)
-        return True
-
+    def _try_read_charger_once(self):
+        kv = self._parse_kv(self._handshake_cmd("GetCharger", wait_s=2.0, expect="FuelPercent"))
+        if not any(k in kv for k in ("ExtPwrPresent", "FuelPercent", "VExtV")): time.sleep(0.25); return None
+        self._apply_charger_kv(kv); return kv
     def _read_charger_kv(self):
-        done, idx = False, 0
-        while (not done) and idx < 3:
-            done = self._try_read_charger_once()
-            idx += 1
+        for _ in range(3):
+            if (kv := self._try_read_charger_once()) is not None: return kv
+        return None
 
     def _get_fuel_samples(self):
         buf = getattr(self, "_fuel_samples", None)

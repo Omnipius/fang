@@ -459,11 +459,40 @@ inline bool next_ws_token(const std::string &s, size_t &pos, std::string &tok) {
   return true;
 }
 
+inline std::string ascii_lower_str(const std::string &s) {
+  std::string out(s);
+  for (size_t i = 0; i < out.size(); ++i) {
+    char ch = out[i];
+    if (ch >= 'A' && ch <= 'Z') out[i] = (char) (ch + ('a' - 'A'));
+  }
+  return out;
+}
+
+inline bool iequals(const std::string &a, const char *b_lower) {
+  return ascii_lower_str(a) == b_lower;
+}
+
+inline bool istarts_with_word(const std::string &cmd, const char *verb_lower) {
+  size_t pos = 0;
+  std::string tok;
+  if (!next_ws_token(cmd, pos, tok)) return false;
+  return ascii_lower_str(tok) == verb_lower;
+}
+
+inline bool is_testmode_off_cmd(const std::string &line) {
+  size_t pos = 0;
+  std::string a, b, c;
+  if (!next_ws_token(line, pos, a) || !next_ws_token(line, pos, b)) return false;
+  if (next_ws_token(line, pos, c)) return false;
+  return ascii_lower_str(a) == "testmode" && ascii_lower_str(b) == "off";
+}
+
 inline bool has_any_wheel_cmd(const std::string &cmd) {
   size_t pos = 0;
   std::string tok;
   while (next_ws_token(cmd, pos, tok)) {
-    if (tok == "LWheelDist" || tok == "RWheelDist") return true;
+    std::string low = ascii_lower_str(tok);
+    if (low == "lwheeldist" || low == "rwheeldist") return true;
   }
   return false;
 }
@@ -489,7 +518,8 @@ inline bool is_nonzero_wheel_cmd(const std::string &cmd) {
   size_t pos = 0;
   std::string tok;
   while (next_ws_token(cmd, pos, tok)) {
-    if ((tok == "LWheelDist" || tok == "RWheelDist") && peek_nonzero_int(cmd, pos)) {
+    std::string low = ascii_lower_str(tok);
+    if ((low == "lwheeldist" || low == "rwheeldist") && peek_nonzero_int(cmd, pos)) {
       return true;
     }
   }
@@ -499,20 +529,21 @@ inline bool is_nonzero_wheel_cmd(const std::string &cmd) {
 inline std::string strip_setmotor_tokens(const std::string &cmd, uint8_t drop_clean_mask, bool drop_wheels) {
   size_t pos = 0;
   std::string tok, nxt, out;
-  if (!next_ws_token(cmd, pos, tok) || tok != "SetMotor") return cmd;
-  out = "SetMotor";
+  if (!next_ws_token(cmd, pos, tok) || !iequals(tok, "setmotor")) return cmd;
+  out = tok;
   bool kept_any = false;
   while (next_ws_token(cmd, pos, tok)) {
+    std::string low = ascii_lower_str(tok);
     long v = 0;
-    if ((drop_clean_mask & RAW_CLEAN_VAC) && (tok == "VacuumOn" || tok == "VacuumOff")) continue;
-    if ((drop_clean_mask & RAW_CLEAN_VAC) && tok == "VacuumSpeed") { peek_int_token(cmd, pos, v); continue; }
-    if ((drop_clean_mask & RAW_CLEAN_BRUSH) && (tok == "BrushEnable" || tok == "BrushDisable")) continue;
-    if ((drop_clean_mask & RAW_CLEAN_SIDE) && (tok == "SideBrushEnable" || tok == "SideBrushDisable")) continue;
-    if ((drop_clean_mask & RAW_CLEAN_SIDE) && tok == "SideBrushPower") { peek_int_token(cmd, pos, v); continue; }
-    if (((drop_clean_mask & RAW_CLEAN_BRUSH) && tok == "Brush") ||
-        ((drop_clean_mask & RAW_CLEAN_SIDE) && tok == "SideBrush")) {
+    if ((drop_clean_mask & RAW_CLEAN_VAC) && (low == "vacuumon" || low == "vacuumoff")) continue;
+    if ((drop_clean_mask & RAW_CLEAN_VAC) && low == "vacuumspeed") { peek_int_token(cmd, pos, v); continue; }
+    if ((drop_clean_mask & RAW_CLEAN_BRUSH) && (low == "brushenable" || low == "brushdisable")) continue;
+    if ((drop_clean_mask & RAW_CLEAN_SIDE) && (low == "sidebrushenable" || low == "sidebrushdisable")) continue;
+    if ((drop_clean_mask & RAW_CLEAN_SIDE) && low == "sidebrushpower") { peek_int_token(cmd, pos, v); continue; }
+    if (((drop_clean_mask & RAW_CLEAN_BRUSH) && low == "brush") ||
+        ((drop_clean_mask & RAW_CLEAN_SIDE) && low == "sidebrush")) {
       size_t saved = pos;
-      if (next_ws_token(cmd, saved, nxt) && nxt == "RPM") {
+      if (next_ws_token(cmd, saved, nxt) && iequals(nxt, "rpm")) {
         pos = saved;
         peek_int_token(cmd, pos, v);
         continue;
@@ -520,7 +551,7 @@ inline std::string strip_setmotor_tokens(const std::string &cmd, uint8_t drop_cl
       peek_int_token(cmd, pos, v);
       continue;
     }
-    if (drop_wheels && (tok == "LWheelDist" || tok == "RWheelDist" || tok == "Speed" || tok == "Accel")) {
+    if (drop_wheels && (low == "lwheeldist" || low == "rwheeldist" || low == "speed" || low == "accel")) {
       peek_int_token(cmd, pos, v);
       continue;
     }
@@ -551,7 +582,7 @@ inline void clear_wheels_after_stop() {
 }
 
 inline void apply_aux_dequeued_wheel_state(const std::string &cmd, uint32_t now_ms) {
-  if (!starts_with(cmd, "SetMotor") || !has_any_wheel_cmd(cmd)) return;
+  if (!istarts_with_word(cmd, "setmotor") || !has_any_wheel_cmd(cmd)) return;
   if (is_nonzero_wheel_cmd(cmd)) {
     wheels_moving = true;
     motors_active = true;
@@ -585,20 +616,21 @@ inline void analyze_raw_clean_motor_cmd(const std::string &cmd, uint8_t &final_o
   size_t pos = 0;
   std::string tok, nxt;
   while (next_ws_token(cmd, pos, tok)) {
-    if (tok == "VacuumOn") set_raw_clean_state(RAW_CLEAN_VAC, true, final_on_mask, final_off_mask);
-    else if (tok == "VacuumOff") set_raw_clean_state(RAW_CLEAN_VAC, false, final_on_mask, final_off_mask);
-    else if (tok == "BrushEnable") set_raw_clean_state(RAW_CLEAN_BRUSH, true, final_on_mask, final_off_mask);
-    else if (tok == "BrushDisable") set_raw_clean_state(RAW_CLEAN_BRUSH, false, final_on_mask, final_off_mask);
-    else if (tok == "SideBrushEnable") set_raw_clean_state(RAW_CLEAN_SIDE, true, final_on_mask, final_off_mask);
-    else if (tok == "SideBrushDisable") set_raw_clean_state(RAW_CLEAN_SIDE, false, final_on_mask, final_off_mask);
-    else if (tok == "SideBrushPower") {
+    std::string low = ascii_lower_str(tok);
+    if (low == "vacuumon") set_raw_clean_state(RAW_CLEAN_VAC, true, final_on_mask, final_off_mask);
+    else if (low == "vacuumoff") set_raw_clean_state(RAW_CLEAN_VAC, false, final_on_mask, final_off_mask);
+    else if (low == "brushenable") set_raw_clean_state(RAW_CLEAN_BRUSH, true, final_on_mask, final_off_mask);
+    else if (low == "brushdisable") set_raw_clean_state(RAW_CLEAN_BRUSH, false, final_on_mask, final_off_mask);
+    else if (low == "sidebrushenable") set_raw_clean_state(RAW_CLEAN_SIDE, true, final_on_mask, final_off_mask);
+    else if (low == "sidebrushdisable") set_raw_clean_state(RAW_CLEAN_SIDE, false, final_on_mask, final_off_mask);
+    else if (low == "sidebrushpower") {
       long v = 0;
       if (peek_int_token(cmd, pos, v)) set_raw_clean_state(RAW_CLEAN_SIDE, v != 0, final_on_mask, final_off_mask);
-    } else if (tok == "Brush" || tok == "SideBrush") {
-      uint8_t bit = (tok == "Brush") ? RAW_CLEAN_BRUSH : RAW_CLEAN_SIDE;
+    } else if (low == "brush" || low == "sidebrush") {
+      uint8_t bit = (low == "brush") ? RAW_CLEAN_BRUSH : RAW_CLEAN_SIDE;
       size_t saved = pos;
       long v = 0;
-      if (next_ws_token(cmd, saved, nxt) && nxt == "RPM" && peek_int_token(cmd, saved, v)) {
+      if (next_ws_token(cmd, saved, nxt) && iequals(nxt, "rpm") && peek_int_token(cmd, saved, v)) {
         pos = saved;
         set_raw_clean_state(bit, v != 0, final_on_mask, final_off_mask);
       } else if (peek_int_token(cmd, pos, v)) {
@@ -635,24 +667,75 @@ inline bool has_active_clean_motor_cmd(const std::string &cmd) {
   return raw_clean_on_mask_of(cmd) != 0;
 }
 
-inline const char *aux_cmd_interlock_tag(const std::string &cmd) {
-  if (!starts_with(cmd, "SetMotor")) return nullptr;
-  uint8_t on_m = raw_clean_on_mask_of(cmd);
-  if (on_m & RAW_CLEAN_VAC) return "vac";
-  if (on_m & RAW_CLEAN_BRUSH) return "brush";
-  if (on_m & RAW_CLEAN_SIDE) return "side_brush";
+inline bool aux_has_wheel_activate(const std::string &cmd) {
+  if (!istarts_with_word(cmd, "setmotor")) return false;
   size_t pos = 0;
   std::string tok;
   while (next_ws_token(cmd, pos, tok)) {
-    if (tok == "VacuumSpeed") {
+    std::string low = ascii_lower_str(tok);
+    if (low == "lwheelenable" || low == "rwheelenable") return true;
+  }
+  return has_any_wheel_cmd(cmd) && is_nonzero_wheel_cmd(cmd);
+}
+
+inline uint8_t aux_clean_activate_mask(const std::string &cmd) {
+  if (!istarts_with_word(cmd, "setmotor")) return 0;
+  uint8_t on_m = raw_clean_on_mask_of(cmd);
+  size_t pos = 0;
+  std::string tok;
+  while (next_ws_token(cmd, pos, tok)) {
+    if (iequals(tok, "vacuumspeed")) {
       long v = 0;
-      if (peek_int_token(cmd, pos, v) && v > 0) return "vac";
-    } else if (tok == "LWheelEnable" || tok == "RWheelEnable") {
-      return "wheels";
+      if (peek_int_token(cmd, pos, v) && v > 0) on_m |= RAW_CLEAN_VAC;
     }
   }
-  if (has_any_wheel_cmd(cmd) && is_nonzero_wheel_cmd(cmd)) return "wheels";
+  return on_m;
+}
+
+inline const char *aux_cmd_interlock_tag(const std::string &cmd) {
+  uint8_t on_m = aux_clean_activate_mask(cmd);
+  if (on_m & RAW_CLEAN_VAC) return "vac";
+  if (on_m & RAW_CLEAN_BRUSH) return "brush";
+  if (on_m & RAW_CLEAN_SIDE) return "side_brush";
+  if (aux_has_wheel_activate(cmd)) return "wheels";
   return nullptr;
+}
+
+inline bool aux_queue_has_wheel_activate() {
+  int idx = aux_head;
+  while (idx != aux_tail) {
+    if (aux_has_wheel_activate(aux_queue[idx])) return true;
+    idx = (idx + 1) % AUX_CAP;
+  }
+  return false;
+}
+
+inline void clear_interlocked_cmd_state(const std::string &cmd) {
+  uint8_t on_m = aux_clean_activate_mask(cmd);
+  if (on_m & RAW_CLEAN_VAC) {
+    desired_vac_pct = 0;
+    vac_rearm_cnt = 0;
+    raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_VAC;
+    emit_frame("#E MOTOR_INTERLOCK vac\x1A");
+  }
+  if (on_m & RAW_CLEAN_BRUSH) {
+    desired_brush_rpm = 0;
+    brush_rearm_cnt = 0;
+    raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;
+    emit_frame("#E MOTOR_INTERLOCK brush\x1A");
+  }
+  if (on_m & RAW_CLEAN_SIDE) {
+    desired_side_brush_pct = 0;
+    side_brush_rearm_cnt = 0;
+    raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_SIDE;
+    emit_frame("#E MOTOR_INTERLOCK side_brush\x1A");
+  }
+  if (aux_has_wheel_activate(cmd)) {
+    if (!aux_queue_has_wheel_activate() && ctrl_mode == MODE_IDLE) {
+      clear_wheels_after_stop();
+    }
+    emit_frame("#E MOTOR_INTERLOCK wheels\x1A");
+  }
 }
 
 inline void clear_aux() {
@@ -662,20 +745,19 @@ inline void clear_aux() {
 
 inline void clear_activating_aux() {
   std::string kept[AUX_CAP];
-  int n = 0;
+  std::string dropped[AUX_CAP];
+  int n = 0, dn = 0;
   int idx = aux_head;
   while (idx != aux_tail) {
     const std::string &c = aux_queue[idx];
-    if (aux_cmd_interlock_tag(c) == nullptr) {
-      kept[n++] = c;
-    }
+    if (aux_cmd_interlock_tag(c) == nullptr) kept[n++] = c;
+    else dropped[dn++] = c;
     idx = (idx + 1) % AUX_CAP;
   }
   aux_head = 0;
   aux_tail = n;
-  for (int i = 0; i < n; ++i) {
-    aux_queue[i] = kept[i];
-  }
+  for (int i = 0; i < n; ++i) aux_queue[i] = kept[i];
+  for (int i = 0; i < dn; ++i) clear_interlocked_cmd_state(dropped[i]);
 }
 
 inline void clear_aux_wheel_cmds() {
@@ -684,7 +766,7 @@ inline void clear_aux_wheel_cmds() {
   int idx = aux_head;
   while (idx != aux_tail) {
     const std::string &c = aux_queue[idx];
-    if (starts_with(c, "SetMotor") && has_any_wheel_cmd(c)) {
+    if (istarts_with_word(c, "setmotor") && has_any_wheel_cmd(c)) {
       std::string rem = strip_setmotor_tokens(c, 0, true);
       if (!rem.empty()) kept[n++] = rem;
     } else {
@@ -798,6 +880,9 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
 
 inline void stop_wheels_only(esphome::uart::UARTComponent *uart) {
   if (uart && wheels_moving) {
+    if (wait_state != WAIT_NONE && wait_state != WAIT_SETMOTOR) {
+      wait_interrupted_by_stop = true;
+    }
     write_wheel_stop(uart);
     wait_state = WAIT_SETMOTOR;
     wait_sent_ms = esphome::millis();
@@ -846,7 +931,7 @@ inline void brake_and_retract(esphome::uart::UARTComponent *uart, int dL, int dR
   edge_hold_rem_m = 0.0f;
   rotating_in_place = false;
   pending_motor_update = false;
-  wheels_moving = false;
+  wheels_moving = (dL != 0 || dR != 0);
   v_cmd = 0.0f;
   w_cmd = 0.0f;
   last_motion_ms = esphome::millis();
@@ -938,6 +1023,7 @@ inline void reset_auto_state() {
   passive_last_dig_ms = 0;
   auto_digital_polled = false;
   auto_power_polled = false;
+  wait_interrupted_by_stop = false;
   last_uart_rx_ms = 0;
   last_telem_ms = 0;
   uart_consec_timeouts = 0;

@@ -107,13 +107,13 @@ class BridgeSafetyAndExplorerStopTests(unittest.TestCase):
             "} else if (!wheels_moving && raw_clean_motor_mask == 0 && no_desired_clean) {",
         ):
             self.assertIn(needle, bundle)
-        sm_blk = bundle[bundle.index('} else if (starts_with(line, "SetMotor"))'):bundle.index("if (auto_mode || passive_mode) {\n    if (!queue_aux(line))")]
+        sm_blk = bundle[bundle.index('} else if (istarts_with_word(line, "setmotor"))'):bundle.index("if (auto_mode || passive_mode) {\n    if (!queue_aux(line))")]
         managed_blk = sm_blk[sm_blk.index("if (managed_mode) {"):]
         self.assertIn("clear_aux_wheel_cmds();", managed_blk)
         self.assertIn("if (auto_mode) reset_auto_motion_for_raw_wheels();", managed_blk)
         self.assertIn("pending_stop_wheels = true;", sm_blk[:sm_blk.index("if (managed_mode) {")])
         strip_blk = bundle[bundle.index("inline std::string strip_setmotor_tokens("):bundle.index("inline void clear_wheels_after_stop()")]
-        self.assertIn('if (next_ws_token(cmd, saved, nxt) && nxt == "RPM") {\n        pos = saved;', strip_blk)
+        self.assertIn('if (next_ws_token(cmd, saved, nxt) && iequals(nxt, "rpm")) {\n        pos = saved;', strip_blk)
 
     def test_srv_stop_does_not_set_rx_stop_ev_on_frontier_explorer(self):
         drv = SimpleNamespace(
@@ -249,7 +249,7 @@ class BridgeSafetyAndExplorerStopTests(unittest.TestCase):
             "if (uart && tcp_tx_failed) {",
         ):
             self.assertIn(needle, bundle)
-        sm_blk = bundle[bundle.index('} else if (starts_with(line, "SetMotor"))'):bundle.index("if (auto_mode || passive_mode) {\n    if (!queue_aux(line))")]
+        sm_blk = bundle[bundle.index('} else if (istarts_with_word(line, "setmotor"))'):bundle.index("if (auto_mode || passive_mode) {\n    if (!queue_aux(line))")]
         managed_blk = sm_blk[sm_blk.index("if (managed_mode) {"):]
         self.assertLess(managed_blk.index("if (wheel_nz && aux_free_slots() < 1)"), managed_blk.index("reset_auto_motion_for_raw_wheels();"))
         rx_blk = bundle[bundle.index("inline void on_uart_rx("):bundle.index("// Legacy 1-arg wrapper")]

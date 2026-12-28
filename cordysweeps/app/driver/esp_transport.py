@@ -165,6 +165,7 @@ class EspTransportMixin:
     def _handle_disconnect(self):
         was_passive = bool(getattr(self, "passive_mapping", False))
         self._last_disconnect_ts = time.monotonic()
+        self._engage_handshake_active = False
         self.engaged = False
         self.auto_mode = False
         self.passive_mapping = False
@@ -401,34 +402,30 @@ class EspTransportMixin:
         self.rx_thread = threading.Thread(target=self._rx_loop, args=(s,), daemon=True)
         self.rx_thread.start()
 
+    def _verify_tier2_charger(self) -> bool:
+        if not hasattr(self, "_read_charger_kv"): return False
+        kv = self._read_charger_kv()
+        return any(k in kv for k in ("ExtPwrPresent", "VExtV")) if isinstance(kv, dict) else bool(kv)
+    def _verify_tier2_digital(self) -> bool:
+        raw = self._handshake_cmd("GetDigitalSensors", wait_s=2.0, expect="SNSR_LEFT_WHEEL_EXTENDED")
+        if "SNSR_LEFT_WHEEL_EXTENDED" not in raw and "SNSR_RIGHT_WHEEL_EXTENDED" not in raw: return False
+        kv = self._parse_kv(raw)
+        self.wheel_drops = any(str(kv.get(k, "")).strip() == "1" for k in ("SNSR_LEFT_WHEEL_EXTENDED", "SNSR_RIGHT_WHEEL_EXTENDED"))
+        return True
     def _run_tier2_handshake(self):
-        pong = self._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")
-        if "#PONG" not in pong:
-            self._engage_handshake_active = False
-            raise RuntimeError(f"Unexpected PING after bridge bounce: {pong!r}")
-        self._handshake_cmd("TestMode On", wait_s=3.0)
-        self._handshake_cmd("SetLDSRotation On", wait_s=2.5)
-        self._handshake_cmd("SetMotor LWheelEnable RWheelEnable", wait_s=2.5)
-        time.sleep(3.0)
-        self._send_geom_config()
-        if hasattr(self, "_read_charger_kv"): self._read_charger_kv()
-        ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
-        if "AUTO_ON" not in ack:
-            self._engage_handshake_active = False
-            raise RuntimeError(f"Failed to re-enter #AUTO ON: {ack!r}")
-
+        self._tier2_sensors_verified = False
+        if "#PONG" not in (pong := self._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")): raise RuntimeError(f"Unexpected PING after bridge bounce: {pong!r}")
+        for cmd, wt in (("TestMode On", 3.0), ("SetLDSRotation On", 2.5), ("SetMotor LWheelEnable RWheelEnable", 2.5)): self._handshake_cmd(cmd, wait_s=wt)
+        time.sleep(3.0); self._send_geom_config()
+        self._tier2_sensors_verified = bool(self._verify_tier2_charger() and self._verify_tier2_digital())
+        if "AUTO_ON" not in (ack := self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")): raise RuntimeError(f"Failed to re-enter #AUTO ON: {ack!r}")
     def _reconnect_bridge_tier2(self, saved_vac: bool, saved_brush: bool, saved_profile: str, saved_amcl: list, saved_side_brush: bool = False):
-        self.auto_mode = False
-        self.rx_stop_ev.set()
-        self._close_sock_quiet()
-        self.ha_switch(False)
-        time.sleep(2.0)
-        self.ha_switch(True)
-        time.sleep(1.5)
+        self.auto_mode = False; self.rx_stop_ev.set(); self._close_sock_quiet()
+        self.ha_switch(False); time.sleep(2.0); self.ha_switch(True); time.sleep(1.5)
         self._open_tier2_socket()
-        self._run_tier2_handshake()
+        try: self._run_tier2_handshake()
+        finally: self._engage_handshake_active = False
         self._reset_odom_after_tier2()
-        self._engage_handshake_active = False
         self._finish_tier2_restore(saved_vac, saved_brush, saved_profile, saved_amcl, saved_side_brush)
 
     def _restore_tier2_vac(self):
@@ -444,7 +441,7 @@ class EspTransportMixin:
         else: self.side_brush_on = False
 
     def _tier2_restore_blocked(self) -> bool:
-        return int(getattr(self, "ext_pwr", 0) or 0) == 1 or bool(getattr(self, "wheel_drops", False))
+        return (not getattr(self, "_tier2_sensors_verified", True)) or int(getattr(self, "ext_pwr", 0) or 0) == 1 or bool(getattr(self, "wheel_drops", False))
 
     def _restore_tier2_motors(self, saved_vac: bool, saved_brush: bool, saved_side_brush: bool = False):
         if self._tier2_restore_blocked(): return

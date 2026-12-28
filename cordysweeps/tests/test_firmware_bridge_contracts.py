@@ -248,6 +248,7 @@ HEADER_CONTRACTS = {
         '#ifdef NAV2_STOP_DIST_MM_AUTO',
         'dummy_receiver: true',
         'bytes: 0',
+        'timeout: 400ms',
     ),
 }
 

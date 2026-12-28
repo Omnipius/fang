@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from driver import map_persistence
-from robot_profiles_helpers import backup_corrupt_file, restore_kin_bytes, snapshot_kin_bytes, write_robots_and_kinematics
+from robot_profiles_helpers import backup_corrupt_file, restore_kin_files, snapshot_kin_files, write_robots_and_kinematics
 from web import nav2_manager_helpers, paths, routes_control_helpers, routes_floors, routes_map, routes_map_helpers, routes_robots, routes_zones, standby_helpers
 from zones_manager import ZonesManager
 
@@ -31,14 +31,22 @@ class SafetyAndPersistenceContractTests(unittest.TestCase):
         t50 = _read_fw("50_scheduler_and_wifi.h")
         self.assertIn("inline bool auto_digital_polled = false;", t00)
         self.assertIn("inline bool auto_power_polled = false;", t00)
+        self.assertIn("inline bool wait_interrupted_by_stop = false;", t00)
         self.assertIn("inline const char *aux_cmd_interlock_tag(", t10)
         self.assertIn("inline void clear_activating_aux()", t10)
+        self.assertIn("inline void clear_interlocked_cmd_state(", t10)
+        self.assertIn("wheels_moving = (dL != 0 || dR != 0);", t10)
+        self.assertIn("istarts_with_word", t10)
         stop_fn = t10[t10.index("inline void stop_wheels_only("):t10.index("inline void soft_stop_wheels(")]
         self.assertNotIn("pending_stop_wheels = true;", stop_fn)
+        self.assertIn("wait_interrupted_by_stop = true;", stop_fn)
         self.assertIn("if (bmask & 48) return false;", t20)
+        self.assertIn("parse_passive_digital_sensors", t20)
+        self.assertIn("if (raw_vext >= 0.0f || raw_ext >= 0) auto_power_polled = true;", t20)
         self.assertIn("clear_activating_aux();", t20)
         self.assertIn("clear_aux_wheel_cmds();", t20)
         self.assertIn("drain_aux_if_safe(uart, now_ms)", t50)
+        self.assertIn("pop_first_non_activating_aux", t50)
         self.assertIn("GetDigitalSensors", t50[t50.index("inline void run_passive_scheduler("):])
 
     def test_ros2_ext_scan_qos_fallback(self):
@@ -159,9 +167,14 @@ class SafetyAndPersistenceContractTests(unittest.TestCase):
                 write_robots_and_kinematics(lambda *_a: (_ for _ in ()).throw(OSError("ro")), _write_new_kin, rp, {}, {}, td)
             with open(kp, "rb") as fh:
                 self.assertEqual(fh.read(), b"old-kin")
-            snap = snapshot_kin_bytes(td)
-            restore_kin_bytes((os.path.join(td, "nonexist.json"), None))
-            self.assertEqual(snap[1], b"old-kin")
+            snaps = snapshot_kin_files(td)
+            self.assertTrue(snaps[0][1])
+            self.assertEqual(snaps[0][2], b"old-kin")
+            restore_kin_files([(os.path.join(td, "nonexist.json"), False, None)])
+            with patch("builtins.open", side_effect=OSError("perm denied")):
+                with self.assertRaises(OSError):
+                    snapshot_kin_files(td)
+            self.assertTrue(os.path.isfile(kp))
 
     def test_corrupt_dock_cal_and_sensor_features_refuse_overwrite(self):
         with tempfile.TemporaryDirectory() as td:
@@ -213,6 +226,63 @@ class SafetyAndPersistenceContractTests(unittest.TestCase):
         self.assertEqual(cal.draft, {})
         self.assertEqual(cal.error, "")
         self.assertEqual(cal.message, "Reset ok")
+
+    def test_auto_cal_start_lock_held_and_calib_apply_rlock_no_deadlock(self):
+        from kinematics_calibrator import KinematicsCalibrator
+        mgr = types.SimpleNamespace(docking_active=False, stack_mode="standby", is_running=lambda: False, _hot_nav_ready=lambda *_a, **_k: False)
+        mgr.zones_mgr = MagicMock()
+        mgr.meta = {}
+        mgr._launch_nav_stack_locked = MagicMock()
+        with patch("web.paths.active_paths", return_value={"keepout_pgm": "k.pgm", "keepout_yaml": "k.yaml"}):
+            st, err = nav2_manager_helpers.prepare_nav_start_locked(mgr, _lock_held=True)
+        self.assertEqual(st, "launched")
+        self.assertIsNone(err)
+        cal = KinematicsCalibrator("127.0.0.1", 9100, "", "")
+        cal.message = "prev"
+        cal.draft = {"wheel_base_m": 0.256}
+        with patch.object(cal, "apply_draft", side_effect=lambda: (cal.lock.acquire(), cal.lock.release(), {"wheel_base_m": 0.256})[-1]), \
+             patch.object(routes_robots, "get_active_robot", return_value={"id": "default"}), \
+             patch.object(routes_robots, "sync_active_robot_kinematics", side_effect=RuntimeError("robots corrupt")), \
+             patch("robot_profiles_helpers.snapshot_kin_files", return_value=[]), \
+             patch("robot_profiles_helpers.restore_kin_files"):
+            with self.assertRaises(RuntimeError):
+                routes_robots.calib_apply_locked(None, None, cal)
+        self.assertEqual(cal.error, "robots corrupt")
+        self.assertEqual(cal.message, "prev")
+
+    def test_poly_zone_rename_missing_raises_key_error_and_floor_precheck_blocks_switch(self):
+        with tempfile.TemporaryDirectory() as td:
+            zm = ZonesManager(os.path.join(td, "zones.json"))
+            with self.assertRaises(KeyError):
+                zm.upsert_keepout({"id": "gone", "name": "Ghost"}, update_only=True)
+        mgr = types.SimpleNamespace(docking_active=False, stack_mode="standby", is_running=lambda: False)
+        with patch.object(routes_robots, "robot_exists", return_value=True), \
+             patch.object(routes_robots, "list_robots", return_value={"robots": [{"id": "r2", "default_floor": "upstairs"}]}), \
+             patch.object(routes_robots, "_needs_floor_switch", side_effect=RuntimeError("floors.json is corrupt")), \
+             patch.object(routes_robots, "activate_robot") as act_spy:
+            with self.assertRaises(RuntimeError):
+                routes_robots._activate_robot_locked(mgr, None, None, "r2", True)
+        act_spy.assert_not_called()
+
+    def test_tier2_handshake_clears_active_flag_and_blocks_unverified_restore(self):
+        from driver.esp_transport import EspTransportMixin
+        obj = types.SimpleNamespace(_engage_handshake_active=True, _tier2_sensors_verified=False, ext_pwr=0, wheel_drops=False, _last_disconnect_ts=0.0, engaged=True, auto_mode=True, passive_mapping=False, goal_cancel_ev=threading.Event(), edge_done_ev=threading.Event(), _close_sock_quiet=lambda: None, rx_stop_ev=threading.Event(), _should_spawn_passive_reconnect=lambda _w: False)
+        EspTransportMixin._handle_disconnect(obj)
+        self.assertFalse(obj._engage_handshake_active)
+        self.assertTrue(EspTransportMixin._tier2_restore_blocked(obj))
+        obj._tier2_sensors_verified = True
+        self.assertFalse(EspTransportMixin._tier2_restore_blocked(obj))
+
+    def test_web_status_safe_floor_list_and_reset_overlays_no_double_bump(self):
+        import web_status
+        log = MagicMock()
+        with patch("web.paths.list_floors", side_effect=RuntimeError("corrupt")):
+            self.assertEqual(web_status._list_floors_safe(log), [])
+        mgr = types.SimpleNamespace(zones_version=10, preview_gen=0, last_preview=None, error_state=None, last_amcl=[0.0, 0.0, 0.0], has_known_pose=False, _last_pose_save_ts=0.0, _last_saved_pose=None, latest_status={})
+        routes_floors._reset_floor_overlays(mgr, mission=None, pose_path=None, bump_zones=False)
+        self.assertEqual(mgr.zones_version, 10)
+        routes_floors._reset_floor_overlays(mgr, mission=None, pose_path=None, bump_zones=True)
+        self.assertEqual(mgr.zones_version, 11)
 
 
 if __name__ == "__main__":

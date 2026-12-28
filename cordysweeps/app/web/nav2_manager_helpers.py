@@ -412,10 +412,23 @@ def _warm_or_launch_nav(mgr, allow_remap: bool) -> tuple:
     return "launched", None
 
 
-def prepare_nav_start_locked(mgr, allow_remap: bool = False) -> tuple:
-    """Serialize Nav2 wake/launch against calibration and mapping/floor ops."""
+def _acquire_map_lock_for_nav(lock_held: bool) -> bool:
+    if lock_held:
+        return True
     from web.routes_map import _MAPPING_OP_LOCK
-    if not _MAPPING_OP_LOCK.acquire(timeout=2.0):
+    return _MAPPING_OP_LOCK.acquire(timeout=2.0)
+
+
+def _release_map_lock_for_nav(lock_held: bool) -> None:
+    if lock_held:
+        return
+    from web.routes_map import _MAPPING_OP_LOCK
+    _MAPPING_OP_LOCK.release()
+
+
+def prepare_nav_start_locked(mgr, allow_remap: bool = False, _lock_held: bool = False) -> tuple:
+    """Serialize Nav2 wake/launch against calibration and mapping/floor ops."""
+    if not _acquire_map_lock_for_nav(_lock_held):
         return "err", {"success": False, "message": "Another mapping or floor operation is in progress", "_status": 409}
     try:
         err = _cal_active_err(mgr) or _remap_nav_state(mgr, allow_remap)
@@ -423,16 +436,16 @@ def prepare_nav_start_locked(mgr, allow_remap: bool = False) -> tuple:
             return ("err", err) if isinstance(err, dict) else err
         return _warm_or_launch_nav(mgr, allow_remap)
     finally:
-        _MAPPING_OP_LOCK.release()
+        _release_map_lock_for_nav(_lock_held)
 
 
-def prepare_or_hot_nav(mgr, timeout_s: float, allow_remap: bool = False):
-    state, err = prepare_nav_start_locked(mgr, allow_remap=allow_remap)
+def prepare_or_hot_nav(mgr, timeout_s: float, allow_remap: bool = False, _lock_held: bool = False):
+    state, err = prepare_nav_start_locked(mgr, allow_remap=allow_remap, _lock_held=_lock_held)
     if state != "warm":
         return (None, err) if state == "err" else (None, None)
     if mgr._hot_nav_ready(timeout_s, allow_remap=allow_remap):
         return {"success": True, "message": "Nav2 stack active"}, None
-    state2, err2 = prepare_nav_start_locked(mgr, allow_remap=allow_remap)
+    state2, err2 = prepare_nav_start_locked(mgr, allow_remap=allow_remap, _lock_held=_lock_held)
     return (None, err2) if state2 == "err" else (None, None)
 
 

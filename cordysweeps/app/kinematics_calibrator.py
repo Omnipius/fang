@@ -198,7 +198,7 @@ class KinematicsCalibrator:
         self.sup_token = (sup_token or "").strip()
         self.bridge_gen = self.default_bridge_gen = int(bridge_gen or 3)
         self.logger = logger
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.active = False
         self.current_step = ""
         self.progress = 0

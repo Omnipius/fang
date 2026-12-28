@@ -186,32 +186,29 @@ class ZonesManager:
         return copy.deepcopy(entry)
 
     @staticmethod
-    def _taken_ids(existing: list) -> set:
-        return {z.get("id") for z in existing if isinstance(z, dict) and z.get("id")}
-
+    def _taken_ids(existing: list) -> set: return {z.get("id") for z in existing if isinstance(z, dict) and z.get("id")}
     def _resolve_poly_fields(self, zone: dict, prev) -> tuple:
         if prev is None: return _parse_enabled(zone.get("enabled"), True), self._clean_polygon(zone.get("polygon"))
         en = _parse_enabled(zone["enabled"], True) if "enabled" in zone else zone_is_enabled(prev)
         return en, self._clean_polygon(zone["polygon"]) if "polygon" in zone else copy.deepcopy(prev.get("polygon", []))
+    def _lookup_existing_poly(self, existing: list, raw_id: str, default_name: str, preserve_missing: bool):
+        if not preserve_missing: return None
+        prev = self._find_by_id(existing, raw_id) if raw_id else None
+        if prev is None: raise KeyError(f"{default_name} '{raw_id}' not found")
+        return prev
     def _build_poly_zone_entry(self, default_name: str, slug_fb: str, zone: dict, existing: list, preserve_missing: bool = False) -> tuple:
         name, raw_id = _clean_opt_str(zone.get("name"), default_name) or default_name, _validate_zone_id(_clean_opt_str(zone.get("id"), ""))
-        prev = self._find_by_id(existing, raw_id) if (preserve_missing and raw_id) else None
+        prev = self._lookup_existing_poly(existing, raw_id, default_name, preserve_missing)
         zid = raw_id or self._unique_id(_slugify(name, slug_fb), self._taken_ids(existing))
         en, poly = self._resolve_poly_fields(zone, prev); return raw_id, {"id": zid, "name": name, "enabled": en, "polygon": poly}
-
     def _upsert_poly_zone(self, key: str, default_name: str, slug_fb: str, zone: dict, update_only: bool = False) -> dict:
         with self.lock:
-            prev = copy.deepcopy(self.data)
-            existing = self._ensure_list_field(key)
+            prev, existing = copy.deepcopy(self.data), self._ensure_list_field(key)
             raw_id, entry = self._build_poly_zone_entry(default_name, slug_fb, zone, existing, preserve_missing=update_only)
             replaced = self._replace_zone_by_id(existing, entry["id"], entry) if raw_id else None
-            if replaced is not None:
-                return replaced
-            if update_only:
-                raise KeyError(f"{default_name} '{raw_id or entry['id']}' not found")
-            existing.append(entry)
-            self._save_or_restore(prev)
-            return copy.deepcopy(entry)
+            if replaced is not None: return replaced
+            if update_only: raise KeyError(f"{default_name} '{raw_id or entry['id']}' not found")
+            existing.append(entry); self._save_or_restore(prev); return copy.deepcopy(entry)
 
     def _toggle_poly_locked(self, key: str, zone_id: str, enabled):
         prev = copy.deepcopy(self.data)

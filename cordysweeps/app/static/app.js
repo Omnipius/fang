@@ -4273,18 +4273,18 @@ function maybeRefreshStaleActiveCalib(res, actionEpoch) {
     void refreshCalib(calibPreserveErr ? { preserveStatus: true } : {});
   }
 }
-function maybeClearCalibModelDirty(modSeqSnap) {
-  if (modSeqSnap !== null && modSeqSnap !== calibModelEditSeq) return;
+function maybeClearCalibModelDirty(modSeqSnap, clearModelDirty) {
+  if (!clearModelDirty || (modSeqSnap !== null && modSeqSnap !== calibModelEditSeq)) return;
   calibModelDirty = false;
   populateCalibModelSelect();
 }
-function clearCalibDirtyOnSave(res, okMsg, manSeqSnap = null, errTxt = '', modSeqSnap = null) {
+function clearCalibDirtyOnSave(res, okMsg, manSeqSnap = null, errTxt = '', modSeqSnap = null, clearModelDirty = false) {
   if (!(res?.saved || okMsg.includes('Calibration saved'))) return;
   if (!errTxt && (manSeqSnap === null || manSeqSnap === calibManualEditSeq)) calibManualDirty = false;
-  if (!errTxt) maybeClearCalibModelDirty(modSeqSnap);
+  if (!errTxt) maybeClearCalibModelDirty(modSeqSnap, clearModelDirty);
   refreshMetaWithNotice();
 }
-async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, onlyWhileActive = false, myActSeq = calibActionSeq, manSeqSnap = null, modSeqSnap = null) {
+async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, onlyWhileActive = false, myActSeq = calibActionSeq, manSeqSnap = null, modSeqSnap = null, clearModelDirty = false) {
   if (myActSeq !== calibActionSeq) { maybeRefreshStaleActiveCalib(res, actionEpoch); return; }
   if (calibActionStale(actionEpoch)) return;
   if (res?.success === false) {
@@ -4293,17 +4293,17 @@ async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, o
     return;
   }
   const errTxt = calibResError(res);
-  clearCalibDirtyOnSave(res, okMsg, manSeqSnap, errTxt, modSeqSnap);
+  clearCalibDirtyOnSave(res, okMsg, manSeqSnap, errTxt, modSeqSnap, clearModelDirty);
   syncCancelPendingFlag(res, onlyWhileActive);
   applyImmediateCalibRes(res, okMsg, onlyWhileActive);
   applyCalibOkMsg(okMsg, onlyWhileActive, errTxt);
   syncButtonStates();
   await refreshCalib(errTxt ? { preserveStatus: true } : calibRefreshOpts(okMsg, onlyWhileActive));
 }
-async function execCalibActionReq(url, body, okMsg, onlyWhileActive = false, myActSeq = calibActionSeq) {
+async function execCalibActionReq(url, body, okMsg, onlyWhileActive = false, myActSeq = calibActionSeq, clearModelDirty = false) {
   const actionEpoch = calibModalEpoch, manSeqSnap = calibManualEditSeq, modSeqSnap = calibModelEditSeq;
   try {
-    await handleCalibActionRes(await apiRequest(url, body), okMsg, actionEpoch, onlyWhileActive, myActSeq, manSeqSnap, modSeqSnap);
+    await handleCalibActionRes(await apiRequest(url, body), okMsg, actionEpoch, onlyWhileActive, myActSeq, manSeqSnap, modSeqSnap, clearModelDirty);
   } catch (e) {
     if (!calibActionStale(actionEpoch) && myActSeq === calibActionSeq) handleCalibActionError(e);
   }
@@ -4327,7 +4327,7 @@ function finishCalibAction(btn, hadFocus, startEpoch) {
     void refreshCalib(calibPreserveErr ? { preserveStatus: true } : {});
   }
 }
-async function runCalibAction(btnId, url, body = {}, okMsg = '', onlyWhileActive = false) {
+async function runCalibAction(btnId, url, body = {}, okMsg = '', onlyWhileActive = false, clearModelDirty = false) {
   if (calibActionBlocked(btnId, onlyWhileActive)) return;
   const btn = document.getElementById(btnId);
   const hadFocus = !!btn && document.activeElement === btn;
@@ -4337,7 +4337,7 @@ async function runCalibAction(btnId, url, body = {}, okMsg = '', onlyWhileActive
   clearCalibFlags();
   syncButtonStates();
   try {
-    await withBusy(btnId, () => execCalibActionReq(url, body, okMsg, onlyWhileActive, myActSeq), { skipFocusRestore: true });
+    await withBusy(btnId, () => execCalibActionReq(url, body, okMsg, onlyWhileActive, myActSeq, clearModelDirty), { skipFocusRestore: true });
   } finally {
     finishCalibAction(btn, hadFocus, startEpoch);
   }
@@ -4355,7 +4355,7 @@ async function applyCalib() {
 async function resetCalib() {
   const myEp = calibModalEpoch;
   if (!(await uiConfirm('Reset calibration geometry back to factory defaults?')) || !canProceedAfterCalibConfirm(myEp)) return;
-  await runCalibAction('btn_calib_reset', 'api/calibration/reset', {});
+  await runCalibAction('btn_calib_reset', 'api/calibration/reset', {}, '', false, true);
 }
 
 function bindClick(id, fn) {

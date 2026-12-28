@@ -284,41 +284,41 @@ def save_kin_for_dir(save_fn, kin: dict, data_dir: str = None) -> dict:
     return save_fn(kin, path=os.path.join(data_dir, "kinematics.json"), mirror_path="")
 
 
-def _kin_file_path(data_dir: str = None) -> str:
-    from web.paths import active_paths
-    return active_paths()["kinematics_json"] if data_dir is None else os.path.join(data_dir, "kinematics.json")
+def _kin_file_paths(data_dir: str = None) -> list:
+    if data_dir is not None:
+        return [os.path.join(data_dir, "kinematics.json")]
+    from kinematics_calibrator_helpers import resolved_kin_paths
+    prim, mirror = resolved_kin_paths(None, None)
+    return [p for p in (prim, mirror) if p]
 
 
-def snapshot_kin_bytes(data_dir: str = None) -> tuple:
-    p = _kin_file_path(data_dir)
-    if not os.path.isfile(p):
-        return p, None
-    try:
-        with open(p, "rb") as fp:
-            return p, fp.read()
-    except OSError:
-        return p, None
-
-
-def restore_kin_bytes(snap: tuple) -> None:
-    p, raw = snap
-    from web.atomic_io import atomic_write_bytes, rm_quiet
-    try:
-        if raw is None:
-            rm_quiet(p)
+def snapshot_kin_files(data_dir: str = None) -> list:
+    snaps = []
+    for p in _kin_file_paths(data_dir):
+        if os.path.isfile(p):
+            with open(p, "rb") as fp:
+                snaps.append((p, True, fp.read()))
         else:
-            atomic_write_bytes(p, raw)
-    except OSError:
-        pass
+            snaps.append((p, False, None))
+    return snaps
+
+
+def restore_kin_files(snaps: list) -> None:
+    from web.atomic_io import atomic_write_bytes, rm_quiet
+    for p, existed, raw in snaps:
+        try:
+            atomic_write_bytes(p, raw) if existed else rm_quiet(p)
+        except OSError:
+            pass
 
 
 def write_robots_and_kinematics(atomic_write_fn, save_kin_fn, robots_path: str, data: dict, kin: dict, data_dir: str = None) -> dict:
-    """Save kinematics.json and robots.json together, rolling back kinematics.json if robots.json write fails."""
-    snap = snapshot_kin_bytes(data_dir)
+    """Save kinematics.json (and HA mirror) and robots.json together, rolling back on write failure."""
+    snaps = snapshot_kin_files(data_dir)
     saved = save_kin_for_dir(save_kin_fn, kin, data_dir)
     try:
         atomic_write_fn(robots_path, data)
     except Exception:
-        restore_kin_bytes(snap)
+        restore_kin_files(snaps)
         raise
     return saved

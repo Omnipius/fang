@@ -113,8 +113,8 @@ done
 
 if [ -f "${NEATO_DATA_DIR}/options.json" ]; then
     OPTIONS_FILE="${NEATO_DATA_DIR}/options.json"
-    if ! jq empty "${OPTIONS_FILE}" >/dev/null 2>&1; then
-        echo "[run.sh] WARNING: ${OPTIONS_FILE} is corrupt or invalid JSON; using environment defaults" >&2
+    if ! jq -e 'type == "object"' "${OPTIONS_FILE}" >/dev/null 2>&1; then
+        echo "[run.sh] WARNING: ${OPTIONS_FILE} is corrupt or invalid JSON object; using environment defaults" >&2
     else
     export NEATO_HOST="$(jq -r '.robot_host // "neato-vacuum.local"' "${OPTIONS_FILE}")"
     export NEATO_PORT="$(jq -r '.robot_port // 9100' "${OPTIONS_FILE}")"

@@ -28,7 +28,8 @@ def _idle_or_docked_state(live: dict, ms_st: str, ep) -> str:
     if ms_st == "recharging" or ep == 1: return "docked"
     return "navigating" if live["nav_state"] == "navigating" else "idle"
 def _mqtt_publish_zones(mgr) -> None:
-    mgr.zones_version = int(getattr(mgr, "zones_version", 0)) + 1
+    from web.routes_zones import bump_zones_version
+    bump_zones_version(mgr)
     if mgr.mqtt_bridge: mgr.mqtt_bridge.publish_discovery(); mgr.mqtt_bridge.publish_state()
 def mqtt_toggle_keepout(mgr, kid, val) -> None:
     from web.routes_map import _MAPPING_OP_LOCK
@@ -238,14 +239,14 @@ def build_diag_payload(mgr) -> dict:
 def _ensure_started_for_cal(mgr):
     if mgr.is_running():
         return None
-    wake = mgr.ensure_started(45.0)
+    wake = mgr.ensure_started(45.0, _lock_held=True)
     return None if wake.get("success") else wake
 
 
 def _ensure_engaged_for_cal(mgr):
     if (mgr.get_live_state(force=True).get("status") or {}).get("engaged"):
         return None
-    eng = mgr.engage()
+    eng = mgr.engage(_lock_held=True)
     return None if eng.get("success") else eng
 
 

@@ -382,7 +382,8 @@ class MappingControllerMixin:
 
     def _persist_dock_calibration(self, cal_path: str = None, dock_pose=None) -> dict:
         from web.paths import active_paths
-        return persist_dock_calibration(self.dock_calib_ranges, self._compute_dock_calibration, cal_path or active_paths()["dock_cal_json"], dock_pose=dock_pose, fresh_map=(getattr(self, "mode", "") == "mapping"))
+        try: return persist_dock_calibration(self.dock_calib_ranges, self._compute_dock_calibration, cal_path or active_paths()["dock_cal_json"], dock_pose=dock_pose, fresh_map=(getattr(self, "mode", "") == "mapping"))
+        except RuntimeError as exc: self.get_logger().warning(f"Dock calibration save skipped: {exc}"); return {"warning": str(exc)}
 
     def _safe_write_ha_mirror(self, ha_dir: str, raw_img, img, disp_img, yaml_text: str):
         from web.paths import active_paths, ha_mirror_root_available, write_mirror_hash

@@ -76,7 +76,7 @@ uart:
       after:
         bytes: 0
         delimiter: "\x1A"
-        timeout: 2s
+        timeout: 400ms
       sequence:
         - lambda: |-
             std::string payload(bytes.begin(), bytes.end());

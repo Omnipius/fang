@@ -93,7 +93,7 @@ class YamlPropsAndFirmwareSafetyTests(unittest.TestCase):
         clr_blk = bundle[bundle.index('if (line == "#CLEAR_ERR")'):bundle.index('if (line == "#UART_RECOVER")')]
         self.assertIn("if (auto_mode || passive_mode)", clr_blk)
         self.assertIn("write_uart_line(uart, cmd);", clr_blk)
-        tm_off = bundle[bundle.index('if (line == "TestMode Off")'):bundle.index('} else if (starts_with(line, "SetMotor"))')]
+        tm_off = bundle[bundle.index('if (is_testmode_off_cmd(line))'):bundle.index('} else if (istarts_with_word(line, "setmotor"))')]
         for field_reset in ("ctrl_mode = MODE_IDLE;", "v_cmd = 0.0f;", "w_cmd = 0.0f;", "move_allow_rear_touch = false;", "pending_stop_wheels = false;"):
             self.assertIn(field_reset, tm_off)
         rec_blk = bundle[bundle.index("inline void trigger_uart_recovery("):bundle.index("inline void reset_auto_state()")]
@@ -198,7 +198,7 @@ class YamlPropsAndFirmwareSafetyTests(unittest.TestCase):
             "if (needs_safe_stop(false, false))",
         ):
             self.assertIn(needle, bundle)
-        sm_blk = bundle[bundle.index('} else if (starts_with(line, "SetMotor"))'):bundle.index("if (auto_mode || passive_mode) {\n    if (!queue_aux(line))")]
+        sm_blk = bundle[bundle.index('} else if (istarts_with_word(line, "setmotor"))'):bundle.index("if (auto_mode || passive_mode) {\n    if (!queue_aux(line))")]
         self.assertLess(sm_blk.index("pending_clean_off_mask |= final_off_mask;"), sm_blk.index('#E MOTOR_INTERLOCK raw'))
         self.assertLess(sm_blk.index("pending_clean_off_mask |= final_off_mask;"), sm_blk.index('#E CAP_DISABLED side_brush'))
 

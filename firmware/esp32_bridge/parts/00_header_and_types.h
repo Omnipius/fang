@@ -191,6 +191,7 @@ inline uint32_t passive_last_chg_ms = 0;
 inline uint32_t passive_last_dig_ms = 0;
 inline bool auto_digital_polled = false;
 inline bool auto_power_polled = false;
+inline bool wait_interrupted_by_stop = false;
 inline uint32_t last_uart_rx_ms = 0;
 inline uint32_t last_telem_ms = 0;
 inline int uart_consec_timeouts = 0;

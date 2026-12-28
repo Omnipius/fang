@@ -20,12 +20,9 @@ _TARGET_OR_MODEL_KEYS = frozenset({"host", "port", "bridge_switch_entity", "mode
 
 
 def _err_resp(exc: Exception):
-    if isinstance(exc, KeyError):
-        return web.json_response({"success": False, "message": str(exc)}, status=404)
-    if isinstance(exc, RuntimeError):
-        return web.json_response({"success": False, "message": str(exc)}, status=409)
-    if isinstance(exc, OSError):
-        return web.json_response({"success": False, "message": str(exc)}, status=500)
+    if isinstance(exc, KeyError): return web.json_response({"success": False, "message": str(exc)}, status=404)
+    if isinstance(exc, RuntimeError): return web.json_response({"success": False, "message": str(exc)}, status=409)
+    if isinstance(exc, OSError): return web.json_response({"success": False, "message": str(exc)}, status=500)
     return web.json_response({"success": False, "message": str(exc)}, status=400)
 
 
@@ -160,15 +157,22 @@ def _run_calib_write_locked(mgr, mission, calibrator, fn, *args, clear_draft: bo
         _MAPPING_OP_LOCK.release()
 
 
+def _restore_calib_apply_fail(calibrator, snaps: list, prev_msg: str, exc: Exception) -> None:
+    from robot_profiles_helpers import restore_kin_files
+    restore_kin_files(snaps)
+    _set_calib_attr(calibrator, "error", str(exc))
+    _set_calib_attr(calibrator, "message", prev_msg)
+
+
 def calib_apply_locked(mgr, mission, calibrator) -> dict:
     """Apply calibration draft and sync active robot profile atomically under lock."""
     def _do():
-        from robot_profiles_helpers import restore_kin_bytes, snapshot_kin_bytes
+        from robot_profiles_helpers import snapshot_kin_files
         get_active_robot()
-        snap = snapshot_kin_bytes()
+        snaps, prev_msg = snapshot_kin_files(), getattr(calibrator, "message", "")
         saved = calibrator.apply_draft()
         try: sync_active_robot_kinematics(saved)
-        except Exception: restore_kin_bytes(snap); raise
+        except Exception as exc: _restore_calib_apply_fail(calibrator, snaps, prev_msg, exc); raise
         return saved
     return _run_calib_write_locked(mgr, mission, calibrator, _do)
 
@@ -279,29 +283,22 @@ def _dict_err_msg(body) -> str:
     return str(body.get("error") or body.get("message") or "") if isinstance(body, dict) else ""
 
 
-def _tuple_floor_result(res: tuple) -> tuple:
-    body, code = res[0], int(res[1])
-    failed = code >= 400 or (isinstance(body, dict) and body.get("success") is False)
-    return failed, _dict_err_msg(body)
-
-
 def _floor_switch_result(res) -> tuple:
-    if isinstance(res, tuple) and len(res) >= 2:
-        return _tuple_floor_result(res)
-    if isinstance(res, dict):
-        return res.get("success") is False, _dict_err_msg(res)
-    return False, ""
+    if isinstance(res, tuple) and len(res) >= 2: return _tuple_floor_result(res)
+    return (res.get("success") is False, _dict_err_msg(res)) if isinstance(res, dict) else (False, "")
+def _tuple_floor_result(res: tuple) -> tuple:
+    body, code = res[0], int(res[1]); return (code >= 400 or (isinstance(body, dict) and body.get("success") is False)), _dict_err_msg(body)
 
 
-def _switch_floor_or_rollback(mgr, mission, calibrator, prev_robot: dict, robot: dict) -> None:
+def _run_floor_switch(mgr, mission, want: str) -> tuple:
     from web.routes_floors import _activate_floor_locked
+    if not _needs_floor_switch(want): return False, ""
+    return _floor_switch_result(_activate_floor_locked(mgr, mission, want))
+def _switch_floor_or_rollback(mgr, mission, calibrator, prev_robot: dict, robot: dict) -> None:
     want = str(robot.get("default_floor") or "").strip()
-    if not _needs_floor_switch(want):
-        return
-    failed, msg = _floor_switch_result(_activate_floor_locked(mgr, mission, want))
-    if failed:
-        _rollback_robot(mgr, calibrator, prev_robot)
-        raise RuntimeError(msg or f"Failed to switch to default floor '{want}'")
+    try: failed, msg = _run_floor_switch(mgr, mission, want)
+    except Exception: _rollback_robot(mgr, calibrator, prev_robot); raise
+    if failed: _rollback_robot(mgr, calibrator, prev_robot); raise RuntimeError(msg or f"Failed to switch to default floor '{want}'")
 
 
 def _stop_stack_if_running(mgr) -> None:
@@ -315,26 +312,29 @@ def _activate_busy_msg(mgr, mission, calibrator) -> str:
     return ""
 
 
+def _find_robot_entry(robots: list, rid: str) -> dict:
+    for x in robots:
+        if isinstance(x, dict) and x.get("id") == rid: return x
+    return {}
+def _target_robot_floor(rid: str) -> str:
+    return str(_find_robot_entry(list_robots().get("robots") or [], rid).get("default_floor") or "").strip()
+def _precheck_target_floor(rid: str, switch_floor: bool) -> None:
+    if switch_floor: _needs_floor_switch(_target_robot_floor(rid))
 def _activate_robot_locked(mgr, mission, calibrator, rid: str, switch_floor: bool) -> dict:
     from web.routes_map import _MAPPING_OP_LOCK
-    if not _MAPPING_OP_LOCK.acquire(blocking=False):
-        raise RuntimeError("Another mapping or robot operation is in progress")
+    if not _MAPPING_OP_LOCK.acquire(blocking=False): raise RuntimeError("Another mapping or robot operation is in progress")
     try:
-        if (busy := _activate_busy_msg(mgr, mission, calibrator)):
-            raise RuntimeError(busy)
-        if not robot_exists(rid):
-            raise KeyError(f"Robot '{rid}' not found")
+        if (busy := _activate_busy_msg(mgr, mission, calibrator)): raise RuntimeError(busy)
+        if not robot_exists(rid): raise KeyError(f"Robot '{rid}' not found")
+        _precheck_target_floor(rid, switch_floor)
         prev = get_active_robot()
         _stop_stack_if_running(mgr)
         robot = activate_robot(rid)
-        _sync_active_mgr_fields(mgr, calibrator, robot, clear_draft=False)
-        _invalidate_preview(mgr)
-        if switch_floor:
-            _switch_floor_or_rollback(mgr, mission, calibrator, prev, robot)
+        _sync_active_mgr_fields(mgr, calibrator, robot, clear_draft=False); _invalidate_preview(mgr)
+        if switch_floor: _switch_floor_or_rollback(mgr, mission, calibrator, prev, robot)
         _sync_calibrator_target(calibrator, robot, clear_draft=True)
         return robot
-    finally:
-        _MAPPING_OP_LOCK.release()
+    finally: _MAPPING_OP_LOCK.release()
 
 
 def _parse_switch_floor(body: dict) -> bool:

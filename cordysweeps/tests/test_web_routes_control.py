@@ -119,7 +119,7 @@ class _FakeMgr:
             return {"state": "completed", "running": False}
         return {"success": True, "path": path}
 
-    def engage(self):
+    def engage(self, _lock_held=False):
         self.status["engaged"] = True
         return {"success": True}
 
@@ -127,7 +127,7 @@ class _FakeMgr:
         self.status["engaged"] = False
         return {"success": True}
 
-    def ensure_started(self, timeout_s=45.0):
+    def ensure_started(self, timeout_s=45.0, _lock_held=False):
         self._running = True
         return {"success": True}
 

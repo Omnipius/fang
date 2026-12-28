@@ -96,7 +96,8 @@ class MappingManagerMixin:
         self.last_preview = {"waypoints": [], "segments": [], "stats": {}}
         self.zones_mgr.recompute_rooms(self.meta, ap["map_pgm"])
         self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
-        self.zones_version = int(getattr(self, "zones_version", 0)) + 1
+        from web.routes_zones import bump_zones_version
+        bump_zones_version(self)
         if getattr(self, "mqtt_bridge", None):
             self.mqtt_bridge.publish_discovery()
 

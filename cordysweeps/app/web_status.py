@@ -65,7 +65,8 @@ def _toggle_brush_off_mqtt(mgr, bid: str, val):
         return
     try:
         mgr.zones_mgr.toggle_brush_off(bid, val)
-        mgr.zones_version = int(getattr(mgr, "zones_version", 0)) + 1
+        from web.routes_zones import bump_zones_version
+        bump_zones_version(mgr)
         if mgr.mqtt_bridge:
             mgr.mqtt_bridge.publish_discovery()
             mgr.mqtt_bridge.publish_state()
@@ -137,6 +138,15 @@ def _select_floor_mqtt(mgr, mission, choice: str):
         mgr.get_logger().warning(f"MQTT floor switch rejected ({choice}): {body.get('error')}")
 
 
+def _list_floors_safe(logger) -> list:
+    from web.paths import list_floors
+    try:
+        return list_floors().get("floors", [])
+    except (RuntimeError, OSError) as exc:
+        logger.warning(f"MQTT floor list skipped (floors.json error): {exc}")
+        return []
+
+
 def create_app():
     ensure_floors_migrated()
     meta = load_map_meta()
@@ -172,7 +182,7 @@ def create_app():
         on_toggle_brush_off=lambda bid, val: _toggle_brush_off_mqtt(mgr, bid, val),
         on_suction_preset=lambda preset: _set_suction_preset_mqtt(mgr, preset),
         on_select_floor=lambda choice: _select_floor_mqtt(mgr, mission, choice),
-        get_floors_fn=lambda: __import__("web.paths", fromlist=["list_floors"]).list_floors().get("floors", []),
+        get_floors_fn=lambda: _list_floors_safe(mgr.get_logger()),
     )
     start_idle_watchdog(mgr, mission)
 

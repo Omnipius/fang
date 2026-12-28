@@ -645,7 +645,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     return;
   }
 
-  if (line == "TestMode Off") {
+  if (is_testmode_off_cmd(line)) {
     if (needs_safe_stop(false, false)) send_safe_stop(uart);
     auto_mode = false;
     passive_mode = false;
@@ -674,7 +674,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     clear_aux();
     write_uart_line(uart, line);
     return;
-  } else if (starts_with(line, "SetMotor")) {
+  } else if (istarts_with_word(line, "setmotor")) {
     bool managed_mode = (auto_mode || passive_mode);
     bool has_wheel_cmd = has_any_wheel_cmd(line);
     bool wheel_nz = is_nonzero_wheel_cmd(line);

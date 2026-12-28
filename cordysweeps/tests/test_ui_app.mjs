@@ -4057,10 +4057,12 @@ test('Overlay staleness, toast focus order, preset epoch guard, and delete locki
   assert.equal(vm.runInContext('preview', sandbox), null);
   assert.equal(vm.runInContext('simPath', sandbox), null);
 
-  // clearCalibDirtyOnSave clears calibModelDirty when edit sequence is unchanged and keeps it if edited mid-flight
+  // clearCalibDirtyOnSave preserves calibModelDirty unless explicitly cleared (resetCalib), and keeps it if edited mid-flight
   vm.runInContext('calibModelDirty = true; calibModelEditSeq = 3;', sandbox);
-  sandbox.clearCalibDirtyOnSave({ saved: true }, 'Reset', null, '', 2);
+  sandbox.clearCalibDirtyOnSave({ saved: true }, 'Calibration saved', null, '', 3, false);
   assert.equal(vm.runInContext('calibModelDirty', sandbox), true);
-  sandbox.clearCalibDirtyOnSave({ saved: true }, 'Reset', null, '', 3);
+  sandbox.clearCalibDirtyOnSave({ saved: true }, 'Reset', null, '', 2, true);
+  assert.equal(vm.runInContext('calibModelDirty', sandbox), true);
+  sandbox.clearCalibDirtyOnSave({ saved: true }, 'Reset', null, '', 3, true);
   assert.equal(vm.runInContext('calibModelDirty', sandbox), false);
 });
