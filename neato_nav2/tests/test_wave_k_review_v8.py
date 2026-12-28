@@ -172,12 +172,12 @@ class TestWaveKHomeAndUiMeta(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(maps_d, "map.posegraph")))
             self.assertFalse(os.path.exists(os.path.join(floor_d, "dock_calibration.json")))
             self.assertTrue(os.path.isfile(os.path.join(maps_d, "map.raw.pgm")))
-            with patch.object(routes_map, "_copy_map_atomic") as mock_cp, \
-                 patch.object(web_paths, "write_mirror_hash") as mock_wh:
+            with patch.object(web_paths, "write_mirror_hash") as mock_wh:
                 with open(os.path.join(maps_d, "map.pgm"), "wb") as fp:
                     fp.write(b"RESTORED")
                 routes_map._mirror_restored_layers(maps_d, mir_d)
-                self.assertTrue(mock_cp.called)
+                with open(os.path.join(mir_d, "map.pgm"), "rb") as fp:
+                    self.assertEqual(fp.read(), b"RESTORED")
                 mock_wh.assert_called_once_with(maps_d, mir_d)
 
     def test_ha_get_state_empty_entity_and_standby_env_target(self):

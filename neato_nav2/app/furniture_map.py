@@ -318,10 +318,21 @@ def reconcile_furniture_map(
     }
 
 
+def _rm_tmp_quiet(path: str) -> None:
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
 def _atomic_save_pgm(path: str, arr: np.ndarray):
     tmp = f"{path}.tmp.{os.getpid()}.pgm"
-    Image.fromarray(arr, mode="L").save(tmp, format="PPM")
-    os.replace(tmp, path)
+    try:
+        Image.fromarray(arr, mode="L").save(tmp, format="PPM")
+        os.replace(tmp, path)
+    finally:
+        _rm_tmp_quiet(tmp)
 
 
 def _apply_commit_edits(arr: np.ndarray, shifted: list) -> bool:
@@ -335,12 +346,16 @@ def _apply_commit_edits(arr: np.ndarray, shifted: list) -> bool:
     return True
 
 
-def _ha_mirror_matches(map_pgm: str, ha_dir: str) -> bool:
+def _is_mirror_target_valid(map_pgm: str, ha_dir: str) -> bool:
     from web.paths import active_paths, ha_mirror_root_available
     ok_root, _base = ha_mirror_root_available()
-    if not (ha_dir and ok_root):
+    if not (ha_dir and ok_root) or os.path.abspath(ha_dir) == os.path.abspath(os.path.dirname(map_pgm)):
         return False
-    if os.path.abspath(map_pgm) != os.path.abspath(active_paths()["map_pgm"]):
+    return os.path.abspath(map_pgm) == os.path.abspath(active_paths()["map_pgm"])
+
+
+def _ha_mirror_matches(map_pgm: str, ha_dir: str) -> bool:
+    if not _is_mirror_target_valid(map_pgm, ha_dir):
         return False
     try:
         os.makedirs(ha_dir, exist_ok=True)
@@ -370,11 +385,30 @@ def _ha_mirror_targets(map_pgm: str, has_lidar: bool) -> list:
     return [os.path.join(ha_dir, name) for name in names]
 
 
+def _dedupe_abs_paths(paths: list) -> list:
+    out, seen = [], set()
+    for p in paths:
+        ap = os.path.abspath(p)
+        if ap not in seen:
+            seen.add(ap)
+            out.append(p)
+    return out
+
+
+def _local_commit_paths(map_pgm: str, display_pgm: str, lidar_pgm: str, has_lidar: bool) -> list:
+    return [p for p in (map_pgm, display_pgm, lidar_pgm if has_lidar else None) if p]
+
+
+def _mirror_only_set(paths: list, local_abs: set) -> set:
+    return {p for p in paths if os.path.abspath(p) not in local_abs}
+
+
 def _commit_target_paths(map_pgm: str, display_pgm: str, lidar_pgm: str = None) -> tuple:
     has_lidar = bool(lidar_pgm and os.path.exists(lidar_pgm))
-    local = [p for p in (map_pgm, display_pgm, lidar_pgm if has_lidar else None) if p]
-    mirror = _ha_mirror_targets(map_pgm, has_lidar)
-    return list(dict.fromkeys(local + mirror)), set(mirror)
+    local = _local_commit_paths(map_pgm, display_pgm, lidar_pgm, has_lidar)
+    local_abs = set(map(os.path.abspath, local))
+    dedup = _dedupe_abs_paths(local + _ha_mirror_targets(map_pgm, has_lidar))
+    return dedup, _mirror_only_set(dedup, local_abs)
 
 
 def _try_commit_target(path: str, map_pgm: str, expected_shape: tuple, shifted: list, mirror_set: set) -> bool:

@@ -387,7 +387,7 @@ class AutoCalibrator:
             return
         mv = driver.execute_move_primitive(-(rear_med + 0.03), 0.05, stop_on_obstacle=True, allow_rear_touch=True) or {}
         self._measure_rear_wall_if_touched(driver, mv, cand)
-        back_off_rear_wall(driver, lambda rng, lo_d, hi_d: _arc_min(rng, lo_d, hi_d, r_lo, r_hi), cand)
+        back_off_rear_wall(driver, lambda rng, lo_d, hi_d: _arc_min(rng, lo_d, hi_d, r_lo, r_hi), cand, aborted=self._aborted(driver))
 
     def _phase2_wall_dims(self, driver, cand: dict) -> dict:
         self._set_state("walls", "Calibrating front, right IR, and rear chassis offsets")

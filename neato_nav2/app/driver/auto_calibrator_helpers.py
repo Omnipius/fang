@@ -234,7 +234,9 @@ def back_off_for_spin(driver, ranges: list, arc_min_fn, cand=None) -> bool:
     return True
 
 
-def back_off_rear_wall(driver, arc_min_fn, cand=None) -> None:
+def back_off_rear_wall(driver, arc_min_fn, cand=None, aborted: bool = False) -> None:
+    if aborted:
+        return
     tf, _tr = cal_turret_extents(driver, cand)
     if arc_min_fn(getattr(driver, "last_ranges", []), -10, 10) >= max(0.30, tf + 0.22):
         driver.execute_move_primitive(0.18, 0.08, stop_on_obstacle=True)

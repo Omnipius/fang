@@ -75,10 +75,9 @@ _MIRROR_OPTIONAL_PRUNE = (
 
 
 def _mirror_needs_sync(maps_dir: str, mirror_dir: str) -> str:
-    new_hash = compute_map_pair_sha256(mirror_dir) if mirror_dir else ""
-    if not new_hash or new_hash == _read_text_quiet(os.path.join(maps_dir, ".ha_mirror.sha256")):
-        return ""
-    return new_hash
+    if not mirror_dir or os.path.abspath(mirror_dir) == os.path.abspath(maps_dir): return ""
+    new_hash = compute_map_pair_sha256(mirror_dir)
+    return "" if (not new_hash or new_hash == _read_text_quiet(os.path.join(maps_dir, ".ha_mirror.sha256"))) else new_hash
 
 
 def _prune_stale_mirror_file(mirror_dir: str, dst_dir: str, name: str) -> None:
@@ -121,16 +120,17 @@ def get_data_dir() -> str:
     return os.environ.get("NEATO_DATA_DIR", "/data").strip() or "/data"
 
 
+def _is_posix_root_on_win(base: str) -> bool:
+    return os.name == "nt" and base[:1] in ("/", "\\") and not base.startswith(("//", "\\\\"))
 def _mirror_parent_ok(base: str) -> bool:
-    norm = os.path.normpath(base)
-    parent = os.path.dirname(norm) or "."
+    if _is_posix_root_on_win(base): return False
+    norm = os.path.normpath(base); parent = os.path.dirname(norm) or "."
     return os.path.isdir(parent) and ((not os.path.isabs(norm)) or os.path.dirname(parent) != parent)
 
 
 def ha_mirror_root_available() -> tuple:
     base = get_ha_mirror_dir()
-    if not base:
-        return False, base
+    if not base or (os.path.exists(base) and not os.path.isdir(base)): return False, base
     return (True, base) if os.path.isdir(base) else (_mirror_parent_ok(base), base)
 
 

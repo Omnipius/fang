@@ -202,10 +202,11 @@ def _process_yaml_line(meta: dict, seq, line: str, base_indent: str = ""):
 
 
 def _apply_flow_items(meta: dict, flow_items: list) -> None:
+    from map_yaml_scalars import fold_flow_scalar
     for key, raw_val in flow_items:
         handler = _LINE_HANDLERS.get(_unquote_key(_strip_yaml_props(key)))
         if handler is not None:
-            _invoke_yaml_handler(handler, meta, raw_val)
+            _invoke_yaml_handler(handler, meta, fold_flow_scalar(raw_val, _strip_yaml_props))
 
 
 def _parse_doc_lines(meta: dict, doc_lines: list, base_indent: str) -> None:
@@ -419,13 +420,9 @@ def _refresh_normalized_companions(pgm_path: str, rotated: bool = False) -> None
 
 
 def _copy_and_prune_mirror(maps_dir: str, mir: str, pgm_path: str, yaml_path: str, rotated: bool = False) -> None:
-    import shutil
     from web.paths import write_mirror_hash
-    for src in (pgm_path, yaml_path):
-        dst = os.path.join(mir, os.path.basename(src))
-        tmp = f"{dst}.tmp.{os.getpid()}"
-        shutil.copy2(src, tmp)
-        os.replace(tmp, dst)
+    from web.routes_map_helpers import mirror_map_pair_atomic
+    if not mirror_map_pair_atomic(pgm_path, yaml_path, mir): return
     for name in (*_STALE_MIRROR_COMPANIONS, *(("sensor_features.json",) if rotated else ())):
         _remove_quiet(os.path.join(mir, name))
     _copy_raw_backup_to_mirror(maps_dir, mir, pgm_path); write_mirror_hash(maps_dir, mir)

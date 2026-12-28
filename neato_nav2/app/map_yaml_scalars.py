@@ -228,10 +228,10 @@ def _quoted_body_range_core(lines: list, idx: int, end_i: int, ind: str, split_k
 
 def _has_unquoted_char(s: str, target: str) -> bool:
     in_tag, in_q, esc = False, "", False
-    for ch in s:
+    for i, ch in enumerate(s):
         if _outside_flow_atom(in_tag, in_q) and ch == target:
             return True
-        in_tag, in_q, esc = _step_flow_state(ch, in_tag, in_q, esc)
+        in_tag, in_q, esc = _step_flow_state(s, i, in_tag, in_q, esc)
     return False
 
 
@@ -301,10 +301,10 @@ def _outside_flow_atom(in_tag: bool, in_q: str) -> bool:
 
 def _has_unquoted_key_colon(s: str) -> bool:
     in_tag, in_q, esc = False, "", False
-    for i, ch in enumerate(s):
+    for i in range(len(s)):
         if _outside_flow_atom(in_tag, in_q) and _is_key_colon(s, i):
             return True
-        in_tag, in_q, esc = _step_flow_state(ch, in_tag, in_q, esc)
+        in_tag, in_q, esc = _step_flow_state(s, i, in_tag, in_q, esc)
     return False
 
 
@@ -346,12 +346,23 @@ def fold_quoted_doc_lines(doc_lines: list, qmask: list, base_indent: str, split_
     return out
 
 
+def _fold_flow_lines(lines: list, q: str) -> str:
+    out = lines[0]
+    for nxt in lines[1:]:
+        out = _join_quoted_cont(out, nxt, q)
+    return out
+
+
+def fold_flow_scalar(raw_val: str, strip_props_fn) -> str:
+    clean = strip_props_fn(raw_val).strip()
+    if "\n" not in clean or clean[:1] not in ('"', "'"):
+        return raw_val
+    return _fold_flow_lines(clean.splitlines(), clean[0])
+
+
 def _flow_line_starts_new_key(part: str, strip_props_fn) -> bool:
     check = strip_props_fn(part).strip() if strip_props_fn else part
     return (not check.startswith(("-", "[", "]", ","))) and _has_unquoted_key_colon(check)
-
-
-_TAG_TOGGLE = {"<": True, ">": False}
 
 
 def _step_in_quote(ch: str, in_tag: bool, in_q: str, esc: bool) -> tuple:
@@ -362,46 +373,73 @@ def _step_in_quote(ch: str, in_tag: bool, in_q: str, esc: bool) -> tuple:
     return in_tag, ("" if ch == in_q else in_q), False
 
 
-def _step_flow_state(ch: str, in_tag: bool, in_q: str, esc: bool) -> tuple:
+def _opens_flow_tag(s: str, i: int) -> bool:
+    return s[i] == "<" and i > 0 and s[i - 1] == "!"
+
+
+def _step_flow_state(s: str, i: int, in_tag: bool, in_q: str, esc: bool) -> tuple:
+    ch = s[i]
     if in_q:
         return _step_in_quote(ch, in_tag, in_q, esc)
     if in_tag:
         return (ch != ">"), "", False
-    return _TAG_TOGGLE.get(ch, False), (ch if ch in ('"', "'") else ""), False
+    return _opens_flow_tag(s, i), (ch if ch in ('"', "'") else ""), False
+
+
+def _ends_in_flow_atom(s: str) -> bool:
+    in_tag, in_q, esc = False, "", False
+    for i in range(len(s)):
+        in_tag, in_q, esc = _step_flow_state(s, i, in_tag, in_q, esc)
+    return not _outside_flow_atom(in_tag, in_q)
 
 
 def doc_is_flow_mapping_body(lines: list, body_i: int, strip_props_fn, first_line_fn) -> bool:
-    if body_i < 0:
-        return False
-    rem = strip_props_fn(lines[body_i])
-    if rem:
-        return rem.startswith("{")
-    nxt = first_line_fn(lines, body_i + 1)
-    return nxt >= 0 and strip_props_fn(lines[nxt]).startswith("{")
+    idx = body_i
+    while idx >= 0:
+        rem = strip_props_fn(lines[idx])
+        if rem:
+            return rem.startswith("{")
+        idx = first_line_fn(lines, idx + 1)
+    return False
 
 
 def split_flow_list_items(inner: str) -> list:
     parts, cur, in_tag, in_q, esc = [], [], False, "", False
-    for ch in inner:
+    for i, ch in enumerate(inner):
         if ch == "," and _outside_flow_atom(in_tag, in_q):
             parts.append("".join(cur)); cur = []
             continue
-        in_tag, in_q, esc = _step_flow_state(ch, in_tag, in_q, esc)
+        in_tag, in_q, esc = _step_flow_state(inner, i, in_tag, in_q, esc)
         cur.append(ch)
     parts.append("".join(cur))
     return parts
 
 
-def step_origin_flow(meta: dict, buf: str, line: str, strip_comment_fn, apply_origin_fn, strip_props_fn=None):
+def _join_flow_origin_line(buf: str, line: str, in_atom: bool, strip_comment_fn) -> str:
+    if in_atom:
+        return f"{buf}\n{line}"
     part = strip_comment_fn(line).strip()
-    if not part:
-        return buf, True
-    if _flow_line_starts_new_key(part, strip_props_fn):
+    return f"{buf} {part}" if part else ""
+
+
+def _is_origin_new_key(line: str, in_atom: bool, strip_comment_fn, strip_props_fn) -> bool:
+    return (not in_atom) and _flow_line_starts_new_key(strip_comment_fn(line).strip(), strip_props_fn)
+
+
+def _apply_closed_origin_flow(meta: dict, joined: str, in_atom: bool, strip_comment_fn, apply_origin_fn) -> None:
+    _safe_apply_origin(meta, strip_comment_fn(joined).strip() if in_atom else joined, apply_origin_fn)
+
+
+def step_origin_flow(meta: dict, buf: str, line: str, strip_comment_fn, apply_origin_fn, strip_props_fn=None):
+    in_atom = _ends_in_flow_atom(buf)
+    if _is_origin_new_key(line, in_atom, strip_comment_fn, strip_props_fn):
         return None, False
-    joined = f"{buf} {part}"
-    if not _has_unquoted_char(part, "]"):
+    joined = _join_flow_origin_line(buf, line, in_atom, strip_comment_fn)
+    if not joined:
+        return buf, True
+    if not _has_unquoted_char(joined, "]"):
         return joined, True
-    _safe_apply_origin(meta, joined, apply_origin_fn)
+    _apply_closed_origin_flow(meta, joined, in_atom, strip_comment_fn, apply_origin_fn)
     return None, True
 
 

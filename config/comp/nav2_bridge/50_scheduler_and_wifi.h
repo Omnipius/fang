@@ -824,7 +824,14 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
           std::string line = rx_cmd_buf.substr(0, pos);
           rx_cmd_buf.erase(0, pos + 1);
           handle_client_line(uart, line);
+          if (tcp_tx_failed) {
+            tcp_tx_failed = false;
+            close_client(uart);
+            break;
+          }
+          if (client_fd < 0) break;
         }
+        if (client_fd < 0) break;
         continue;
       }
       if (n == 0) {
@@ -841,6 +848,10 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
     }
   }
 
+  if (tcp_tx_failed) {
+    tcp_tx_failed = false;
+    close_client(uart);
+  }
   if (auto_mode && client_fd >= 0) {
     process_lds_tap(uart);
     run_auto_scheduler(uart);

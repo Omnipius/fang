@@ -108,9 +108,10 @@ class BridgeSafetyAndExplorerStopTests(unittest.TestCase):
         ):
             self.assertIn(needle, bundle)
         sm_blk = bundle[bundle.index('} else if (starts_with(line, "SetMotor"))'):bundle.index("if (auto_mode || passive_mode) {\n    if (!queue_aux(line))")]
-        self.assertLess(sm_blk.index("clear_aux_wheel_cmds();"), sm_blk.index('#E CAP_DISABLED side_brush'))
-        self.assertLess(sm_blk.index("clear_aux_wheel_cmds();"), sm_blk.index('#E MOTOR_INTERLOCK raw'))
-        self.assertIn("if (auto_mode) {\n        ctrl_mode = MODE_IDLE;", sm_blk)
+        managed_blk = sm_blk[sm_blk.index("if (managed_mode) {"):]
+        self.assertIn("clear_aux_wheel_cmds();", managed_blk)
+        self.assertIn("if (auto_mode) reset_auto_motion_for_raw_wheels();", managed_blk)
+        self.assertIn("pending_stop_wheels = true;", sm_blk[:sm_blk.index("if (managed_mode) {")])
         strip_blk = bundle[bundle.index("inline std::string strip_setmotor_tokens("):bundle.index("inline void clear_wheels_after_stop()")]
         self.assertIn('if (next_ws_token(cmd, saved, nxt) && nxt == "RPM") {\n        pos = saved;', strip_blk)
 
@@ -133,6 +134,127 @@ class BridgeSafetyAndExplorerStopTests(unittest.TestCase):
         self.assertTrue(res.success)
         self.assertFalse(drv.rx_stop_ev.is_set())
         self.assertTrue(drv.goal_cancel_ev.is_set())
+
+    def test_mirror_map_pair_atomic_rolls_back_and_short_circuits_self_mirror(self):
+        with tempfile.TemporaryDirectory() as td:
+            md, mir = pathlib.Path(td) / "maps", pathlib.Path(td) / "mir"
+            md.mkdir()
+            mir.mkdir()
+            (md / "map.pgm").write_bytes(b"NEW_PGM")
+            (md / "map.yaml").write_text("image: map.pgm\n", encoding="utf-8")
+            (mir / "map.pgm").write_bytes(b"OLD_PGM")
+            (mir / "map.yaml").write_text("image: old.pgm\n", encoding="utf-8")
+            real_replace = rmh.os.replace
+            def fail_yaml(src, dst):
+                if str(dst).endswith("map.yaml"):
+                    raise OSError("disk full")
+                return real_replace(src, dst)
+            with patch("web.routes_map_helpers.os.replace", side_effect=fail_yaml):
+                self.assertFalse(rmh.mirror_map_pair_atomic(str(md / "map.pgm"), str(md / "map.yaml"), str(mir)))
+            self.assertEqual((mir / "map.pgm").read_bytes(), b"OLD_PGM")
+            self.assertEqual((mir / "map.yaml").read_text(encoding="utf-8"), "image: old.pgm\n")
+            self.assertEqual([p.name for p in mir.glob("*.tmp.*")], [])
+            calls = []
+            rmh.safe_mirror_restored_layers(str(md), str(md), True, ("map_lidar.pgm",), lambda *a: calls.append(a))
+            self.assertEqual(calls, [])
+            self.assertEqual(wp._mirror_needs_sync(str(md), str(md)), "")
+            with patch("web.paths.ha_mirror_root_available", return_value=(True, str(md))), \
+                 patch("web.paths.active_paths", return_value={"map_pgm": str(md / "map.pgm")}):
+                self.assertFalse(fm._ha_mirror_matches(str(md / "map.pgm"), str(md)))
+            self.assertEqual(fm._dedupe_abs_paths([str(md / "map.pgm"), str(md / "." / "map.pgm")]), [str(md / "map.pgm")])
+
+    def test_atomic_writers_clean_temp_files_on_failure(self):
+        import kinematics_calibrator_helpers as kch
+        import map_yaml_helpers as myh
+        import numpy as np
+        with tempfile.TemporaryDirectory() as td:
+            src, dst = pathlib.Path(td) / "src.pgm", pathlib.Path(td) / "dst.pgm"
+            src.write_bytes(b"P5\n2 2\n255\n\xfe\xfe\xfe\xfe")
+            with patch("web.routes_map_helpers.os.replace", side_effect=OSError("fail")):
+                with self.assertRaises(OSError):
+                    rmh.copy_map_atomic(str(src), str(dst))
+            with patch("furniture_map.os.replace", side_effect=OSError("fail")):
+                with self.assertRaises(OSError):
+                    fm._atomic_save_pgm(str(dst), np.zeros((2, 2), dtype=np.uint8))
+            raw_dir = pathlib.Path(td) / "mir"
+            raw_dir.mkdir()
+            (pathlib.Path(td) / "map.raw.pgm").write_bytes(b"raw")
+            with patch("os.replace", side_effect=OSError("fail")):
+                with self.assertRaises(OSError):
+                    myh._copy_raw_backup_to_mirror(td, str(raw_dir), str(src))
+                kch.mirror_json_atomic(str(raw_dir / "kin.json"), {"wheel_base_m": 0.25})
+            self.assertEqual(list(pathlib.Path(td).rglob("*.tmp.*")), [])
+
+    def test_paths_reject_file_mirror_root_and_posix_root_on_windows(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = pathlib.Path(td) / "not_a_dir"
+            f.write_text("x", encoding="utf-8")
+            with patch.dict("os.environ", {"NEATO_HA_MIRROR_DIR": str(f)}):
+                ok, _ = wp.ha_mirror_root_available()
+                self.assertFalse(ok)
+        with patch("web.paths.os.name", "nt"):
+            self.assertFalse(wp._mirror_parent_ok("/homeassistant/neato_nav2"))
+
+    def test_yaml_consecutive_props_folded_flow_scalar_and_origin_atom_state(self):
+        with tempfile.TemporaryDirectory() as td:
+            yp = pathlib.Path(td) / "map.yaml"
+            yp.write_text('&root\n!<tag:yaml.org,2002:map>\n{image: "my\n  map.pgm", resolution: 0.05, origin: [1.0, 2.0, 0.0]}\n', encoding="utf-8")
+            meta = my.parse_map_yaml(str(yp))
+            self.assertEqual(meta["image"], "my map.pgm")
+            self.assertEqual(meta["origin"], [1.0, 2.0, 0.0])
+            self.assertFalse(mys._opens_flow_tag("a < b", 2))
+            self.assertTrue(mys._opens_flow_tag("!<tag>", 1))
+            applied = []
+            buf, kept = mys.step_origin_flow({}, '[1.0, "2.0', ' # not comment"] # tail', my._strip_flow_comments, lambda _m, txt: applied.append(txt))
+            self.assertIsNone(buf)
+            self.assertTrue(kept)
+            self.assertEqual(applied, ['[1.0, "2.0\n # not comment"]'])
+
+    def test_explorer_backoff_cal_rear_abort_and_srv_stop_calibrator(self):
+        moves = []
+        drv = SimpleNamespace(
+            rx_stop_ev=threading.Event(),
+            goal_cancel_ev=threading.Event(),
+            kinematics={},
+            last_ranges=[2.0] * 360,
+            sock=None,
+            engaged=True,
+            auto_mode=True,
+            cancel_active_goal=lambda: None,
+            _send_line=lambda _s: None,
+            execute_move_primitive=lambda *a, **kw: moves.append((a, kw)),
+        )
+        exp = FrontierExplorer(drv)
+        exp._stop_ev.set()
+        exp._safe_backoff()
+        self.assertEqual(moves, [])
+        from driver.auto_calibrator_helpers import back_off_rear_wall
+        back_off_rear_wall(drv, lambda *_a: 2.0, {}, aborted=True)
+        self.assertEqual(moves, [])
+        cal = MagicMock()
+        drv._auto_calibrator = cal
+        drv._frontier_explorer = None
+        res = SimpleNamespace(success=False, message="")
+        with patch("driver.driver_services.maybe_backend_trigger", return_value=False):
+            DriverServicesMixin.srv_stop(drv, SimpleNamespace(), res)
+        cal.stop.assert_called_once()
+
+    def test_firmware_safe_stop_managed_aux_full_and_tx_fail_close(self):
+        bundle = (REPO / "config" / "comp" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
+        for needle in (
+            "inline void reset_auto_motion_for_raw_wheels()",
+            "if (needs_safe_stop(false, false)) send_safe_stop(uart);",
+            "if (wheel_nz && aux_free_slots() < 1) {",
+            "if (client_fd < 0) break;",
+            "if (uart && tcp_tx_failed) {",
+        ):
+            self.assertIn(needle, bundle)
+        sm_blk = bundle[bundle.index('} else if (starts_with(line, "SetMotor"))'):bundle.index("if (auto_mode || passive_mode) {\n    if (!queue_aux(line))")]
+        managed_blk = sm_blk[sm_blk.index("if (managed_mode) {"):]
+        self.assertLess(managed_blk.index("if (wheel_nz && aux_free_slots() < 1)"), managed_blk.index("reset_auto_motion_for_raw_wheels();"))
+        rx_blk = bundle[bundle.index("inline void on_uart_rx("):bundle.index("// Legacy 1-arg wrapper")]
+        self.assertEqual(rx_blk.count("flush_tx(uart);"), 2)
+        self.assertNotIn("flush_tx();", rx_blk)
 
 
 if __name__ == "__main__":

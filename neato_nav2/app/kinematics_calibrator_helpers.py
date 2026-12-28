@@ -281,14 +281,22 @@ def try_load_json_file(candidate: str):
         return None
 
 
-def mirror_json_atomic(mirror_path: str, norm: dict):
+def _remove_tmp_quiet(path: str) -> None:
     try:
-        mtmp = f"{mirror_path}.tmp.{os.getpid()}"
+        if os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def mirror_json_atomic(mirror_path: str, norm: dict):
+    mtmp = f"{mirror_path}.tmp.{os.getpid()}"
+    try:
         with open(mtmp, "w", encoding="utf-8", newline="\n") as f:
             json.dump(norm, f, indent=2)
         os.replace(mtmp, mirror_path)
     except Exception:
-        pass
+        _remove_tmp_quiet(mtmp)
 
 
 def _is_unit_kv(parts: list) -> bool:

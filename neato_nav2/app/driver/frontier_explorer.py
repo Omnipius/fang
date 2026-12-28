@@ -151,7 +151,14 @@ class FrontierExplorer:
         raw, _w, _h, res, ox, oy = exported
         return raw, np.zeros_like(raw, dtype=bool), res, ox, oy
 
+    def _stop_requested(self) -> bool:
+        stop_ev = getattr(self, "_stop_ev", None)
+        ev = getattr(self.driver, "goal_cancel_ev", None)
+        return bool(stop_ev is not None and stop_ev.is_set()) or bool(ev is not None and ev.is_set())
+
     def _safe_backoff(self):
+        if self._stop_requested():
+            return
         t_rear = turret_extent_rear_m(getattr(self.driver, "kinematics", None))
         lds_min_m = float(getattr(self.driver, "lds_min_range_m", 0.16))
         lds_max_m = float(getattr(self.driver, "lds_max_range_m", 5.05))

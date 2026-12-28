@@ -3873,3 +3873,76 @@ test('Post-startup robots error retries on Retry/poll, malformed robots payload 
   sandbox.applyFloorsResponse(getEl('floor_select'), { active_floor: 'main', floors: [{ id: 'main', name: 'Main' }] });
   assert.equal(getEl('api_banner').hidden, true);
 });
+
+test('Hidden details summary, mapping busy focus, dialog fallback focus, robots err clear, calib edit seq guards, and retry banner stability', async () => {
+  let resolvePreset;
+  let robotOk = true;
+  let retryStep = null;
+  const ctx = loadAppSandbox(async (url) => {
+    if (url === 'api/calibration/preset') return new Promise((r) => { resolvePreset = r; });
+    if (url === 'api/robots') {
+      if (!robotOk) return { ok: false, status: 500, json: async () => ({ error: 'robots boom' }) };
+      return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'R1', model: 'neato_d3_d7', default_floor: 'main' }], models: [{ id: 'neato_d3_d7', name: 'Neato' }], tuning_schema: [] }) };
+    }
+    if (url === 'api/meta' && retryStep) { retryStep(); }
+    return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0], floors: [{ id: 'main', name: 'Main' }], active_floor: 'main', cleaning_zones: [], keepout_zones: [], brush_off_zones: [], room_dividers: [], status: {}, mission: {} }) };
+  });
+  const { sandbox, getEl } = ctx;
+
+  // <summary> of a hidden <details> is hidden; closed visible <details> summary stays visible
+  const hiddenDet = { tagName: 'DETAILS', open: false, hidden: true, parentElement: null, style: {} };
+  const hiddenSum = { tagName: 'SUMMARY', parentElement: hiddenDet, hidden: false, style: {}, disabled: false };
+  assert.equal(sandbox.isElHidden(hiddenSum), true);
+  hiddenDet.hidden = false;
+  hiddenDet.style = { display: 'none' };
+  assert.equal(sandbox.isElHidden(hiddenSum), true);
+  hiddenDet.style = {};
+  assert.equal(sandbox.isElHidden(hiddenSum), false);
+
+  // menuControlBusy('menu_mapping') includes robotActionsBusy
+  vm.runInContext('floorSwitchInFlight = false; robotActionsBusy = true;', sandbox);
+  assert.equal(sandbox.menuControlBusy('menu_mapping'), true);
+  vm.runInContext('robotActionsBusy = false;', sandbox);
+
+  // uiDialogFallbackBtn skips hidden cancel button and picks #ui_dlg_ok
+  const dlg = getEl('ui_dialog'), cancel = getEl('ui_dlg_cancel'), ok = getEl('ui_dlg_ok');
+  dlg.open = true; cancel.hidden = true; ok.hidden = false; ok.disabled = false;
+  assert.equal(sandbox.openModalFallbackBtn(), ok);
+  cancel.hidden = false; cancel.disabled = false;
+  assert.equal(sandbox.openModalFallbackBtn(), cancel);
+  dlg.open = false;
+
+  // commitRobotsData clears robotsLoadErr
+  vm.runInContext('robotsLoadErr = "stale"; robotsRetryAfter = 9999999999999;', sandbox);
+  sandbox.commitRobotsData({ active_robot: 'default', robots: [{ id: 'default', name: 'R1', default_floor: 'main' }], models: [], tuning_schema: [] }, false);
+  assert.equal(vm.runInContext('robotsLoadErr', sandbox), '');
+  assert.equal(vm.runInContext('robotsRetryAfter', sandbox), 0);
+
+  // loadCalibModelPreset preserves in-flight manual/model edits and reports failed loadRobots()
+  getEl('calib_modal').open = true;
+  vm.runInContext('calibManualDirty = false; calibModelDirty = false; calibManualEditSeq = 0; calibModelEditSeq = 0;', sandbox);
+  robotOk = false;
+  const pPreset = sandbox.loadCalibModelPreset();
+  vm.runInContext('calibManualDirty = true; calibManualEditSeq++; calibModelDirty = true; calibModelEditSeq++;', sandbox);
+  resolvePreset({ ok: true, status: 200, json: async () => ({ success: true, status: { draft: {}, saved: {} } }) });
+  await pPreset;
+  assert.match(getEl('calib_status').innerText, /Failed to refresh robot list/);
+  assert.equal(vm.runInContext('calibManualDirty', sandbox), true);
+  assert.equal(vm.runInContext('calibModelDirty', sandbox), true);
+
+  // In-flight edit seq prevents renderFreshCalibSave from wiping dirty flag on successful save
+  robotOk = true;
+  vm.runInContext('calibManualEditSeq = 5; calibModelEditSeq = 2; calibManualDirty = true; calibModelDirty = true;', sandbox);
+  sandbox.renderFreshCalibSave({ status: { draft: {}, saved: {} } }, 'Saved.', true, { manSeq: 4, modSeq: 1 });
+  assert.equal(vm.runInContext('calibManualDirty', sandbox), true);
+  assert.equal(vm.runInContext('calibModelDirty', sandbox), true);
+
+  // runApiRetry keeps "Retrying connection..." visible while requests resolve
+  let bannerDuringFetch = '';
+  getEl('api_banner').hidden = false;
+  retryStep = () => { bannerDuringFetch = getEl('api_err_txt').innerText; };
+  vm.runInContext('startupLoadError = "down"; metaLoaded = false; zonesLoaded = false; floorsLoaded = false; robotsLoaded = false;', sandbox);
+  await sandbox.runApiRetry();
+  assert.equal(bannerDuringFetch, 'Retrying connection...');
+  assert.equal(vm.runInContext('apiRetryInFlight', sandbox), false);
+});

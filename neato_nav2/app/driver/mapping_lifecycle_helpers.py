@@ -132,6 +132,15 @@ def capture_dock_calib_if_live(ctrl) -> None:
         ctrl._capture_dock_calib_on_start()
 
 
+def stop_active_background_tasks(drv) -> None:
+    exp = getattr(drv, "_frontier_explorer", None)
+    if exp is not None:
+        exp.stop(stop_rx=False)
+    cal = getattr(drv, "_auto_calibrator", None)
+    if cal is not None and hasattr(cal, "stop"):
+        cal.stop()
+
+
 def has_bumper_overhang(feats: list) -> bool:
     return any(f.get("kind") == "bumper_overhang" for f in feats)
 

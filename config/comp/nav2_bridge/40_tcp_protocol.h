@@ -637,6 +637,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
 
   if (line == "TestMode Off") {
+    if (needs_safe_stop(false, false)) send_safe_stop(uart);
     auto_mode = false;
     passive_mode = false;
     wait_state = WAIT_NONE;
@@ -678,32 +679,39 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (managed_mode && final_off_mask != 0) {
       pending_clean_off_mask |= final_off_mask;
     }
-    if (has_wheel_cmd) {
-      rear_clear_until_ms = 0;
-      clear_aux_wheel_cmds();
-      if (auto_mode) {
-        ctrl_mode = MODE_IDLE;
-        v_cmd = 0.0f;
-        w_cmd = 0.0f;
-        edge_hold_rem_m = 0.0f;
-        rotating_in_place = false;
-        move_allow_rear_touch = false;
-        pending_motor_update = false;
-      }
-    }
+    bool managed_wheel_stop = managed_mode && has_wheel_cmd && !wheel_nz;
     if (managed_mode && ((final_on_mask & RAW_CLEAN_SIDE) != 0) && !cap_side_brush) {
-      if (has_wheel_cmd && !wheel_nz) pending_stop_wheels = true;
+      if (managed_wheel_stop) {
+        rear_clear_until_ms = 0;
+        clear_aux_wheel_cmds();
+        if (auto_mode) reset_auto_motion_for_raw_wheels();
+        pending_stop_wheels = true;
+      }
       emit_frame("#E CAP_DISABLED side_brush\x1A");
       return;
     }
     if (managed_mode && activates && (wheel_drops || raw_wheel_drop || ext_pwr == 1)) {
-      if (has_wheel_cmd && !wheel_nz) pending_stop_wheels = true;
+      if (managed_wheel_stop) {
+        rear_clear_until_ms = 0;
+        clear_aux_wheel_cmds();
+        if (auto_mode) reset_auto_motion_for_raw_wheels();
+        pending_stop_wheels = true;
+      }
       emit_frame("#E MOTOR_INTERLOCK raw\x1A");
       return;
     }
     bool no_desired_clean = (desired_vac_pct == 0 && desired_brush_rpm == 0 && desired_side_brush_pct == 0);
     bool is_wheel_stop = has_wheel_cmd && !wheel_nz && !activates;
     if (managed_mode) {
+      if (wheel_nz && aux_free_slots() < 1) {
+        emit_frame("#E AUX_FULL\x1A");
+        return;
+      }
+      if (has_wheel_cmd) {
+        rear_clear_until_ms = 0;
+        clear_aux_wheel_cmds();
+        if (auto_mode) reset_auto_motion_for_raw_wheels();
+      }
       if (!has_wheel_cmd && !activates && final_off_mask != 0) {
         if (!wheels_moving && !pending_stop_wheels && raw_clean_motor_mask == 0 && no_desired_clean) motors_active = false;
         return;
@@ -728,6 +736,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
         last_motion_ms = esphome::millis();
       }
       return;
+    }
+    if (has_wheel_cmd) {
+      rear_clear_until_ms = 0;
+      clear_aux_wheel_cmds();
     }
     if (final_on_mask != 0) {
       raw_clean_motor_mask |= final_on_mask;

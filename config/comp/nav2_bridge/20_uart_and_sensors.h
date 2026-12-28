@@ -1172,6 +1172,11 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
 
 inline void on_uart_rx(esphome::uart::UARTComponent *uart, const std::string &payload) {
   on_uart_rx_body(uart, payload);
+  if (uart && tcp_tx_failed) {
+    tcp_tx_failed = false;
+    close_client(uart);
+    return;
+  }
   if (uart && client_fd >= 0 && !in_uart_rx_chain && wait_state == WAIT_NONE &&
       !uart_recovering && !uart_dead) {
     if (auto_mode) {
@@ -1179,14 +1184,14 @@ inline void on_uart_rx(esphome::uart::UARTComponent *uart, const std::string &pa
       poll_lds_tap();
       process_lds_tap(uart);
       run_auto_scheduler(uart);
-      flush_tx();
+      flush_tx(uart);
       in_uart_rx_chain = false;
     } else if (passive_mode) {
       in_uart_rx_chain = true;
       poll_lds_tap();
       process_lds_tap(uart);
       run_passive_scheduler(uart);
-      flush_tx();
+      flush_tx(uart);
       in_uart_rx_chain = false;
     }
   }

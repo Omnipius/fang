@@ -484,14 +484,17 @@ def _replace_image_lines(lines: list, pgm_name: str) -> list:
     return _insert_image_by_doc(lines, pgm_name, dir_i, doc_i, dk, ind)
 
 
-def _copy_raw_backup_to_mirror(maps_dir: str, mir: str, pgm_path: str) -> None:
+def _rm_tmp_quiet(path: str) -> None:
     import os
-    import shutil
-    mir_raw = os.path.join(mir, "map.raw.pgm")
-    loc_raw = os.path.join(maps_dir, "map.raw.pgm")
-    if not (os.path.isfile(mir_raw) or os.path.isfile(loc_raw)):
-        return
-    src = loc_raw if os.path.isfile(loc_raw) else pgm_path
+    try:
+        if os.path.exists(path): os.remove(path)
+    except OSError: pass
+
+
+def _copy_raw_backup_to_mirror(maps_dir: str, mir: str, pgm_path: str) -> None:
+    import os, shutil
+    mir_raw, loc_raw = os.path.join(mir, "map.raw.pgm"), os.path.join(maps_dir, "map.raw.pgm")
+    if not (os.path.isfile(mir_raw) or os.path.isfile(loc_raw)): return
     tmp = f"{mir_raw}.tmp.{os.getpid()}"
-    shutil.copy2(src, tmp)
-    os.replace(tmp, mir_raw)
+    try: shutil.copy2(loc_raw if os.path.isfile(loc_raw) else pgm_path, tmp); os.replace(tmp, mir_raw)
+    finally: _rm_tmp_quiet(tmp)

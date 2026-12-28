@@ -56,11 +56,10 @@ class TestWaveMHomePortability(unittest.TestCase):
                 fp.write(b"PGM")
             with open(os.path.join(maps_d, "map.yaml"), "w", encoding="utf-8") as fp:
                 fp.write("resolution: 0.05\nnegate: 0\n")
-            copied = []
-            with patch.object(routes_map, "_copy_map_atomic", side_effect=lambda s, d: copied.append(os.path.basename(d))), \
-                 patch("web.paths.write_mirror_hash") as mock_wh:
+            with patch("web.paths.write_mirror_hash") as mock_wh:
                 routes_map._mirror_restored_layers(maps_d, mir_d)
-            self.assertIn("map.yaml", copied)
+            self.assertTrue(os.path.isfile(os.path.join(mir_d, "map.yaml")))
+            self.assertTrue(os.path.isfile(os.path.join(mir_d, "map.pgm")))
             mock_wh.assert_called_once_with(maps_d, mir_d)
 
     def test_furniture_commit_hash_sync_and_three_mirror_gates(self):

@@ -62,9 +62,77 @@ def remove_file_quiet(p: str) -> None:
 
 
 def copy_map_atomic(src: str, dst: str) -> None:
-    tmp = f"{dst}.tmp.{os.getpid()}.pgm"
-    shutil.copy2(src, tmp)
-    os.replace(tmp, dst)
+    tmp = f"{dst}.tmp.{os.getpid()}"
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        remove_file_quiet(tmp)
+
+
+def _read_bytes_if_file(path: str):
+    if not os.path.isfile(path):
+        return None
+    with open(path, "rb") as fp:
+        return fp.read()
+
+
+def _restore_prev_file(dst: str, prev_bytes) -> None:
+    if prev_bytes is None:
+        remove_file_quiet(dst)
+        return
+    tmp = f"{dst}.tmp.rollback.{os.getpid()}"
+    try:
+        with open(tmp, "wb") as fp:
+            fp.write(prev_bytes)
+        os.replace(tmp, dst)
+    finally:
+        remove_file_quiet(tmp)
+
+
+def _stage_pair_temps(src_pgm: str, src_yaml: str, dst_pgm: str, dst_yaml: str) -> tuple:
+    pid = os.getpid()
+    tmp_p, tmp_y = f"{dst_pgm}.tmp.{pid}", f"{dst_yaml}.tmp.{pid}"
+    try:
+        shutil.copy2(src_pgm, tmp_p)
+        shutil.copy2(src_yaml, tmp_y)
+        return tmp_p, tmp_y
+    except OSError:
+        remove_file_quiet(tmp_p)
+        remove_file_quiet(tmp_y)
+        raise
+
+
+def _replace_pair_with_rollback(tmp_p: str, tmp_y: str, dst_pgm: str, dst_yaml: str) -> None:
+    prev_pgm = _read_bytes_if_file(dst_pgm)
+    os.replace(tmp_p, dst_pgm)
+    try:
+        os.replace(tmp_y, dst_yaml)
+    except OSError:
+        _restore_prev_file(dst_pgm, prev_pgm)
+        raise
+
+
+def _same_map_pair(src_pgm: str, src_yaml: str, dst_pgm: str, dst_yaml: str) -> bool:
+    return os.path.abspath(src_pgm) == os.path.abspath(dst_pgm) and os.path.abspath(src_yaml) == os.path.abspath(dst_yaml)
+
+
+def mirror_map_pair_atomic(src_pgm: str, src_yaml: str, dst_dir: str) -> bool:
+    """Copy map.pgm and map.yaml into dst_dir as a staged pair with rollback on partial failure."""
+    if not (os.path.isfile(src_pgm) and os.path.isfile(src_yaml)):
+        return False
+    dst_pgm, dst_yaml = os.path.join(dst_dir, "map.pgm"), os.path.join(dst_dir, "map.yaml")
+    if _same_map_pair(src_pgm, src_yaml, dst_pgm, dst_yaml):
+        return True
+    tmp_p = tmp_y = ""
+    try:
+        tmp_p, tmp_y = _stage_pair_temps(src_pgm, src_yaml, dst_pgm, dst_yaml)
+        _replace_pair_with_rollback(tmp_p, tmp_y, dst_pgm, dst_yaml)
+        return True
+    except OSError:
+        remove_file_quiet(tmp_p)
+        remove_file_quiet(tmp_y)
+        return False
 
 
 _INT_STR_RE = re.compile(r"^[+-]?\d+$")
@@ -152,15 +220,29 @@ def ensure_mirror_target_dir(hd: str) -> bool:
         return False
 
 
+def _copy_if_file(src: str, dst: str, copy_fn) -> None:
+    if os.path.isfile(src):
+        copy_fn(src, dst)
+
+
+def _copy_restored_companions(maps_dir: str, hd: str, include_raw: bool, layer_files: tuple, copy_fn) -> None:
+    for name in restored_mirror_files(include_raw, layer_files):
+        if name not in ("map.pgm", "map.yaml"):
+            _copy_if_file(os.path.join(maps_dir, name), os.path.join(hd, name), copy_fn)
+
+
+def _mirror_target_ready(maps_dir: str, hd: str) -> bool:
+    return bool(hd) and os.path.abspath(maps_dir) != os.path.abspath(hd) and ensure_mirror_target_dir(hd)
+
+
 def safe_mirror_restored_layers(maps_dir: str, hd: str, include_raw: bool, layer_files: tuple, copy_fn) -> None:
-    if not ensure_mirror_target_dir(hd):
+    if not _mirror_target_ready(maps_dir, hd):
         return
     from web.paths import write_mirror_hash
     try:
-        for name in restored_mirror_files(include_raw, layer_files):
-            src = os.path.join(maps_dir, name)
-            if os.path.isfile(src):
-                copy_fn(src, os.path.join(hd, name))
+        if not mirror_map_pair_atomic(os.path.join(maps_dir, "map.pgm"), os.path.join(maps_dir, "map.yaml"), hd):
+            return
+        _copy_restored_companions(maps_dir, hd, include_raw, layer_files, copy_fn)
         write_mirror_hash(maps_dir, hd)
     except OSError:
         pass

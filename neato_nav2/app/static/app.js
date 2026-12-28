@@ -24,6 +24,7 @@ let calibManualDirty = false, calibModelDirty = false, tuningModelDefaults = {},
 let tuningModalEpoch = 0, tuningBusy = false, robotModalEpoch = 0, defaultFloorReqSeq = 0;
 let autoCalActive = false, robotsLoadSeq = 0, tuningRobotId = '', tuningBusyEpoch = 0, tuningLoaded = false, robotActionsBusy = false, calibBlockedHintShown = false;
 let robotsLoaded = false, defaultFloorInFlight = false, calibPreserveStatus = false, robotsLoadErr = '', robotsRetryAfter = 0;
+let calibManualEditSeq = 0, calibModelEditSeq = 0, apiRetryInFlight = false;
 const MANUAL_KIN_LABELS = {
   wheel_base_m: 'Wheelbase (m)', chassis_radius_m: 'Radius (m)', d_front_x: 'Front Extent (m)',
   d_half_w: 'Half Width (m)', d_rear_r: 'Rear Extent (m)', corner_r: 'Corner Radius (m)',
@@ -443,7 +444,7 @@ async function apiRequest(url, body = null, method = 'POST', reqOpts = {}) {
     throw err;
   }
   if (parseErr) throw new Error('Invalid JSON response');
-  syncApiBanner();
+  if (!apiRetryInFlight) syncApiBanner();
   return data || {};
 }
 function handleCallApiError(url, e, silentToast = false) {
@@ -479,8 +480,11 @@ function isDrawbarHiddenEl(el) {
   const isBar = el.id === 'drawbar' || !!el.classList?.contains?.('drawbar');
   return isBar && !el.classList?.contains?.('show');
 }
+function isElDisplayedHidden(el) {
+  return Boolean(el.hidden || el.style?.display === 'none' || isDrawbarHiddenEl(el));
+}
 function isElSelfHidden(el) {
-  return Boolean(el.hidden || el.style?.display === 'none' || isDrawbarHiddenEl(el) || isClosedContainer(el));
+  return isElDisplayedHidden(el) || isClosedContainer(el);
 }
 function isParentHidden(p) {
   return !!p && isElSelfHidden(p);
@@ -488,6 +492,9 @@ function isParentHidden(p) {
 function isOwnDetailsSummary(el, parent) {
   if (!el || !parent || parent !== el.parentElement) return false;
   return String(el.tagName || '').toUpperCase() === 'SUMMARY' && String(parent.tagName || '').toUpperCase() === 'DETAILS';
+}
+function isOwnDetailsHidden(el) {
+  return isOwnDetailsSummary(el, el?.parentElement) && isElDisplayedHidden(el.parentElement);
 }
 function hideCheckStart(el) {
   const parent = el?.parentElement;
@@ -503,13 +510,17 @@ function hasHiddenAncestor(el) {
   return false;
 }
 function isElHidden(el) {
-  if (!el || isElSelfHidden(el)) return true;
+  if (!el || isElSelfHidden(el) || isOwnDetailsHidden(el)) return true;
   const start = hideCheckStart(el);
   if (start?.closest?.('[hidden], details:not([open]), dialog:not([open]), .drawbar:not(.show), [style*="display:none"], [style*="display: none"]')) return true;
   return hasHiddenAncestor(el);
 }
+function uiDialogFallbackBtn() {
+  const cancel = document.getElementById('ui_dlg_cancel');
+  return isFocusableEl(cancel) ? cancel : document.getElementById('ui_dlg_ok');
+}
 function openModalFallbackBtn() {
-  if (document.getElementById('ui_dialog')?.open) return document.getElementById('ui_dlg_cancel') || document.getElementById('ui_dlg_ok');
+  if (document.getElementById('ui_dialog')?.open) return uiDialogFallbackBtn();
   if (tuningModalOpen()) return document.getElementById('btn_tuning_close');
   if (document.getElementById('robot_modal')?.open) return document.getElementById('rd_cancel');
   return calibModalVisible() ? document.getElementById('btn_calib_close') : document.getElementById('m_select');
@@ -937,7 +948,7 @@ function scheduleNextPoll() {
 }
 function menuControlBusy(id) {
   if (id === 'menu_robot') return defaultFloorInFlight || robotActionsBusy;
-  return id === 'menu_mapping' && floorSwitchInFlight;
+  return id === 'menu_mapping' && (floorSwitchInFlight || robotActionsBusy);
 }
 function menuHadClosingFocus(id, el) {
   const ae = document.activeElement;
@@ -3375,19 +3386,29 @@ async function runCalibModalOp(btnId, fn) {
     finishCalibModalOp(startEpoch, btn, hadFocus);
   }
 }
-function renderFreshCalibSave(res, okMsg, resetModel = true) {
-  calibManualDirty = false;
-  if (resetModel) calibModelDirty = false;
+function renderFreshCalibSave(res, okMsg, resetModel = true, editSnap = null) {
+  const keepManual = !!editSnap && editSnap.manSeq !== calibManualEditSeq;
+  const keepModel = !resetModel || (!!editSnap && editSnap.modSeq !== calibModelEditSeq);
+  if (!keepManual) calibManualDirty = false;
+  if (!keepModel) calibModelDirty = false;
   calibPreserveErr = false;
-  if (res.status) renderCalibData(res.status, { forceSync: true, keepModelSelect: !resetModel });
+  if (res.status) renderCalibData(res.status, { forceSync: !keepManual, keepModelSelect: keepModel });
   setCalibStatusText(okMsg);
 }
-async function applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots) {
-  if (reloadRobots) await loadRobots().catch(() => {});
-  if (isCalibModalFresh(myEp, mySeq)) renderFreshCalibSave(res, okMsg, reloadRobots);
+function finalizeCalibSaveView(res, okMsg, reloadRobots, robotsOk, editSnap) {
+  if (reloadRobots && !robotsOk) {
+    calibPreserveErr = true;
+    setCalibStatusText(`${okMsg} Failed to refresh robot list.`, true);
+    return;
+  }
+  renderFreshCalibSave(res, okMsg, reloadRobots, editSnap);
+}
+async function applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots, editSnap = null) {
+  const ok = reloadRobots ? await loadRobots() : true;
+  if (isCalibModalFresh(myEp, mySeq)) finalizeCalibSaveView(res, okMsg, reloadRobots, ok, editSnap);
   loadMeta().catch(() => {});
 }
-async function finishCalibSaveRes(res, okMsg, failMsg, myEp, mySeq, reloadRobots) {
+async function finishCalibSaveRes(res, okMsg, failMsg, myEp, mySeq, reloadRobots, editSnap = null) {
   if (!res || res.success === false) {
     if (isCalibModalFresh(myEp, mySeq)) {
       calibPreserveErr = true;
@@ -3395,23 +3416,25 @@ async function finishCalibSaveRes(res, okMsg, failMsg, myEp, mySeq, reloadRobots
     }
     return;
   }
-  await applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots);
+  await applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots, editSnap);
 }
 async function saveManualCalib() {
   const parsed = readManualCalibPayload();
   if (parsed.error) { calibPreserveErr = true; setCalibStatusText(parsed.error, true); return; }
   const myEp = calibModalEpoch, mySeq = ++calibLoadSeq;
+  const editSnap = { manSeq: calibManualEditSeq, modSeq: calibModelEditSeq };
   await runCalibModalOp('btn_cal_save_manual', async () => {
     const res = await callApi('api/calibration/manual', parsed.payload, 'POST', { silentToast: true });
-    await finishCalibSaveRes(res, 'Manual calibration saved.', 'Failed to save manual calibration.', myEp, mySeq, false);
+    await finishCalibSaveRes(res, 'Manual calibration saved.', 'Failed to save manual calibration.', myEp, mySeq, false, editSnap);
   });
 }
 async function loadCalibModelPreset() {
   const model = document.getElementById('cal_model_select')?.value || 'neato_d3_d7';
   const myEp = calibModalEpoch, mySeq = ++calibLoadSeq;
+  const editSnap = { manSeq: calibManualEditSeq, modSeq: calibModelEditSeq };
   await runCalibModalOp('btn_cal_load_preset', async () => {
     const res = await callApi('api/calibration/preset', { model }, 'POST', { silentToast: true });
-    await finishCalibSaveRes(res, `Loaded ${model} defaults.`, 'Failed to load model defaults.', myEp, mySeq, true);
+    await finishCalibSaveRes(res, `Loaded ${model} defaults.`, 'Failed to load model defaults.', myEp, mySeq, true, editSnap);
   });
 }
 function autoCalResMsg(res, isErr) {
@@ -3488,26 +3511,29 @@ function recordRobotsLoadErr(msg) {
   syncApiBanner();
 }
 function applyRobotsPayload(data) {
-  if (!data || !Array.isArray(data.robots)) { recordRobotsLoadErr('Robot list error: invalid response'); return; }
+  if (!data || !Array.isArray(data.robots)) { recordRobotsLoadErr('Robot list error: invalid response'); return false; }
   robotsLoaded = true; robotsData = data; clearRobotsLoadErr(); renderRobotControls();
+  return true;
 }
 function handleRobotsLoadErr(e) {
-  if (e?.status === 404) { robotsLoaded = true; clearRobotsLoadErr(); return; }
+  if (e?.status === 404) { robotsLoaded = true; clearRobotsLoadErr(); return true; }
   recordRobotsLoadErr(`Robot list error: ${e.message || e}`);
+  return false;
 }
 async function loadRobots() {
   const mySeq = ++robotsLoadSeq;
   try {
     const data = await apiRequest('api/robots', null, 'GET');
-    if (mySeq === robotsLoadSeq) applyRobotsPayload(data);
+    return mySeq === robotsLoadSeq ? applyRobotsPayload(data) : false;
   } catch (e) {
-    if (mySeq === robotsLoadSeq) handleRobotsLoadErr(e);
+    return mySeq === robotsLoadSeq ? handleRobotsLoadErr(e) : false;
   }
 }
 async function finishSwitchRobotOk(res, robotId) {
   robotsData = res;
   robotsLoaded = true;
   robotsLoadSeq++;
+  clearRobotsLoadErr();
   defaultFloorReqSeq++;
   defaultFloorInFlight = false;
   tuningModalEpoch++;
@@ -3565,6 +3591,7 @@ function commitRobotsData(res, checkActive) {
   }
   robotsLoadSeq++;
   robotsData = res;
+  clearRobotsLoadErr();
   renderRobotControls();
   return true;
 }
@@ -4234,8 +4261,8 @@ function syncQuietOptSummary() {
   sum.textContent = document.getElementById('quiet_test_cb')?.checked ? 'Options (Quiet Test ON)' : 'Options';
 }
 function bindCalibDirtyInputs() {
-  const mark = () => { calibManualDirty = true; };
-  document.getElementById('cal_model_select')?.addEventListener('change', () => { calibModelDirty = true; });
+  const mark = () => { calibManualDirty = true; calibManualEditSeq++; };
+  document.getElementById('cal_model_select')?.addEventListener('change', () => { calibModelDirty = true; calibModelEditSeq++; });
   ['cal_shape_select', 'cal_wall_select', 'cm_lds_is_cw'].forEach((id) => {
     document.getElementById(id)?.addEventListener('change', mark);
   });
@@ -4283,6 +4310,7 @@ function finishApiRetry(hadPending) {
 }
 async function runApiRetry() {
   pollInFlight = true;
+  apiRetryInFlight = true;
   const txt = document.getElementById('api_err_txt');
   if (txt) txt.innerText = 'Retrying connection...';
   let hadPending = false;
@@ -4293,6 +4321,7 @@ async function runApiRetry() {
   } catch (e) {
     handlePollError(e);
   } finally {
+    apiRetryInFlight = false;
     hadPending = pollPending;
   }
   finishApiRetry(hadPending);

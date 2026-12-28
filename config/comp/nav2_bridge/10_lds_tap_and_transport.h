@@ -529,6 +529,16 @@ inline std::string strip_setmotor_tokens(const std::string &cmd, uint8_t drop_cl
   return kept_any ? out : "";
 }
 
+inline void reset_auto_motion_for_raw_wheels() {
+  ctrl_mode = MODE_IDLE;
+  v_cmd = 0.0f;
+  w_cmd = 0.0f;
+  edge_hold_rem_m = 0.0f;
+  rotating_in_place = false;
+  move_allow_rear_touch = false;
+  pending_motor_update = false;
+}
+
 inline void clear_wheels_after_stop() {
   wheels_moving = false;
   if (raw_clean_motor_mask == 0 && desired_vac_pct == 0 &&
