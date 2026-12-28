@@ -1,0 +1,275 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Pure validation, env-override, plan-kwargs, and corrupt-file helpers for robot_profiles."""
+
+import math
+import os
+import re
+import shutil
+import time
+
+from chassis_geom import chassis_half_w_m, normalize_chassis_shape
+
+_FLOOR_SLUG_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+_BAD_HOST_CHARS = (" ", "\t", "\r", "\n", "://", "/", "@", "?", "#")
+
+
+def coerce_bool_val(val, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return default
+
+
+def coerce_num_spec(spec: dict, val):
+    if isinstance(val, bool):
+        return spec["default"]
+    try:
+        fv = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return spec["default"]
+    if not math.isfinite(fv):
+        return spec["default"]
+    clamped = max(float(spec["min"]), min(float(spec["max"]), fv))
+    return int(round(clamped)) if spec["type"] == "int" else round(clamped, 4)
+
+
+def coerce_tuning_val(spec: dict, val):
+    t = spec["type"]
+    if t == "bool":
+        return coerce_bool_val(val, spec["default"])
+    if t == "select":
+        s = str(val or "").strip().lower()
+        return s if s in spec["options"] else spec["default"]
+    return coerce_num_spec(spec, val)
+
+
+def overlay_raw_tuning(base: dict, raw: dict, schema: tuple) -> None:
+    for spec in schema:
+        if spec["key"] in raw:
+            base[spec["key"]] = coerce_tuning_val(spec, raw[spec["key"]])
+
+
+def has_robots_file(data_dir: str = None) -> bool:
+    from web.paths import get_data_dir
+    return os.path.isfile(os.path.join(data_dir or get_data_dir(), "robots.json"))
+
+
+def validate_robot_name(raw) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("Robot name is required")
+    return raw.strip()[:80]
+
+
+def _has_bad_host_chars(s: str) -> bool:
+    return any(tok in s for tok in _BAD_HOST_CHARS) or any(ord(ch) < 32 for ch in s)
+
+
+def validate_robot_host(raw) -> str:
+    if not isinstance(raw, str):
+        raise ValueError("Robot host must be a string")
+    s = raw.strip()
+    if not s or len(s) > 128:
+        raise ValueError("Robot host is required")
+    if _has_bad_host_chars(s):
+        raise ValueError("Robot host contains invalid characters")
+    return s
+
+
+def validate_robot_port(raw) -> int:
+    if isinstance(raw, bool):
+        raise ValueError("Port must be an integer 1-65535")
+    try:
+        p = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Port must be an integer 1-65535") from exc
+    if not (1 <= p <= 65535):
+        raise ValueError("Port must be between 1 and 65535")
+    return p
+
+
+def _floor_id_in_index(fid: str, data_dir: str = None) -> bool:
+    from web.paths import list_floors
+    return any(isinstance(f, dict) and f.get("id") == fid for f in (list_floors(data_dir).get("floors") or []))
+
+
+def _check_known_floor(s: str, data_dir: str = None) -> None:
+    from web.paths import has_floors_index
+    if has_floors_index(data_dir) and not _floor_id_in_index(s, data_dir):
+        raise ValueError(f"Unknown default_floor '{s}'")
+
+
+def validate_default_floor(raw, data_dir: str = None) -> str:
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError("default_floor must be a string")
+    s = raw.strip()
+    if not s:
+        return ""
+    if not _FLOOR_SLUG_RE.match(s):
+        raise ValueError(f"Invalid default_floor '{s}'")
+    _check_known_floor(s, data_dir)
+    return s
+
+
+def _file_sha256(path: str) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as fp:
+        h.update(fp.read())
+    return h.hexdigest()
+
+
+def _is_matching_backup(parent: str, name: str, prefix: str, target_digest: str) -> bool:
+    if not name.startswith(prefix):
+        return False
+    cand = os.path.join(parent, name)
+    return os.path.isfile(cand) and _file_sha256(cand) == target_digest
+
+
+def _matching_corrupt_backup(path: str) -> str:
+    parent, prefix = os.path.dirname(path) or ".", f"{os.path.basename(path)}.corrupt."
+    try:
+        digest = _file_sha256(path)
+        for name in sorted(os.listdir(parent)):
+            if _is_matching_backup(parent, name, prefix, digest):
+                return os.path.join(parent, name)
+    except OSError:
+        pass
+    return ""
+
+
+def backup_corrupt_file(path: str) -> str:
+    if not os.path.isfile(path):
+        return f"{path}.corrupt.{int(time.time())}"
+    existing = _matching_corrupt_backup(path)
+    if existing:
+        return existing
+    bak = f"{path}.corrupt.{int(time.time())}"
+    if not os.path.exists(bak):
+        try:
+            shutil.copy2(path, bak)
+        except OSError:
+            pass
+    return bak
+
+
+def _tuning_env_map(t: dict) -> dict:
+    return {
+        "NEATO_MAX_LIN": str(t.get("max_linear_vel", 0.20)),
+        "NEATO_MAX_ANG": str(t.get("max_angular_vel", 0.75)),
+        "NEATO_EDGE_LIN": str(t.get("edge_linear_vel", 0.12)),
+        "NEATO_WALL_CLEARANCE_M": str(t.get("wall_clearance_m", 0.025)),
+        "NEATO_STOP_DIST_MM": str(int(t.get("stop_dist_mm", 1))),
+        "NEATO_SUCTION_PRESET": str(t.get("suction_preset", "normal")),
+        "NEATO_CLIFF_THRESH_MM": str(t.get("cliff_sensor_mm", 80.0)),
+        "NEATO_LDS_MIN_RANGE_M": str(t.get("lds_min_range_m", 0.16)),
+        "NEATO_LDS_MAX_RANGE_M": str(t.get("lds_max_range_m", 5.05)),
+        "NEATO_BRUSH_STALL_RPM": str(int(t.get("brush_stall_rpm", 450))),
+        "NEATO_TERRAIN_TILT_DEG": str(t.get("terrain_tilt_thresh_deg", 3.5)),
+        "NEATO_SIDE_BRUSH_ENABLED": "true" if t.get("side_brush_enabled") else "false",
+    }
+
+
+def _str_or(d: dict, key: str, default: str = "") -> str:
+    return str(d.get(key) or default)
+
+
+def _base_robot_env(robot: dict) -> dict:
+    return {
+        "NEATO_ROBOT_NAME": _str_or(robot, "name", "CordySweeps"),
+        "NEATO_HOST": _str_or(robot, "host", "neato-vacuum.local"),
+        "NEATO_PORT": str(int(robot.get("port") or 9100)),
+        "NEATO_BRIDGE_SWITCH": _str_or(robot, "bridge_switch_entity", ""),
+        "NEATO_CHASSIS_SHAPE": normalize_chassis_shape(robot.get("kinematics") or {}),
+    }
+
+
+def build_robot_env(robot: dict) -> dict:
+    """Build subprocess environment overrides for an active robot profile."""
+    if not isinstance(robot, dict):
+        return {}
+    env = _base_robot_env(robot)
+    env.update(_tuning_env_map(robot.get("tuning") or {}))
+    return env
+
+
+def build_plan_kwargs(tuning: dict, kin: dict, lane_override=None) -> dict:
+    """Convert additive margin tuning values into center-to-obstacle radii for plan_coverage."""
+    t = tuning or {}
+    hw = chassis_half_w_m(kin or {})
+    lane = float(lane_override) if lane_override is not None else float(t.get("lane_spacing_m", 0.19))
+    return {
+        "lane_spacing_m": round(lane, 4),
+        "wall_clearance_m": round(hw + float(t.get("wall_clearance_m", 0.025)), 4),
+        "edge_clearance_m": round(hw + float(t.get("edge_clearance_m", 0.020)), 4),
+        "leg_clearance_m": round(hw + float(t.get("leg_clearance_m", 0.020)), 4),
+    }
+
+
+def prepare_kin_shape_transition(out: dict, prev_shape: str, updates: dict) -> dict:
+    """Clear stale round corner_r when changing shape and choose laser-offset raw dict."""
+    new_shape = out["chassis_shape"]
+    if new_shape == prev_shape:
+        return out
+    if prev_shape == "round" and "corner_r" not in updates:
+        out["corner_r"] = 0.025 if new_shape == "rect" else 0.018
+    return updates
+
+
+def _mgr_synced_target(mgr):
+    if mgr is None or not getattr(mgr, "_robot_target_synced", False):
+        return None
+    return (
+        getattr(mgr, "robot_host", None),
+        getattr(mgr, "robot_port", None),
+        getattr(mgr, "bridge_switch_entity", None),
+    )
+
+
+def _profile_target(data_dir: str = None) -> tuple:
+    try:
+        from robot_profiles import get_active_robot
+        r = get_active_robot(data_dir)
+        return r.get("host"), int(r.get("port") or 9100), str(r.get("bridge_switch_entity") or "")
+    except Exception:
+        return (None, None, None)
+
+
+def active_target_override(mgr=None, data_dir: str = None) -> tuple:
+    """Return (host, port, bridge_switch) from mgr/active profile, or (None, None, None) if unconfigured."""
+    synced = _mgr_synced_target(mgr)
+    if synced is not None:
+        return synced
+    return _profile_target(data_dir) if has_robots_file(data_dir) else (None, None, None)
+
+
+def is_non_default_active_robot(data_dir: str = None) -> bool:
+    if not has_robots_file(data_dir):
+        return False
+    try:
+        from robot_profiles import get_active_robot
+        return str(get_active_robot(data_dir).get("id") or "default") != "default"
+    except Exception:
+        return False
+
+
+def require_model_id(model, presets: dict) -> str:
+    raw = "" if model is None else str(model).strip().lower()
+    if not raw:
+        return "neato_d3_d7"
+    if raw not in presets:
+        raise ValueError(f"Unknown vacuum model preset '{raw}'")
+    return raw
+
+
+def load_kin_for_dir(load_fn, data_dir: str = None) -> dict:
+    return load_fn() if data_dir is None else load_fn(path=os.path.join(data_dir, "kinematics.json"))
+
+
+def save_kin_for_dir(save_fn, kin: dict, data_dir: str = None) -> dict:
+    if data_dir is None:
+        return save_fn(kin)
+    return save_fn(kin, path=os.path.join(data_dir, "kinematics.json"), mirror_path="")

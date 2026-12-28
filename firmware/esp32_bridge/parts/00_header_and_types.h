@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Omnipius
-// Onboard ESP32 closed-loop pure-pursuit motion controller & TCP:9100 bridge for Neato ROS 2 Nav2.
+// CordySweeps onboard ESP32 closed-loop pure-pursuit motion controller & TCP:9100 bridge.
 
 #pragma once
 
@@ -46,9 +46,9 @@
 #endif
 #include "esphome/components/wifi/wifi_component.h"
 
-namespace nav2_bridge {
+namespace cordysweeps_bridge {
 
-static const char *const TAG = "nav2_bridge";
+static const char *const TAG = "cordysweeps_bridge";
 
 // Physical & slew-rate parameters (Neato Botvac Gen3 / D3-D7; overridable at runtime via #GEOM)
 static constexpr float DEFAULT_WHEEL_BASE_M = 0.2555f;

@@ -887,4 +887,6 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
   }
 }
 
-}  // namespace nav2_bridge
+}  // namespace cordysweeps_bridge
+
+namespace nav2_bridge = cordysweeps_bridge;
