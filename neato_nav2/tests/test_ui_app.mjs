@@ -98,7 +98,7 @@ function loadAppSandbox(fetchHandler = null) {
       return {
         ok: true,
         status: 200,
-        json: async () => (url === 'api/meta' ? { width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] } : url === 'api/zones' ? { cleaning_zones: [], keepout_zones: [], room_dividers: [] } : url === 'api/floors' ? { active_floor_id: 'main', floors: [{ id: 'main', name: 'Main Floor' }] } : { status: {}, mission: {} }),
+        json: async () => (url === 'api/meta' ? { width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] } : url === 'api/zones' ? { cleaning_zones: [], keepout_zones: [], room_dividers: [] } : url === 'api/floors' ? { active_floor_id: 'main', floors: [{ id: 'main', name: 'Main Floor' }] } : url === 'api/robots' ? { active_robot: 'default', robots: [{ id: 'default', name: 'Neato', model: 'neato_d3_d7' }], models: [], tuning_schema: [] } : { status: {}, mission: {} }),
       };
     },
     window: {
@@ -409,7 +409,7 @@ test('zoom layout, pointer pan/pinch/vertex drag, and init resilience work', asy
     return {
       ok: true,
       status: 200,
-      json: async () => (url === 'api/meta' ? { width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] } : url === 'api/zones' ? { cleaning_zones: [], keepout_zones: [], room_dividers: [] } : url === 'api/floors' ? { active_floor: 'f1', floors: [{ id: 'f1', name: 'First' }, { id: 'f2', name: 'Second' }] } : { status: {}, mission: {} }),
+      json: async () => (url === 'api/meta' ? { width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] } : url === 'api/zones' ? { cleaning_zones: [], keepout_zones: [], room_dividers: [] } : url === 'api/floors' ? { active_floor: 'f1', floors: [{ id: 'f1', name: 'First' }, { id: 'f2', name: 'Second' }] } : url === 'api/robots' ? { active_robot: 'default', robots: [{ id: 'default', name: 'Neato', model: 'neato_d3_d7' }], models: [], tuning_schema: [] } : { status: {}, mission: {} }),
     };
   });
   await sandbox.init();
@@ -1139,6 +1139,7 @@ test('Wave L UI fixes: inactive floor delete, startup error isolation, pollEpoch
       return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
     }
     if (url.includes('api/zones/keepout/k1/toggle')) return { ok: false, status: 500, json: async () => ({ error: 'Toggle fail' }) };
+    if (url.includes('api/robots')) return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'Neato', model: 'neato_d3_d7' }], models: [], tuning_schema: [] }) };
     if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
     return { ok: true, status: 200, json: async () => ({ success: true, stats: { waypoint_count: 5 } }) };
   });
@@ -1219,6 +1220,7 @@ test('Wave M UI fixes: epoch-safe fetchMissionState, syncActiveFloor self-reload
     }
     if (url.includes('api/floors')) return { ok: true, status: 200, json: async () => ({ active_floor: 'f2', floors: [{ id: 'f1', name: 'Main' }, { id: 'f2', name: 'Upstairs' }] }) };
     if (url.includes('api/meta')) return failReloadMeta ? { ok: false, status: 503, json: async () => ({ error: 'meta down' }) } : { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url.includes('api/robots')) return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'Neato', model: 'neato_d3_d7' }], models: [], tuning_schema: [] }) };
     if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
     if (url.includes('api/state')) return { ok: true, status: 200, json: async () => stateResp };
     return { ok: true, status: 200, json: async () => ({ success: true }) };
@@ -1280,6 +1282,7 @@ test('Wave N UI fixes: stale epoch guard in applySyncedState, touch pinch guard,
   let cleanResp = { ok: false, status: 500, json: async () => ({ success: false, message: 'Clean failed' }) };
   const ctx = loadAppSandbox((url) => {
     if (url.includes('api/clean_zones')) return cleanResp;
+    if (url.includes('api/robots')) return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'Neato', model: 'neato_d3_d7' }], models: [], tuning_schema: [] }) };
     if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
     return { ok: true, status: 200, json: async () => ({ success: true }) };
   });
@@ -1350,6 +1353,7 @@ test('Wave O UI fixes: floor reload epoch guards, touchPinching unwedge, clearPl
     if (url.includes('api/zones/dividers')) {
       return new Promise((resolve) => { holdSave = () => resolve({ ok: true, status: 200, json: async () => ({ success: true }) }); });
     }
+    if (url.includes('api/robots')) return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'Neato', model: 'neato_d3_d7' }], models: [], tuning_schema: [] }) };
     if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
     if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
     if (url.includes('api/floors')) return { ok: true, status: 200, json: async () => ({ active_floor: 'f2', floors: [{ id: 'f1', name: 'A' }, { id: 'f2', name: 'B' }] }) };
@@ -1424,6 +1428,7 @@ test('Wave P UI fixes: loadFloors seq/bool guard, reload abort on failed loadFlo
       return { ok: true, status: 200, json: async () => ({ active_floor: 'f2', floors: [{ id: 'f1', name: 'A' }, { id: 'f2', name: 'B' }] }) };
     }
     if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url.includes('api/robots')) return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'Neato', model: 'neato_d3_d7' }], models: [], tuning_schema: [] }) };
     if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
     return { ok: true, status: 200, json: async () => ({ success: true }) };
   });
@@ -1478,6 +1483,7 @@ test('Wave Q UI fixes: drawbar focus capture/restore, non-stealing focus, previe
     if (url.includes('api/meta')) {
       return failMeta ? { ok: false, status: 503, json: async () => ({ error: 'meta down' }) } : { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
     }
+    if (url.includes('api/robots')) return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'Neato', model: 'neato_d3_d7' }], models: [], tuning_schema: [] }) };
     if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
     if (url.includes('api/clean_zones')) return { ok: true, status: 200, json: async () => ({ success: true, stats: { waypoint_count: 4 } }) };
     return { ok: true, status: 200, json: async () => ({ success: true }) };
@@ -1568,6 +1574,7 @@ test('Wave R UI fixes: running preview clear, retry guard, quiet rollback, calib
       return { ok: false, status: floorStatus, json: async () => ({ error: 'floor fail' }) };
     }
     if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url.includes('api/robots')) return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'Neato', model: 'neato_d3_d7' }], models: [], tuning_schema: [] }) };
     if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
     return { ok: true, status: 200, json: async () => ({ success: true }) };
   });
@@ -1640,6 +1647,7 @@ test('Wave S UI fixes: stale poll keeps clean stats, pollPending re-poll, previe
     }
     if (url.includes('api/floors')) return failFloors ? { ok: false, status: 500, json: async () => ({ error: 'fl down' }) } : { ok: true, status: 200, json: async () => ({ active_floor: 'f1', floors: [] }) };
     if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url.includes('api/robots')) return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'Neato', model: 'neato_d3_d7' }], models: [], tuning_schema: [] }) };
     if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
     if (url.includes('api/state')) { statePolls++; return { ok: true, status: 200, json: async () => ({ mission: { state: 'idle' }, status: { engaged: false } }) }; }
     return { ok: true, status: 200, json: async () => ({ success: true }) };
@@ -1700,6 +1708,7 @@ test('Wave T UI fixes: withBusy re-enable & focus restore, runApiRetry pollPendi
     if (url.includes('api/calibration')) { calibGets++; return { ok: true, status: 200, json: async () => ({ active: false, draft: {}, saved: {} }) }; }
     if (url.includes('api/floors')) return { ok: false, status: 500, json: async () => ({ error: 'fl down' }) };
     if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url.includes('api/robots')) return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'Neato', model: 'neato_d3_d7' }], models: [], tuning_schema: [] }) };
     if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
     if (url.includes('api/state')) { statePolls++; return { ok: true, status: 200, json: async () => ({ mission: { state: 'idle' }, status: { engaged: false } }) }; }
     return { ok: true, status: 200, json: async () => ({ success: true }) };
@@ -1759,6 +1768,7 @@ test('Wave U UI fixes: calibLoadSeq stale guard, applyCalib okMsg, menu focus, p
     }
     if (url.includes('api/floors')) return { ok: true, status: 200, json: async () => ({ active_floor: 'f1', floors: [] }) };
     if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url.includes('api/robots')) return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'Neato', model: 'neato_d3_d7' }], models: [], tuning_schema: [] }) };
     if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
     return { ok: true, status: 200, json: async () => ({ success: true }) };
   });
@@ -1834,6 +1844,7 @@ test('Wave V UI fixes: retry real withBusy focus, hidden ancestor check, calib 4
     }
     if (url.includes('api/floors')) return { ok: true, status: 200, json: async () => ({ active_floor: 'f1', floors: [] }) };
     if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url.includes('api/robots')) return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'Neato', model: 'neato_d3_d7' }], models: [], tuning_schema: [] }) };
     if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
     return { ok: true, status: 200, json: async () => ({ success: true }) };
   });
@@ -1910,6 +1921,7 @@ test('Wave W UI fixes: normal clicks pass through endPinch, calibApply disabled 
     if (url.includes('api/state')) { stateGets++; return { ok: true, status: 200, json: async () => ({ mission: { state: 'idle' }, status: { engaged: false } }) }; }
     if (url.includes('api/floors')) return { ok: true, status: 200, json: async () => ({ active_floor: 'f1', floors: [] }) };
     if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url.includes('api/robots')) return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'Neato', model: 'neato_d3_d7' }], models: [], tuning_schema: [] }) };
     if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
     return { ok: true, status: 200, json: async () => ({ success: true }) };
   });
@@ -1991,6 +2003,7 @@ test('Wave X UI fixes: calibModalEpoch survives poll, cancel clears on idle, poi
     if (url.includes('api/state')) { stateCalls++; return { ok: true, status: 200, json: async () => ({ mission: { state: 'idle' }, status: { engaged: false } }) }; }
     if (url.includes('api/floors')) return { ok: true, status: 200, json: async () => ({ active_floor: 'f1', floors: [] }) };
     if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url.includes('api/robots')) return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'Neato', model: 'neato_d3_d7' }], models: [], tuning_schema: [] }) };
     if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
     return { ok: true, status: 200, json: async () => ({ success: true }) };
   });
@@ -2067,6 +2080,7 @@ test('Wave Y UI fixes: pointerId move guard, clearDragPanState, calibTimer clear
     if (url.includes('api/state')) return { ok: true, status: 200, json: async () => ({ mission: { state: 'idle' }, status: { engaged: false } }) };
     if (url.includes('api/floors')) return { ok: true, status: 200, json: async () => ({ active_floor: 'f1', floors: [] }) };
     if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url.includes('api/robots')) return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'Neato', model: 'neato_d3_d7' }], models: [], tuning_schema: [] }) };
     if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
     return { ok: true, status: 200, json: async () => ({ success: true }) };
   });
@@ -3772,4 +3786,90 @@ test('Calibration errors override preserveStatus and cancel state, auto_start ha
   assert.equal(robotCalls, 2);
   assert.equal(vm.runInContext('robotsLoadErr', sandbox), '');
   assert.equal(vm.runInContext('robotsLoaded', sandbox), true);
+});
+
+test('Post-startup robots error retries on Retry/poll, malformed robots payload errors, details summary focus works, auto_start errors surface, cancel relocates focus, and manual save keeps model select dirty', async () => {
+  let robotMode = 'ok';
+  let robotCalls = 0;
+  const ctx = loadAppSandbox(async (url) => {
+    if (url === 'api/robots') {
+      robotCalls++;
+      if (robotMode === 'fail') return { ok: false, status: 500, json: async () => ({ error: 'robots down' }) };
+      if (robotMode === 'bad') return { ok: true, status: 200, json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'R1', model: 'neato_d3_d7', default_floor: 'main' }], models: [{ id: 'neato_d3_d7', name: 'Neato' }], tuning_schema: [] }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl } = ctx;
+
+  // Post-startup loadRobots() failure retries even when robotsLoaded === true
+  vm.runInContext('metaLoaded = true; zonesLoaded = true; floorsLoaded = true; robotsLoaded = true; robotsRetryAfter = 0;', sandbox);
+  robotMode = 'fail';
+  await sandbox.loadRobots();
+  assert.match(vm.runInContext('robotsLoadErr', sandbox), /robots down/);
+  assert.equal(sandbox.needsRobotsReload(), false); // backed off
+  vm.runInContext('robotsRetryAfter = 0;', sandbox);
+  assert.equal(sandbox.needsRobotsReload(), true);
+  robotMode = 'bad';
+  await sandbox.syncStartupLists();
+  assert.equal(robotCalls, 2);
+  assert.match(vm.runInContext('robotsLoadErr', sandbox), /invalid response/);
+  robotMode = 'ok';
+  vm.runInContext('robotsRetryAfter = 0;', sandbox);
+  await sandbox.syncStartupLists();
+  assert.equal(vm.runInContext('robotsLoadErr', sandbox), '');
+  assert.equal(vm.runInContext('robotsLoaded', sandbox), true);
+
+  // Real DOM nesting: <summary> inside closed <details> is NOT hidden; outermost closed <details> summary wins
+  const outer = { tagName: 'DETAILS', open: false, parentElement: null, hidden: false, style: {} };
+  const outerSum = { tagName: 'SUMMARY', parentElement: outer, hidden: false, style: {}, disabled: false, closest: (sel) => (sel.includes('details:not([open])') ? outer : null) };
+  const inner = { tagName: 'DETAILS', open: false, parentElement: outer, hidden: false, style: {} };
+  const innerBtn = { tagName: 'BUTTON', parentElement: inner, hidden: false, style: {}, disabled: true };
+  outer.querySelector = (q) => (q === ':scope > summary' ? outerSum : outerSum);
+  inner.querySelector = () => ({ tagName: 'SUMMARY', parentElement: inner });
+  assert.equal(sandbox.isElHidden(outerSum), false);
+  assert.equal(sandbox.closedDetailsSummary(innerBtn), outerSum);
+
+  // applyAutoCalRes treats error fields as errors even with active:true or success:true
+  vm.runInContext('autoCalActive = false; activeCalibFlag = false; calibPreserveErr = false;', sandbox);
+  sandbox.applyAutoCalRes({ success: true, status: { active: false, error: 'Not enough room' } });
+  assert.equal(vm.runInContext('calibPreserveErr', sandbox), true);
+  assert.equal(vm.runInContext('autoCalActive', sandbox), false);
+  sandbox.applyAutoCalRes({ success: false, status: { active: true, error: 'Bumper fault' } });
+  assert.equal(vm.runInContext('calibPreserveErr', sandbox), true);
+  assert.equal(vm.runInContext('autoCalActive', sandbox), true);
+
+  // syncCalibButtons relocates focus off #btn_calib_cancel before hiding/disabling it
+  const cancelBtn = getEl('btn_calib_cancel');
+  const closeBtn = getEl('btn_calib_close');
+  let closeFocused = false;
+  closeBtn.focus = () => { closeFocused = true; sandbox.document.activeElement = closeBtn; };
+  sandbox.document.activeElement = cancelBtn;
+  vm.runInContext('activeCalibFlag = false; autoCalActive = false; calibLoading = false; calibActionsInFlight = 0; st = { calib_active: false };', sandbox);
+  sandbox.syncCalibButtons(false);
+  assert.equal(closeFocused, true);
+  assert.equal(cancelBtn.hidden, true);
+
+  // menuHadClosingFocus rescues orphaned body focus during robotActionsBusy / floorSwitchInFlight
+  const rMenu = getEl('menu_robot');
+  rMenu.contains = () => false;
+  sandbox.document.activeElement = sandbox.document.body;
+  vm.runInContext('defaultFloorInFlight = false; robotActionsBusy = true; floorSwitchInFlight = false;', sandbox);
+  assert.equal(sandbox.menuHadClosingFocus('menu_robot', rMenu), true);
+  vm.runInContext('robotActionsBusy = false; floorSwitchInFlight = true;', sandbox);
+  assert.equal(sandbox.menuHadClosingFocus('menu_mapping', rMenu), true);
+  vm.runInContext('floorSwitchInFlight = false;', sandbox);
+  assert.equal(sandbox.menuHadClosingFocus('menu_robot', rMenu), false);
+
+  // renderFreshCalibSave keeps calibModelDirty when resetModel=false (manual save)
+  vm.runInContext('calibManualDirty = true; calibModelDirty = true;', sandbox);
+  sandbox.renderFreshCalibSave({ status: { draft: {}, saved: {} } }, 'Manual calibration saved.', false);
+  assert.equal(vm.runInContext('calibManualDirty', sandbox), false);
+  assert.equal(vm.runInContext('calibModelDirty', sandbox), true);
+
+  // applyFloorsResponse clears stale #api_banner immediately when startupLoadError clears
+  getEl('api_banner').hidden = false;
+  vm.runInContext('metaLoaded = true; zonesLoaded = true; startupLoadError = "boot"; pollLoadError = ""; robotsLoadErr = "";', sandbox);
+  sandbox.applyFloorsResponse(getEl('floor_select'), { active_floor: 'main', floors: [{ id: 'main', name: 'Main' }] });
+  assert.equal(getEl('api_banner').hidden, true);
 });

@@ -747,7 +747,7 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
   poll_lds_tap();
   if (!enabled) {
     set_wifi_active_ps(false);
-    if (listen_fd >= 0 || client_fd >= 0 || motors_active || auto_mode || passive_mode) {
+    if (listen_fd >= 0 || client_fd >= 0 || needs_safe_stop(true, true)) {
       stop_bridge(uart);
     }
     return;
@@ -759,7 +759,11 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
   }
 
   ensure_listener();
-  flush_tx();
+  if (tcp_tx_failed) {
+    tcp_tx_failed = false;
+    close_client(uart);
+  }
+  flush_tx(uart);
 
   if (listen_fd >= 0) {
     struct sockaddr_in caddr {};
@@ -769,6 +773,8 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
       if (client_fd >= 0) {
         ESP_LOGW(TAG, "Replacing existing Nav2 TCP client");
         close_client(uart);
+      } else if (needs_safe_stop(true, true)) {
+        send_safe_stop(uart);
       }
       int flags = ::fcntl(nfd, F_GETFL, 0);
       if (flags >= 0) ::fcntl(nfd, F_SETFL, flags | O_NONBLOCK);
@@ -843,9 +849,13 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
     run_passive_scheduler(uart);
   }
 
-  flush_tx();
+  flush_tx(uart);
+  if (tcp_tx_failed) {
+    tcp_tx_failed = false;
+    close_client(uart);
+  }
 
-  if (motors_active || wheels_moving) {
+  if (motors_active || wheels_moving || (client_fd < 0 && needs_safe_stop(true, true))) {
     uint32_t now = esphome::millis();
     if (client_fd < 0 || (now - last_motion_ms > DEADMAN_MS)) {
       ESP_LOGW(TAG, "Deadman watchdog triggered (client=%d, age=%u ms) -> stopping motors",

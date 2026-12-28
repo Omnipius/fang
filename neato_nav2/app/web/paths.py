@@ -121,15 +121,17 @@ def get_data_dir() -> str:
     return os.environ.get("NEATO_DATA_DIR", "/data").strip() or "/data"
 
 
+def _mirror_parent_ok(base: str) -> bool:
+    norm = os.path.normpath(base)
+    parent = os.path.dirname(norm) or "."
+    return os.path.isdir(parent) and ((not os.path.isabs(norm)) or os.path.dirname(parent) != parent)
+
+
 def ha_mirror_root_available() -> tuple:
     base = get_ha_mirror_dir()
     if not base:
         return False, base
-    if os.path.isdir(base):
-        return True, base
-    parent = os.path.dirname(os.path.normpath(base))
-    ok = bool(parent and os.path.dirname(parent) != parent and os.path.isdir(parent))
-    return ok, base
+    return (True, base) if os.path.isdir(base) else (_mirror_parent_ok(base), base)
 
 
 def get_ha_mirror_dir() -> str:

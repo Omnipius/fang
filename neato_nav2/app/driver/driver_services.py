@@ -350,7 +350,7 @@ class DriverServicesMixin:
         if maybe_backend_trigger(self, "stop", res): return res
         self.cancel_active_goal()
         exp = getattr(self, "_frontier_explorer", None)
-        if exp is not None: exp.stop()
+        if exp is not None: exp.stop(stop_rx=False)
         self.busy_maneuver = None
         if self.sock: self._send_line("#STOP")
         self.vacuum_on = self.brush_on = self.side_brush_on = False

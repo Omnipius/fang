@@ -1012,7 +1012,11 @@ inline std::string strip_setmotor_tokens(const std::string &cmd, uint8_t drop_cl
     if (((drop_clean_mask & RAW_CLEAN_BRUSH) && tok == "Brush") ||
         ((drop_clean_mask & RAW_CLEAN_SIDE) && tok == "SideBrush")) {
       size_t saved = pos;
-      if (next_ws_token(cmd, saved, nxt) && nxt == "RPM" && peek_int_token(cmd, saved, v)) { pos = saved; continue; }
+      if (next_ws_token(cmd, saved, nxt) && nxt == "RPM") {
+        pos = saved;
+        peek_int_token(cmd, pos, v);
+        continue;
+      }
       peek_int_token(cmd, pos, v);
       continue;
     }
@@ -1146,7 +1150,11 @@ inline void clear_aux_wheel_cmds() {
   }
 }
 
-inline void flush_tx() {
+inline bool tcp_tx_failed = false;
+
+inline void close_client(esphome::uart::UARTComponent *uart);
+
+inline void flush_tx(esphome::uart::UARTComponent *uart = nullptr) {
   if (client_fd < 0 || tx_tcp_buf.empty()) return;
   while (!tx_tcp_buf.empty()) {
     int n = ::send(client_fd, tx_tcp_buf.data(), tx_tcp_buf.size(), MSG_DONTWAIT);
@@ -1158,9 +1166,13 @@ inline void flush_tx() {
       return;
     }
     ESP_LOGW(TAG, "TCP send failed n=%d errno=%d -> closing client", n, errno);
-    ::close(client_fd);
-    client_fd = -1;
-    tx_tcp_buf.clear();
+    if (uart) {
+      tcp_tx_failed = false;
+      close_client(uart);
+    } else {
+      tcp_tx_failed = true;
+      tx_tcp_buf.clear();
+    }
     return;
   }
 }
@@ -1547,6 +1559,7 @@ inline void reset_auto_state() {
 }
 
 inline void close_client(esphome::uart::UARTComponent *uart) {
+  tcp_tx_failed = false;
   if (needs_safe_stop(true, true)) {
     send_safe_stop(uart);
   }
@@ -4038,7 +4051,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       move_start_ox = odom_x;
       move_start_oy = odom_y;
       move_hold_yaw = odom_th;
-      move_allow_rear_touch = (touch != 0);
+      move_allow_rear_touch = (touch != 0 && dist_mm < 0.0f);
       move_stall_ms = now;
       move_last_prog_m = 0.0f;
       move_target_m = fabsf(dist_mm) * 0.001f;
@@ -4376,6 +4389,19 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (managed_mode && final_off_mask != 0) {
       pending_clean_off_mask |= final_off_mask;
     }
+    if (has_wheel_cmd) {
+      rear_clear_until_ms = 0;
+      clear_aux_wheel_cmds();
+      if (auto_mode) {
+        ctrl_mode = MODE_IDLE;
+        v_cmd = 0.0f;
+        w_cmd = 0.0f;
+        edge_hold_rem_m = 0.0f;
+        rotating_in_place = false;
+        move_allow_rear_touch = false;
+        pending_motor_update = false;
+      }
+    }
     if (managed_mode && ((final_on_mask & RAW_CLEAN_SIDE) != 0) && !cap_side_brush) {
       if (has_wheel_cmd && !wheel_nz) pending_stop_wheels = true;
       emit_frame("#E CAP_DISABLED side_brush\x1A");
@@ -4385,10 +4411,6 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       if (has_wheel_cmd && !wheel_nz) pending_stop_wheels = true;
       emit_frame("#E MOTOR_INTERLOCK raw\x1A");
       return;
-    }
-    if (has_wheel_cmd) {
-      rear_clear_until_ms = 0;
-      clear_aux_wheel_cmds();
     }
     bool no_desired_clean = (desired_vac_pct == 0 && desired_brush_rpm == 0 && desired_side_brush_pct == 0);
     bool is_wheel_stop = has_wheel_cmd && !wheel_nz && !activates;
@@ -4432,6 +4454,8 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (activates) {
       motors_active = true;
       last_motion_ms = esphome::millis();
+    } else if (!wheels_moving && raw_clean_motor_mask == 0 && no_desired_clean) {
+      motors_active = false;
     }
   }
 
@@ -5192,7 +5216,7 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
   poll_lds_tap();
   if (!enabled) {
     set_wifi_active_ps(false);
-    if (listen_fd >= 0 || client_fd >= 0 || motors_active || auto_mode || passive_mode) {
+    if (listen_fd >= 0 || client_fd >= 0 || needs_safe_stop(true, true)) {
       stop_bridge(uart);
     }
     return;
@@ -5204,7 +5228,11 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
   }
 
   ensure_listener();
-  flush_tx();
+  if (tcp_tx_failed) {
+    tcp_tx_failed = false;
+    close_client(uart);
+  }
+  flush_tx(uart);
 
   if (listen_fd >= 0) {
     struct sockaddr_in caddr {};
@@ -5214,6 +5242,8 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
       if (client_fd >= 0) {
         ESP_LOGW(TAG, "Replacing existing Nav2 TCP client");
         close_client(uart);
+      } else if (needs_safe_stop(true, true)) {
+        send_safe_stop(uart);
       }
       int flags = ::fcntl(nfd, F_GETFL, 0);
       if (flags >= 0) ::fcntl(nfd, F_SETFL, flags | O_NONBLOCK);
@@ -5288,9 +5318,13 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
     run_passive_scheduler(uart);
   }
 
-  flush_tx();
+  flush_tx(uart);
+  if (tcp_tx_failed) {
+    tcp_tx_failed = false;
+    close_client(uart);
+  }
 
-  if (motors_active || wheels_moving) {
+  if (motors_active || wheels_moving || (client_fd < 0 && needs_safe_stop(true, true))) {
     uint32_t now = esphome::millis();
     if (client_fd < 0 || (now - last_motion_ms > DEADMAN_MS)) {
       ESP_LOGW(TAG, "Deadman watchdog triggered (client=%d, age=%u ms) -> stopping motors",

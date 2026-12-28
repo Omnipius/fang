@@ -340,7 +340,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       move_start_ox = odom_x;
       move_start_oy = odom_y;
       move_hold_yaw = odom_th;
-      move_allow_rear_touch = (touch != 0);
+      move_allow_rear_touch = (touch != 0 && dist_mm < 0.0f);
       move_stall_ms = now;
       move_last_prog_m = 0.0f;
       move_target_m = fabsf(dist_mm) * 0.001f;
@@ -678,6 +678,19 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (managed_mode && final_off_mask != 0) {
       pending_clean_off_mask |= final_off_mask;
     }
+    if (has_wheel_cmd) {
+      rear_clear_until_ms = 0;
+      clear_aux_wheel_cmds();
+      if (auto_mode) {
+        ctrl_mode = MODE_IDLE;
+        v_cmd = 0.0f;
+        w_cmd = 0.0f;
+        edge_hold_rem_m = 0.0f;
+        rotating_in_place = false;
+        move_allow_rear_touch = false;
+        pending_motor_update = false;
+      }
+    }
     if (managed_mode && ((final_on_mask & RAW_CLEAN_SIDE) != 0) && !cap_side_brush) {
       if (has_wheel_cmd && !wheel_nz) pending_stop_wheels = true;
       emit_frame("#E CAP_DISABLED side_brush\x1A");
@@ -687,10 +700,6 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       if (has_wheel_cmd && !wheel_nz) pending_stop_wheels = true;
       emit_frame("#E MOTOR_INTERLOCK raw\x1A");
       return;
-    }
-    if (has_wheel_cmd) {
-      rear_clear_until_ms = 0;
-      clear_aux_wheel_cmds();
     }
     bool no_desired_clean = (desired_vac_pct == 0 && desired_brush_rpm == 0 && desired_side_brush_pct == 0);
     bool is_wheel_stop = has_wheel_cmd && !wheel_nz && !activates;
@@ -734,6 +743,8 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (activates) {
       motors_active = true;
       last_motion_ms = esphome::millis();
+    } else if (!wheels_moving && raw_clean_motor_mask == 0 && no_desired_clean) {
+      motors_active = false;
     }
   }
 

@@ -510,7 +510,11 @@ inline std::string strip_setmotor_tokens(const std::string &cmd, uint8_t drop_cl
     if (((drop_clean_mask & RAW_CLEAN_BRUSH) && tok == "Brush") ||
         ((drop_clean_mask & RAW_CLEAN_SIDE) && tok == "SideBrush")) {
       size_t saved = pos;
-      if (next_ws_token(cmd, saved, nxt) && nxt == "RPM" && peek_int_token(cmd, saved, v)) { pos = saved; continue; }
+      if (next_ws_token(cmd, saved, nxt) && nxt == "RPM") {
+        pos = saved;
+        peek_int_token(cmd, pos, v);
+        continue;
+      }
       peek_int_token(cmd, pos, v);
       continue;
     }
@@ -644,7 +648,11 @@ inline void clear_aux_wheel_cmds() {
   }
 }
 
-inline void flush_tx() {
+inline bool tcp_tx_failed = false;
+
+inline void close_client(esphome::uart::UARTComponent *uart);
+
+inline void flush_tx(esphome::uart::UARTComponent *uart = nullptr) {
   if (client_fd < 0 || tx_tcp_buf.empty()) return;
   while (!tx_tcp_buf.empty()) {
     int n = ::send(client_fd, tx_tcp_buf.data(), tx_tcp_buf.size(), MSG_DONTWAIT);
@@ -656,9 +664,13 @@ inline void flush_tx() {
       return;
     }
     ESP_LOGW(TAG, "TCP send failed n=%d errno=%d -> closing client", n, errno);
-    ::close(client_fd);
-    client_fd = -1;
-    tx_tcp_buf.clear();
+    if (uart) {
+      tcp_tx_failed = false;
+      close_client(uart);
+    } else {
+      tcp_tx_failed = true;
+      tx_tcp_buf.clear();
+    }
     return;
   }
 }
@@ -1045,6 +1057,7 @@ inline void reset_auto_state() {
 }
 
 inline void close_client(esphome::uart::UARTComponent *uart) {
+  tcp_tx_failed = false;
   if (needs_safe_stop(true, true)) {
     send_safe_stop(uart);
   }

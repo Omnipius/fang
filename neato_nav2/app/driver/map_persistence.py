@@ -48,11 +48,16 @@ def _copy_pg_ext(src_dir: str, dst_dir: str, base_name: str, ext: str, tok: str)
     src = os.path.join(src_dir, f"{base_name}{ext}")
     if not os.path.exists(src):
         return
-    os.makedirs(dst_dir, exist_ok=True)
     tmp = os.path.join(dst_dir, f"{base_name}{ext}.tmp.{tok}")
-    with open(src, "rb") as sfp, open(tmp, "wb") as dfp:
-        dfp.write(sfp.read())
-    os.replace(tmp, os.path.join(dst_dir, f"{base_name}{ext}"))
+    try:
+        os.makedirs(dst_dir, exist_ok=True)
+        with open(src, "rb") as sfp, open(tmp, "wb") as dfp:
+            dfp.write(sfp.read())
+        os.replace(tmp, os.path.join(dst_dir, f"{base_name}{ext}"))
+    except OSError as exc:
+        print(f"[map_persistence] WARNING: failed to mirror {base_name}{ext}: {exc}")
+    finally:
+        _remove_if_exists(tmp)
 
 
 def copy_posegraph_mirrors(src_dir: str, base_name: str, targets: list):

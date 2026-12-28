@@ -46,7 +46,7 @@ class FirmwareProtocolSafetyTests(unittest.TestCase):
         self.assertIn("raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_SIDE;", bundle)
         self.assertIn('if (line == "#LDS_ON")', bundle)
         self.assertIn("if (auto_mode || passive_mode) {\n    if (!queue_aux(line)) emit_frame(\"#E AUX_FULL\\x1A\");\n    return;\n  }", bundle)
-        self.assertIn("move_allow_rear_touch = (touch != 0);", bundle)
+        self.assertIn("move_allow_rear_touch = (touch != 0 && dist_mm < 0.0f);", bundle)
         self.assertIn('#E REAR_CLEARANCE_STOP', bundle)
         self.assertIn("if (move_allow_rear_touch)", bundle)
         self.assertIn("motors_active || wheels_moving || pending_stop_wheels ||", bundle)

@@ -342,8 +342,11 @@ def _ha_mirror_matches(map_pgm: str, ha_dir: str) -> bool:
         return False
     if os.path.abspath(map_pgm) != os.path.abspath(active_paths()["map_pgm"]):
         return False
-    os.makedirs(ha_dir, exist_ok=True)
-    return True
+    try:
+        os.makedirs(ha_dir, exist_ok=True)
+        return True
+    except OSError:
+        return False
 
 
 def _sync_mirror_hash_after_commit(changed_any: bool, map_pgm: str) -> None:
@@ -352,7 +355,10 @@ def _sync_mirror_hash_after_commit(changed_any: bool, map_pgm: str) -> None:
     from web.paths import ha_floor_mirror_dir, write_mirror_hash
     ha_dir = ha_floor_mirror_dir()
     if _ha_mirror_matches(map_pgm, ha_dir):
-        write_mirror_hash(os.path.dirname(map_pgm), ha_dir)
+        try:
+            write_mirror_hash(os.path.dirname(map_pgm), ha_dir)
+        except OSError:
+            pass
 
 
 def _ha_mirror_targets(map_pgm: str, has_lidar: bool) -> list:
@@ -364,11 +370,20 @@ def _ha_mirror_targets(map_pgm: str, has_lidar: bool) -> list:
     return [os.path.join(ha_dir, name) for name in names]
 
 
-def _commit_target_paths(map_pgm: str, display_pgm: str, lidar_pgm: str = None) -> list:
+def _commit_target_paths(map_pgm: str, display_pgm: str, lidar_pgm: str = None) -> tuple:
     has_lidar = bool(lidar_pgm and os.path.exists(lidar_pgm))
-    targets = [p for p in (map_pgm, display_pgm, lidar_pgm if has_lidar else None) if p]
-    targets.extend(_ha_mirror_targets(map_pgm, has_lidar))
-    return list(dict.fromkeys(targets))
+    local = [p for p in (map_pgm, display_pgm, lidar_pgm if has_lidar else None) if p]
+    mirror = _ha_mirror_targets(map_pgm, has_lidar)
+    return list(dict.fromkeys(local + mirror)), set(mirror)
+
+
+def _try_commit_target(path: str, map_pgm: str, expected_shape: tuple, shifted: list, mirror_set: set) -> bool:
+    if path not in mirror_set:
+        return _commit_single_target(path, map_pgm, expected_shape, shifted)
+    try:
+        return _commit_single_target(path, map_pgm, expected_shape, shifted)
+    except OSError:
+        return False
 
 
 def _pick_existing_src(path: str, map_pgm: str):
@@ -417,7 +432,7 @@ def commit_furniture_updates_to_static(
     if not shifted:
         return {"committed": False, "shifted": 0, "removed": 0, "added_clusters": 0, "cleared_alcove_cells": 0}
     expected_shape = (int(smap["h"]), int(smap["w"]))
-    targets = _commit_target_paths(map_pgm, display_pgm, lidar_pgm=lidar_pgm)
-    changed_any = any([_commit_single_target(path, map_pgm, expected_shape, shifted) for path in targets])
+    targets, mirror_set = _commit_target_paths(map_pgm, display_pgm, lidar_pgm=lidar_pgm)
+    changed_any = any([_try_commit_target(path, map_pgm, expected_shape, shifted, mirror_set) for path in targets])
     _sync_mirror_hash_after_commit(changed_any, map_pgm)
     return {"committed": changed_any, "shifted": len(shifted), "removed": 0, "added_clusters": 0, "cleared_alcove_cells": 0}

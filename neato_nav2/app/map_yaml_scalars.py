@@ -99,6 +99,9 @@ def _encode_codepoint(hex_str: str) -> str:
 
 
 def _expand_esc_step(s: str, i: int, out: list) -> int:
+    if s[i] == "\n":
+        out.append("\\n")
+        return i + 1
     if s[i] != "\\":
         out.append(s[i])
         return i + 1
@@ -223,11 +226,20 @@ def _quoted_body_range_core(lines: list, idx: int, end_i: int, ind: str, split_k
     return range(idx + 1, cur)
 
 
+def _has_unquoted_char(s: str, target: str) -> bool:
+    in_tag, in_q, esc = False, "", False
+    for ch in s:
+        if _outside_flow_atom(in_tag, in_q) and ch == target:
+            return True
+        in_tag, in_q, esc = _step_flow_state(ch, in_tag, in_q, esc)
+    return False
+
+
 def _unclosed_flow_val(raw_val: str, strip_comment_fn, strip_props_fn=None):
     val = strip_comment_fn(raw_val)
     if strip_props_fn is not None:
         val = strip_props_fn(val)
-    return val if (val.startswith("[") and "]" not in val) else None
+    return val if (val.startswith("[") and not _has_unquoted_char(val, "]")) else None
 
 
 def _norm_key(raw_key: str, unquote_key_fn, strip_props_fn=None) -> str:
@@ -288,11 +300,11 @@ def _outside_flow_atom(in_tag: bool, in_q: str) -> bool:
 
 
 def _has_unquoted_key_colon(s: str) -> bool:
-    in_tag, in_q = False, ""
+    in_tag, in_q, esc = False, "", False
     for i, ch in enumerate(s):
         if _outside_flow_atom(in_tag, in_q) and _is_key_colon(s, i):
             return True
-        in_tag, in_q = _step_flow_tag_quote(ch, in_tag, in_q)
+        in_tag, in_q, esc = _step_flow_state(ch, in_tag, in_q, esc)
     return False
 
 
@@ -305,11 +317,17 @@ def _ends_with_odd_bs(s: str) -> bool:
     return (n % 2) == 1
 
 
+def _join_escaped_nl(prev: str, nxt: str) -> str:
+    return (prev[:-1] + "\n") if not nxt.strip() else (prev[:-1] + nxt.lstrip(" \t"))
+
+
 def _join_quoted_cont(prev: str, nxt: str, open_q: str) -> str:
     if open_q == '"' and _ends_with_odd_bs(prev):
-        return prev[:-1] + nxt.lstrip(" \t")
+        return _join_escaped_nl(prev, nxt)
     if not nxt.strip():
-        return prev + "\n"
+        return prev.rstrip(" \t") + "\n"
+    if prev.endswith("\n"):
+        return prev + nxt.lstrip(" \t")
     return prev.rstrip(" \t") + " " + nxt.lstrip(" \t")
 
 
@@ -336,19 +354,39 @@ def _flow_line_starts_new_key(part: str, strip_props_fn) -> bool:
 _TAG_TOGGLE = {"<": True, ">": False}
 
 
-def _step_flow_tag_quote(ch: str, in_tag: bool, in_q: str) -> tuple:
+def _step_in_quote(ch: str, in_tag: bool, in_q: str, esc: bool) -> tuple:
+    if esc:
+        return in_tag, in_q, False
+    if in_q == '"' and ch == "\\":
+        return in_tag, in_q, True
+    return in_tag, ("" if ch == in_q else in_q), False
+
+
+def _step_flow_state(ch: str, in_tag: bool, in_q: str, esc: bool) -> tuple:
     if in_q:
-        return in_tag, ("" if ch == in_q else in_q)
-    return _TAG_TOGGLE.get(ch, in_tag), (ch if ch in ('"', "'") else "")
+        return _step_in_quote(ch, in_tag, in_q, esc)
+    if in_tag:
+        return (ch != ">"), "", False
+    return _TAG_TOGGLE.get(ch, False), (ch if ch in ('"', "'") else ""), False
+
+
+def doc_is_flow_mapping_body(lines: list, body_i: int, strip_props_fn, first_line_fn) -> bool:
+    if body_i < 0:
+        return False
+    rem = strip_props_fn(lines[body_i])
+    if rem:
+        return rem.startswith("{")
+    nxt = first_line_fn(lines, body_i + 1)
+    return nxt >= 0 and strip_props_fn(lines[nxt]).startswith("{")
 
 
 def split_flow_list_items(inner: str) -> list:
-    parts, cur, in_tag, in_q = [], [], False, ""
+    parts, cur, in_tag, in_q, esc = [], [], False, "", False
     for ch in inner:
-        if ch == "," and not in_tag and not in_q:
+        if ch == "," and _outside_flow_atom(in_tag, in_q):
             parts.append("".join(cur)); cur = []
             continue
-        in_tag, in_q = _step_flow_tag_quote(ch, in_tag, in_q)
+        in_tag, in_q, esc = _step_flow_state(ch, in_tag, in_q, esc)
         cur.append(ch)
     parts.append("".join(cur))
     return parts
@@ -361,7 +399,7 @@ def step_origin_flow(meta: dict, buf: str, line: str, strip_comment_fn, apply_or
     if _flow_line_starts_new_key(part, strip_props_fn):
         return None, False
     joined = f"{buf} {part}"
-    if "]" not in part:
+    if not _has_unquoted_char(part, "]"):
         return joined, True
     _safe_apply_origin(meta, joined, apply_origin_fn)
     return None, True
@@ -369,7 +407,7 @@ def step_origin_flow(meta: dict, buf: str, line: str, strip_comment_fn, apply_or
 
 def step_origin_standalone_flow(meta: dict, s: str, strip_comment_fn, strip_props_fn, apply_origin_fn):
     clean = strip_props_fn(strip_comment_fn(s)).strip()
-    if "]" not in clean:
+    if not _has_unquoted_char(clean, "]"):
         return clean, True
     _safe_apply_origin(meta, clean, apply_origin_fn)
     return None, True

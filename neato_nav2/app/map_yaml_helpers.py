@@ -27,6 +27,7 @@ from map_yaml_scalars import (
     _unquote_key,
     _unquote_raw,
     _unquote_scalar,
+    doc_is_flow_mapping_body,
     skip_flow_atom,
 )
 
@@ -215,9 +216,7 @@ def _first_doc_lines(lines: list) -> tuple:
 
 
 def _doc_is_flow_mapping(lines: list, dk: str, body_i: int) -> bool:
-    if dk == "flow":
-        return True
-    return body_i >= 0 and lines[body_i].lstrip().startswith("{")
+    return dk == "flow" or doc_is_flow_mapping_body(lines, body_i, _strip_yaml_props, _first_doc_line_idx)
 
 
 def _flow_quote_step(s: str, i: int, q: str) -> tuple:

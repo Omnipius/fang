@@ -33,12 +33,11 @@ from web.map_render import (  # noqa: F401
 from web.routes_control import _json_bg, run_bg
 from web.routes_map_helpers import (
     apply_patches_to_file as _apply_patches_to_file, copy_map_atomic as _copy_map_atomic,
-    ensure_mirror_target_dir as _ensure_mirror_target_dir,
     extract_valid_patches as _extract_valid_patches, invalid_zone_ids as _invalid_zone_ids,
     refresh_patched_map_meta as _refresh_patched_map_meta,
     parse_bool_fields as _parse_bool_fields, parse_lane_spacing_opt as _parse_lane_spacing_opt,
     parse_layer_flags as _parse_layer_flags, parse_mapping_mode as _parse_mapping_mode,
-    remove_file_quiet as _remove_file_quiet, restored_mirror_files as _restored_mirror_files,
+    remove_file_quiet as _remove_file_quiet,
 )
 
 
@@ -146,14 +145,8 @@ _RESTORE_LAYER_FILES = ("map_lidar.pgm", "map_lidar.yaml", "map_ir.pgm", "map_ir
 
 
 def _mirror_restored_layers(maps_dir: str, hd: str, include_raw: bool = False) -> None:
-    if not _ensure_mirror_target_dir(hd):
-        return
-    from web.paths import write_mirror_hash
-    for name in _restored_mirror_files(include_raw, _RESTORE_LAYER_FILES):
-        src = os.path.join(maps_dir, name)
-        if os.path.isfile(src):
-            _copy_map_atomic(src, os.path.join(hd, name))
-    write_mirror_hash(maps_dir, hd)
+    from web.routes_map_helpers import safe_mirror_restored_layers
+    safe_mirror_restored_layers(maps_dir, hd, include_raw, _RESTORE_LAYER_FILES, _copy_map_atomic)
 
 
 def _clear_restored_aux(maps_dir: str, hd: str) -> None:

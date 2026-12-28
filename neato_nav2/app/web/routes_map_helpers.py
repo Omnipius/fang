@@ -145,8 +145,25 @@ def ensure_mirror_target_dir(hd: str) -> bool:
     from web.paths import ha_mirror_root_available
     if not ha_mirror_root_available()[0]:
         return False
-    os.makedirs(hd, exist_ok=True)
-    return True
+    try:
+        os.makedirs(hd, exist_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def safe_mirror_restored_layers(maps_dir: str, hd: str, include_raw: bool, layer_files: tuple, copy_fn) -> None:
+    if not ensure_mirror_target_dir(hd):
+        return
+    from web.paths import write_mirror_hash
+    try:
+        for name in restored_mirror_files(include_raw, layer_files):
+            src = os.path.join(maps_dir, name)
+            if os.path.isfile(src):
+                copy_fn(src, os.path.join(hd, name))
+        write_mirror_hash(maps_dir, hd)
+    except OSError:
+        pass
 
 
 def restored_mirror_files(include_raw: bool, layer_files: tuple) -> tuple:

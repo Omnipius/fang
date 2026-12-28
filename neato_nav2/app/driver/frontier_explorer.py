@@ -117,16 +117,17 @@ class FrontierExplorer:
             self._thread.start()
             return True
 
-    def _signal_stop_driver(self):
-        for attr in ("rx_stop_ev", "goal_cancel_ev"):
+    def _signal_stop_driver(self, stop_rx: bool = True):
+        attrs = ("rx_stop_ev", "goal_cancel_ev") if stop_rx else ("goal_cancel_ev",)
+        for attr in attrs:
             set_attr_event(self.driver, attr)
         cal = getattr(self.driver, "_auto_calibrator", None)
         if cal is not None and hasattr(cal, "stop"):
             cal.stop()
 
-    def stop(self, timeout_s: float = 5.0):
+    def stop(self, timeout_s: float = 5.0, stop_rx: bool = True):
         self._stop_ev.set()
-        self._signal_stop_driver()
+        self._signal_stop_driver(stop_rx=stop_rx)
         stop_wheels_quiet(self.driver)
         with self._lock:
             th = self._thread
