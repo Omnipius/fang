@@ -414,18 +414,25 @@ def _json_with_status(res):
     return web.json_response(res, status=status)
 
 
+async def _run_clean_bg(fn, *args):
+    try:
+        return _json_with_status(await run_bg(fn, *args))
+    except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
+        return web.json_response({"success": False, "message": str(exc)}, status=_zone_exc_status(exc))
+
+
 async def _h_clean_remap(mgr, mission, zone_ids, data: dict):
     lane_sp, err = _parse_remap_clean_opts(data)
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
-    return _json_with_status(await run_bg(_start_clean_in_remap, mgr, mission, zone_ids, data, lane_sp))
+    return await _run_clean_bg(_start_clean_in_remap, mgr, mission, zone_ids, data, lane_sp)
 
 
 async def _h_clean_normal(mission, zone_ids, data: dict):
     flags, ferr = _parse_bool_fields(data, (("vacuum", True), ("brush", True), ("dock_after", True)))
     if ferr is not None:
         return web.json_response({"success": False, "message": ferr}, status=400)
-    return _json_with_status(await run_bg(mission.start, zone_ids, flags["vacuum"], flags["brush"], flags["dock_after"]))
+    return await _run_clean_bg(mission.start, zone_ids, flags["vacuum"], flags["brush"], flags["dock_after"])
 
 
 async def _h_clean(mgr, mission, request):

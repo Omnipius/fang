@@ -194,7 +194,7 @@ def _create_floor_locked(mgr, name: str, floor_id: str) -> tuple:
         return {"error": msg}, (409 if "exists" in msg.lower() else 400)
     except (RuntimeError, OSError) as exc:
         return {"error": str(exc)}, _floor_err_status(exc)
-    _refresh_mqtt(mgr)
+    _refresh_mqtt_quiet(mgr)
     return {"success": True, "floor": entry}, 201
 
 
@@ -203,7 +203,7 @@ def _rename_floor_locked(mgr, floor_id: str, name: str) -> tuple:
         entry = rename_floor(floor_id, name)
     except (KeyError, ValueError, RuntimeError, OSError) as exc:
         return {"error": str(exc)}, _floor_err_status(exc)
-    _refresh_mqtt(mgr)
+    _refresh_mqtt_quiet(mgr)
     return {"success": True, "floor": entry}, 200
 
 
@@ -213,7 +213,7 @@ def _delete_floor_locked(mgr, floor_id: str) -> tuple:
     except (KeyError, ValueError, RuntimeError, OSError) as exc:
         status = 409 if isinstance(exc, ValueError) else _floor_err_status(exc)
         return {"error": str(exc)}, status
-    _refresh_mqtt(mgr)
+    _refresh_mqtt_quiet(mgr)
     return {"success": True, **res}, 200
 
 

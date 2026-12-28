@@ -391,6 +391,9 @@ inline bool queue_aux(const std::string &cmd) {
   return true;
 }
 
+inline std::string ascii_lower_str(const std::string &s);
+inline bool istarts_with_word(const std::string &cmd, const char *verb_lower);
+inline void emit_frame(const std::string &msg);
 inline std::string strip_setmotor_tokens(const std::string &cmd, uint8_t drop_clean_mask, bool drop_wheels);
 
 inline uint8_t aux_clean_drop_mask(const char *needle, const char *exclude) {

@@ -46,6 +46,11 @@ class SafetyAndPersistenceContractTests(unittest.TestCase):
         self.assertIn("!in_uart_rx_body && wait_state != WAIT_NONE", stop_fn)
         self.assertIn("UartRxBodyGuard _rx_guard;", t20)
         self.assertIn("bool seen_drop_key = false;", t20)
+        self.assertIn("inline std::string ascii_lower_str(const std::string &s);", t10)
+        self.assertIn("inline bool istarts_with_word(const std::string &cmd, const char *verb_lower);", t10)
+        self.assertIn("inline void emit_frame(const std::string &msg);", t10)
+        self.assertIn("if (seen_drop_key && !raw_drop)", t20)
+        self.assertIn("if (retract_hold_until_ms != 0 && ms_before(now_ms, retract_hold_until_ms)) return false;", t20)
         self.assertIn("if (bmask & 48) return false;", t20)
         self.assertIn("parse_passive_digital_sensors", t20)
         self.assertIn("if (raw_vext >= 0.0f || raw_ext >= 0) auto_power_polled = true;", t20)
@@ -304,18 +309,21 @@ class SafetyAndPersistenceContractTests(unittest.TestCase):
 
     def test_json_bg_map_helpers_and_calib_apply_http_statuses(self):
         import asyncio
+        def _boom(exc): raise exc
         async def _run():
-            r409 = await routes_control_helpers.json_bg(lambda: (_ for _ in ()).throw(RuntimeError("corrupt")))
-            r500 = await routes_control_helpers.json_bg(lambda: (_ for _ in ()).throw(OSError("ro")))
+            r409 = await routes_control_helpers.json_bg(_boom, RuntimeError("corrupt"))
+            r500 = await routes_control_helpers.json_bg(_boom, OSError("ro"))
             self.assertEqual((r409.status, r500.status), (409, 500))
             async def _bg(fn, *a): return fn(*a)
-            m409 = await routes_map_helpers.map_json_call(_bg, lambda: (_ for _ in ()).throw(RuntimeError("corrupt")))
-            p500 = await routes_map_helpers.map_png_call(_bg, lambda: (_ for _ in ()).throw(OSError("io")))
+            m409 = await routes_map_helpers.map_json_call(_bg, _boom, RuntimeError("corrupt"))
+            p500 = await routes_map_helpers.map_png_call(_bg, _boom, OSError("io"))
             self.assertEqual((m409.status, p500.status), (409, 500))
             req = types.SimpleNamespace(app={"_rc_ctx": {"mgr": None, "mission": None, "calibrator": None}})
             with patch.object(routes_robots, "calib_apply_locked", side_effect=OSError("disk full")):
                 ca = await routes_control_helpers.h_calib_apply(req)
             self.assertEqual(ca.status, 500)
+            cz = await routes_zones._run_clean_bg(_boom, RuntimeError("floors corrupt"))
+            self.assertEqual(cz.status, 409)
         asyncio.run(_run())
 
 

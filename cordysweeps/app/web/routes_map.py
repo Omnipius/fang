@@ -457,9 +457,8 @@ async def _handle_map_start_req(request, mgr, mission):
     data, body_err = await _read_json_obj_strict(request)
     if body_err is not None:
         return web.json_response({"success": False, "message": body_err}, status=400)
-    res = await run_bg(_start_mapping_mode_sync, mgr, mission, data)
-    status = int(res.pop("_status", 200)) if isinstance(res, dict) else 200
-    return web.json_response(res, status=status)
+    from web.routes_map_helpers import map_json_call
+    return await map_json_call(run_bg, _start_mapping_mode_sync, mgr, mission, data)
 
 
 async def _handle_map_patch_cells_req(request, mgr, mission=None):
