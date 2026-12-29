@@ -73,7 +73,7 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         self.assertIn("ascii_lower_str(payload.substr(s, e - s))", p20)
         self.assertNotIn("if (!managed_mode) {\n      standalone_suppress_replies = 0;", p40)
         self.assertNotIn("if (is_standalone_injected_stop_ack(line))", p40)
-        self.assertEqual(p40.count("if (!managed_mode) flush_standalone_rejected_stops(uart, final_off_mask, has_wheel_cmd && !wheel_nz && !cliff_retr);"), 2)
+        self.assertEqual(p40.count("if (!managed_mode) flush_standalone_rejected_stops(uart, final_off_mask, has_wheel_ctrl && !wheel_nz && !wheel_act && !cliff_retr);"), 2)
         self.assertIn("lds_scan_front_box_sym", _read_part("00_header_and_types.h"))
         self.assertIn("lds_lat_offset_m / r", p20[p20.index("ingest_lds_scan_360"):])
         self.assertIn("float box_front = (motion_profile == PROFILE_EDGE && wall_sensor_side != 0) ? front_box_x : lds_scan_front_box_sym;", _read_part("35_motion_control.h"))

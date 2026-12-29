@@ -4416,10 +4416,30 @@ function applyFreshOpenedTuning(data, active, openWriteSeq) {
   applyOpenedTuning(merged, active);
   if (tuningLoaded) setModalStatus('tuning_status', lastTuningCommit.msg, false);
 }
+async function refreshRobotsForTuning() {
+  if (await loadRobots()) return true;
+  return !robotsLoadErr && await loadRobots();
+}
+function isStaleTuningResync(myEp, myFetch, rid) {
+  return myEp !== tuningModalEpoch || myFetch !== tuningFetchSeq || tuningRobotId !== rid;
+}
+function showClosedResyncToast(closedToast, ok) {
+  if (!closedToast) return;
+  showToast(ok ? closedToast : `${closedToast} Could not refresh robot list.`);
+}
+function finishResyncTarget(ok, rid, myEp) {
+  if (!ok) { applyOpenedTuning(null, currentRobotObj() || { id: rid }); return null; }
+  const active = currentRobotObj();
+  if (active?.id === rid) return fetchAndApplyTuning(active, myEp, false);
+  closeTuningModal();
+  showToast('Active robot changed; reopen tuning for the current robot.');
+  return null;
+}
 async function retryInvalidatedTuningOpen(active, myEp, myFetch, allowRetry) {
   if (!allowRetry) { applyOpenedTuning(null, active); return; }
-  await loadRobots();
+  const ok = await refreshRobotsForTuning();
   if (myEp !== tuningModalEpoch || myFetch !== tuningFetchSeq) return;
+  if (!ok) { applyOpenedTuning(null, active); return; }
   const cur = currentRobotObj();
   if (cur?.id === active.id) { await fetchAndApplyTuning(cur, myEp, false); return; }
   closeTuningModal();
@@ -4435,15 +4455,13 @@ async function fetchAndApplyTuning(active, myEp, allowRetry = true) {
   }
   applyFreshOpenedTuning(data, active, openWriteSeq);
 }
-async function resyncInvalidatedTuning(rid) {
-  const myEp = tuningModalEpoch;
+async function resyncInvalidatedTuning(rid, closedToast = '') {
+  const myEp = tuningModalEpoch, myFetch = ++tuningFetchSeq;
   clearPlanOverlaysForRobot(rid);
-  await loadRobots();
-  if (!tuningModalOpen() || myEp !== tuningModalEpoch || tuningRobotId !== rid) return;
-  const active = currentRobotObj();
-  if (active?.id === rid) { await fetchAndApplyTuning(active, myEp, false); return; }
-  closeTuningModal();
-  showToast('Active robot changed; reopen tuning for the current robot.');
+  const ok = await refreshRobotsForTuning();
+  if (!tuningModalOpen()) { showClosedResyncToast(closedToast, ok); return; }
+  if (isStaleTuningResync(myEp, myFetch, rid)) return;
+  await finishResyncTarget(ok, rid, myEp);
 }
 async function openTuningModal() {
   closeMenus();
@@ -4541,7 +4559,7 @@ function needsTuningResync(rid, startCommitEpoch, res) {
 async function finishTuningFullRes(res, myEp, okMsg, failMsg, rid, startCommitEpoch = tuningCommitEpoch) {
   const fresh = isTuningFresh(myEp);
   if (!res || res.success === false) { reportTuningFail(res, fresh, failMsg); return; }
-  if (needsTuningResync(rid, startCommitEpoch, res)) { await resyncInvalidatedTuning(rid); return; }
+  if (needsTuningResync(rid, startCommitEpoch, res)) { await resyncInvalidatedTuning(rid, okMsg); return; }
   recordTuningCommit(rid, res.tuning, okMsg);
   clearPlanOverlaysForRobot(rid);
   if (fresh) {
@@ -4573,9 +4591,9 @@ function applySingleTuningReset(key, tuning) {
 async function finishSingleTuningRes(res, myEp, key, rid, startCommitEpoch = tuningCommitEpoch) {
   const fresh = isTuningFresh(myEp);
   if (!res || res.success === false) { reportTuningFail(res, fresh, 'Failed to reset value.'); return; }
-  if (needsTuningResync(rid, startCommitEpoch, res)) { await resyncInvalidatedTuning(rid); return; }
   const spec = (robotsData.tuning_schema || []).find((s) => s.key === key);
   const okMsg = `Restored default for ${spec?.label || key}.`;
+  if (needsTuningResync(rid, startCommitEpoch, res)) { await resyncInvalidatedTuning(rid, okMsg); return; }
   recordTuningCommit(rid, res.tuning, okMsg);
   clearPlanOverlaysForRobot(rid);
   if (fresh) applySingleTuningReset(key, res.tuning);

@@ -130,6 +130,14 @@ class RobotBackendAndEnvDefaultsTests(unittest.TestCase):
             rp.apply_preset_kinematics("neato_d8_d10", data_dir=tmp)
             rp.apply_preset_kinematics("custom", data_dir=tmp)
             self.assertEqual(rp.get_active_robot(data_dir=tmp)["robot_backend"], "ros2_cmd_vel")
+            with patch.dict(os.environ, {"NEATO_ROBOT_BACKEND": "ros2_cmd_vel"}, clear=False):
+                rp.apply_preset_kinematics("neato_d8_d10", data_dir=tmp)
+                rp.apply_preset_kinematics("neato_d3_d7", data_dir=tmp)
+                self.assertEqual(rp.get_active_robot(data_dir=tmp)["robot_backend"], "esp32_bridge")
+                rp.apply_preset_kinematics("neato_d8_d10", data_dir=tmp)
+                aid = rp.get_active_robot(data_dir=tmp)["id"]
+                self.assertEqual(rp.update_robot(aid, {"model": "neato_d3_d7"}, data_dir=tmp)["robot_backend"], "esp32_bridge")
+                self.assertEqual(rp.update_robot(aid, {"model": "generic_round", "robot_backend": "ros2_cmd_vel"}, data_dir=tmp)["robot_backend"], "ros2_cmd_vel")
             rpath = os.path.join(tmp, "robots.json")
             with open(rpath, "r", encoding="utf-8") as f:
                 raw = json.load(f)

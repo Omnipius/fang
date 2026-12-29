@@ -510,6 +510,21 @@ inline bool has_any_wheel_cmd(const std::string &cmd) {
   return false;
 }
 
+inline bool has_wheel_power_cmd(const std::string &cmd) {
+  size_t pos = 0;
+  std::string tok;
+  while (next_ws_token(cmd, pos, tok)) {
+    std::string low = ascii_lower_str(tok);
+    if (low == "lwheelenable" || low == "rwheelenable" ||
+        low == "lwheeldisable" || low == "rwheeldisable") return true;
+  }
+  return false;
+}
+
+inline bool is_any_wheel_setmotor(const std::string &cmd) {
+  return istarts_with_word(cmd, "setmotor") && (has_any_wheel_cmd(cmd) || has_wheel_power_cmd(cmd));
+}
+
 inline bool peek_int_token(const std::string &cmd, size_t &pos, long &out_val) {
   size_t saved = pos;
   std::string val;
@@ -568,6 +583,10 @@ inline std::string strip_setmotor_tokens(const std::string &cmd, uint8_t drop_cl
       peek_int_token(cmd, pos, v);
       continue;
     }
+    if (drop_wheels && (low == "lwheelenable" || low == "rwheelenable" ||
+                        low == "lwheeldisable" || low == "rwheeldisable")) {
+      continue;
+    }
     out.push_back(' ');
     out.append(tok);
     kept_any = true;
@@ -595,13 +614,15 @@ inline void clear_wheels_after_stop() {
   }
 }
 
+inline bool aux_has_wheel_activate(const std::string &cmd);
+
 inline void apply_aux_dequeued_wheel_state(const std::string &cmd, uint32_t now_ms) {
-  if (!istarts_with_word(cmd, "setmotor") || !has_any_wheel_cmd(cmd)) return;
+  if (!is_any_wheel_setmotor(cmd)) return;
   if (is_nonzero_wheel_cmd(cmd)) {
     wheels_moving = true;
     motors_active = true;
     last_motion_ms = now_ms;
-  } else {
+  } else if (!aux_has_wheel_activate(cmd)) {
     clear_wheels_after_stop();
   }
 }
@@ -788,7 +809,7 @@ inline void clear_aux_wheel_cmds() {
   int idx = aux_head;
   while (idx != aux_tail) {
     const std::string &c = aux_queue[idx];
-    if (istarts_with_word(c, "setmotor") && has_any_wheel_cmd(c)) {
+    if (is_any_wheel_setmotor(c)) {
       std::string rem = strip_setmotor_tokens(c, 0, true);
       if (!rem.empty()) kept[n++] = rem;
     } else {
@@ -801,6 +822,56 @@ inline void clear_aux_wheel_cmds() {
   for (int i = 0; i < n; ++i) {
     aux_queue[i] = kept[i];
   }
+}
+
+inline void drop_queued_wheel_activates() {
+  std::string kept[AUX_CAP];
+  std::string dropped[AUX_CAP];
+  int n = 0, dn = 0;
+  int idx = aux_head;
+  while (idx != aux_tail) {
+    const std::string &c = aux_queue[idx];
+    if (aux_has_wheel_activate(c)) dropped[dn++] = c;
+    else kept[n++] = c;
+    idx = (idx + 1) % AUX_CAP;
+  }
+  aux_head = 0;
+  aux_tail = n;
+  for (int i = 0; i < n; ++i) aux_queue[i] = kept[i];
+  for (int i = 0; i < dn; ++i) clear_interlocked_cmd_state(dropped[i]);
+}
+
+inline void fail_closed_analog_refresh() {
+  analog_refresh_pending = false;
+  analog_refresh_until_ms = 0;
+  drop_queued_wheel_activates();
+  if (ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK) {
+    ctrl_mode = MODE_IDLE;
+    v_cmd = 0.0f;
+    w_cmd = 0.0f;
+    emit_frame("#E MOTOR_INTERLOCK wheels\x1A");
+  }
+}
+
+inline void evict_rear_clear_recovery_aux() {
+  std::string target = rear_clear_recovery_cmd;
+  rear_clear_until_ms = 0;
+  rear_clear_recovery_cmd.clear();
+  if (target.empty()) return;
+  std::string kept[AUX_CAP];
+  std::string dropped[AUX_CAP];
+  int n = 0, dn = 0;
+  int idx = aux_head;
+  while (idx != aux_tail) {
+    const std::string &c = aux_queue[idx];
+    if (c == target) dropped[dn++] = c;
+    else kept[n++] = c;
+    idx = (idx + 1) % AUX_CAP;
+  }
+  aux_head = 0;
+  aux_tail = n;
+  for (int i = 0; i < n; ++i) aux_queue[i] = kept[i];
+  for (int i = 0; i < dn; ++i) clear_interlocked_cmd_state(dropped[i]);
 }
 
 inline bool tcp_tx_failed = false;

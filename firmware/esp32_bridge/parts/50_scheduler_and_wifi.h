@@ -1,17 +1,27 @@
 inline bool pop_first_non_activating_aux(std::string &out_cmd) {
+  bool wheel_held = false;
+  uint8_t clean_held = 0;
   int idx = aux_head;
   while (idx != aux_tail) {
-    if (aux_cmd_interlock_tag(aux_queue[idx]) == nullptr) {
-      out_cmd = aux_queue[idx];
-      int cur = idx;
-      int next_i = (cur + 1) % AUX_CAP;
-      while (next_i != aux_tail) {
-        aux_queue[cur] = aux_queue[next_i];
-        cur = next_i;
-        next_i = (cur + 1) % AUX_CAP;
+    const std::string &c = aux_queue[idx];
+    if (aux_cmd_interlock_tag(c) == nullptr) {
+      bool wheel_conflict = wheel_held && is_any_wheel_setmotor(c);
+      bool clean_conflict = (raw_clean_off_mask_of(c) & clean_held) != 0;
+      if (!wheel_conflict && !clean_conflict) {
+        out_cmd = c;
+        int cur = idx;
+        int next_i = (cur + 1) % AUX_CAP;
+        while (next_i != aux_tail) {
+          aux_queue[cur] = aux_queue[next_i];
+          cur = next_i;
+          next_i = (cur + 1) % AUX_CAP;
+        }
+        aux_tail = (aux_tail - 1 + AUX_CAP) % AUX_CAP;
+        return true;
       }
-      aux_tail = (aux_tail - 1 + AUX_CAP) % AUX_CAP;
-      return true;
+    } else {
+      if (aux_has_wheel_activate(c)) wheel_held = true;
+      clean_held |= aux_clean_activate_mask(c);
     }
     idx = (idx + 1) % AUX_CAP;
   }
@@ -19,6 +29,10 @@ inline bool pop_first_non_activating_aux(std::string &out_cmd) {
 }
 
 inline bool drain_aux_if_safe(esphome::uart::UARTComponent *uart, uint32_t now_ms) {
+  if (!rear_clear_recovery_cmd.empty() &&
+      (rear_clear_until_ms == 0 || !ms_before(now_ms, rear_clear_until_ms))) {
+    evict_rear_clear_recovery_aux();
+  }
   if (aux_head == aux_tail) return false;
   std::string cmd;
   const std::string &peek_cmd = aux_queue[aux_head];
@@ -32,19 +46,6 @@ inline bool drain_aux_if_safe(esphome::uart::UARTComponent *uart, uint32_t now_m
       wait_sent_ms = now_ms;
       return true;
     }
-    bool expired_drop_recovery =
-        (strcmp(tag, "wheels") == 0 && !rear_clear_recovery_cmd.empty() &&
-         peek_cmd == rear_clear_recovery_cmd &&
-         (rear_clear_until_ms == 0 || !ms_before(now_ms, rear_clear_until_ms)));
-    if (expired_drop_recovery) {
-      cmd = aux_queue[aux_head];
-      aux_head = (aux_head + 1) % AUX_CAP;
-      clear_interlocked_cmd_state(cmd);
-      return true;
-    }
-    if (rear_clear_until_ms == 0 || !ms_before(now_ms, rear_clear_until_ms)) {
-      rear_clear_recovery_cmd.clear();
-    }
     bool bump_blocks_recovery =
         (last_bump_mask != 0 && (drop_clear_is_fwd || (last_bump_mask & 48) != 0));
     bool is_single_drop_recovery =
@@ -53,7 +54,7 @@ inline bool drain_aux_if_safe(esphome::uart::UARTComponent *uart, uint32_t now_m
          rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms) &&
          !wheel_drops && !is_docked_power() && !cliff_hold_active(now_ms) &&
          !bump_blocks_recovery);
-    if (strcmp(tag, "wheels") == 0 && cap_analog &&
+    if (aux_has_wheel_activate(peek_cmd) && cap_analog &&
         (analog_refresh_pending || (is_single_drop_recovery && drop_clear_is_fwd && last_analog_ms == 0))) {
       if (!pop_first_non_activating_aux(cmd)) return false;
       apply_aux_dequeued_wheel_state(cmd, now_ms);
@@ -83,8 +84,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   if (!auto_mode || client_fd < 0) return;
   uint32_t now_ms = esphome::millis();
   if (analog_refresh_pending && analog_refresh_until_ms != 0 && ms_reached(now_ms, analog_refresh_until_ms)) {
-    analog_refresh_pending = false;
-    analog_refresh_until_ms = 0;
+    fail_closed_analog_refresh();
   }
 
   if (uart_dead) {

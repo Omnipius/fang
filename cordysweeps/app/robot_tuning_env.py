@@ -154,7 +154,7 @@ def sync_backend_on_model_change(r: dict, prev_model: str, new_model: str, paylo
     if new_model == "neato_d8_d10":
         r["robot_backend"] = "ros2_cmd_vel"
     elif prev_model == "neato_d8_d10":
-        r["robot_backend"] = normalize_robot_backend(None, new_model)
+        r["robot_backend"] = "esp32_bridge"
 
 
 def active_robot_backend(data_dir: str = None, environ=None) -> str:

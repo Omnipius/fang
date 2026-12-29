@@ -4787,4 +4787,48 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   vm.runInContext('lastTuningCommit = null;', ivCtx.sandbox);
   await ivCtx.sandbox.finishTuningFullRes({ success: true }, vm.runInContext('tuningModalEpoch', ivCtx.sandbox), 'Tuning saved.', 'Fail', 'bot_a');
   assert.equal(vm.runInContext('lastTuningCommit', ivCtx.sandbox), null);
+  // resyncInvalidatedTuning captures tuningFetchSeq across await loadRobots() so newer open GET wins
+  let holdResyncRobots;
+  const raceGets = [];
+  const rcCtx = loadAppSandbox((url) => {
+    if (url === 'api/robots') return new Promise((r) => { holdResyncRobots = () => r({ ok: true, json: async () => ({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d3_d7', tuning: { max_linear_vel: 0.2 } }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', group: 'driving', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }) }); });
+    if (url.endsWith('/tuning')) return new Promise((r) => { raceGets.push(r); });
+    return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
+  });
+  rcCtx.getEl('tuning_modal').open = true;
+  vm.runInContext(`tuningRobotId = 'bot_a'; tuningModalEpoch = 1;`, rcCtx.sandbox);
+  const rcResync = rcCtx.sandbox.resyncInvalidatedTuning('bot_a');
+  await new Promise((r) => setImmediate(r));
+  const rcNewer = rcCtx.sandbox.fetchAndApplyTuning({ id: 'bot_a', name: 'A', model: 'neato_d3_d7' }, 1, false);
+  await new Promise((r) => setImmediate(r));
+  raceGets[0]({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.31 }, model_defaults: { max_linear_vel: 0.2 } }) });
+  await rcNewer;
+  holdResyncRobots();
+  await rcResync;
+  assert.equal(raceGets.length, 1);
+  // retryInvalidatedTuningOpen and resyncInvalidatedTuning fail closed on robots load error
+  let failTuningRobots = false;
+  const flCtx = loadAppSandbox((url) => {
+    if (url === 'api/robots') return failTuningRobots ? Promise.resolve({ ok: false, status: 500, json: async () => ({ error: 'boom' }) }) : Promise.resolve({ ok: true, json: async () => ({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d3_d7', tuning: { max_linear_vel: 0.2 } }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', group: 'driving', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }) });
+    if (url.endsWith('/tuning')) return Promise.resolve({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.2 }, model_defaults: { max_linear_vel: 0.2 } }) });
+    return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
+  });
+  await flCtx.sandbox.openTuningModal();
+  failTuningRobots = true;
+  await flCtx.sandbox.retryInvalidatedTuningOpen({ id: 'bot_a' }, vm.runInContext('tuningModalEpoch', flCtx.sandbox), vm.runInContext('tuningFetchSeq', flCtx.sandbox), true);
+  assert.equal(vm.runInContext('tuningLoaded', flCtx.sandbox), false);
+  assert.match(flCtx.getEl('tuning_status').innerText, /Failed to load tuning/);
+  vm.runInContext('tuningLoaded = true;', flCtx.sandbox);
+  await flCtx.sandbox.resyncInvalidatedTuning('bot_a');
+  assert.equal(vm.runInContext('tuningLoaded', flCtx.sandbox), false);
+  // finishTuningFullRes and finishSingleTuningRes show toast when needsTuningResync triggers with modal closed
+  failTuningRobots = false;
+  flCtx.sandbox.closeTuningModal();
+  flCtx.getEl('toast_txt').innerText = '';
+  await flCtx.sandbox.finishTuningFullRes({ success: true }, 0, 'Tuning saved.', 'Fail', 'bot_a');
+  assert.equal(flCtx.getEl('toast_txt').innerText, 'Tuning saved.');
+  failTuningRobots = true;
+  flCtx.getEl('toast_txt').innerText = '';
+  await flCtx.sandbox.finishSingleTuningRes({ success: true }, 0, 'max_linear_vel', 'bot_a');
+  assert.match(flCtx.getEl('toast_txt').innerText, /Restored default for Max Drive Speed\. Could not refresh robot list\./);
 });

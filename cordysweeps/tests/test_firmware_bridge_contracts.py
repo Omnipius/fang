@@ -253,7 +253,7 @@ HEADER_CONTRACTS = {
 }
 
 COUNT_CONTRACTS = (
-    ('10_lds_tap_and_transport.h', 'rear_clear_until_ms = 0;', 5, True),
+    ('10_lds_tap_and_transport.h', 'rear_clear_until_ms = 0;', 6, True),
     ('40_tcp_protocol.h', 'rear_clear_until_ms = 0;', 7, False),
     ('40_tcp_protocol.h', 'clear_aux_wheel_cmds();', 8, False),
     ('20_uart_and_sensors.h', 'dock_seat_stage = 0;', 4, False),

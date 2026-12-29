@@ -244,14 +244,14 @@ class BridgeSafetyAndExplorerStopTests(unittest.TestCase):
         for needle in (
             "inline void reset_auto_motion_for_raw_wheels()",
             "if (needs_safe_stop(false, false)) send_safe_stop(uart);",
-            "if (wheel_nz && aux_free_slots() < 1) {",
+            "if (wheel_act && aux_free_slots() < 1) {",
             "if (client_fd < 0) break;",
             "if (uart && tcp_tx_failed) {",
         ):
             self.assertIn(needle, bundle)
         sm_blk = bundle[bundle.index('} else if (istarts_with_word(line, "setmotor"))'):bundle.index("if (auto_mode || passive_mode) {\n    if (!queue_aux(line))")]
         managed_blk = sm_blk[sm_blk.index("if (managed_mode) {"):]
-        self.assertLess(managed_blk.index("if (wheel_nz && aux_free_slots() < 1)"), managed_blk.index("reset_auto_motion_for_raw_wheels();"))
+        self.assertLess(managed_blk.index("if (wheel_act && aux_free_slots() < 1)"), managed_blk.index("reset_auto_motion_for_raw_wheels();"))
         rx_blk = bundle[bundle.index("inline void on_uart_rx("):bundle.index("// Legacy 1-arg wrapper")]
         self.assertEqual(rx_blk.count("flush_tx(uart);"), 2)
         self.assertNotIn("flush_tx();", rx_blk)

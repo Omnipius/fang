@@ -331,12 +331,10 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
     return;
   }
   if (rear_clear_until_ms != 0 && ms_reached(now_ms, rear_clear_until_ms)) {
-    rear_clear_until_ms = 0;
-    rear_clear_recovery_cmd.clear();
+    evict_rear_clear_recovery_aux();
   }
   if (analog_refresh_pending && analog_refresh_until_ms != 0 && ms_reached(now_ms, analog_refresh_until_ms)) {
-    analog_refresh_pending = false;
-    analog_refresh_until_ms = 0;
+    fail_closed_analog_refresh();
   }
 
   if (raw_drop) {
@@ -656,7 +654,7 @@ inline void maybe_stop_clean_motors_on_pwr() {
 }
 
 inline bool handle_cliff_sensor(esphome::uart::UARTComponent *uart, char side_ch, float dm, uint32_t now_ms) {
-  bool active_drive = (ctrl_mode != MODE_IDLE) || wheels_moving || (rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms));
+  bool active_drive = (ctrl_mode != MODE_IDLE) || wheels_moving || aux_queue_has_wheel_activate() || (rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms));
   if (!auto_mode || ctrl_mode == MODE_DOCK_BACK || !active_drive || dm <= cliff_thresh_mm) return false;
   if (ctrl_mode == MODE_IDLE && cliff_retract_hold_until_ms != 0 && ms_before(now_ms, cliff_retract_hold_until_ms)) return false;
   uint32_t lds_age_lim = lds_fresh_window_ms();
