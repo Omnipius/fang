@@ -148,12 +148,21 @@ class BumperTapActionsMixin:
         if active and self.motion_profile == "edge":
             self._edge_hold_next_m = hold_m
 
+    def _recovery_aborted(self) -> bool:
+        ce = getattr(self, "goal_cancel_ev", None)
+        return (not getattr(self, "engaged", True)) or bool(getattr(self, "wheel_drops", False)) or bool(ce is not None and ce.is_set())
+
+    def _wait_raw_backup(self, back_m: float) -> bool:
+        self.move_done_ev.clear()
+        self.stalled_ev.clear()
+        self._send_move_m(back_m, 0.06)
+        return self._wait_motion_ev(self.move_done_ev, 3.5) not in ("cancelled", "fault") and not self._recovery_aborted()
+
     def _back_and_rotate(self, back_m: float, do_backup: bool, dyaw: float, rot_timeout: float = 4.5):
-        if do_backup:
-            self.move_done_ev.clear()
-            self.stalled_ev.clear()
-            self._send_move_m(back_m, 0.06)
-            self._wait_motion_ev(self.move_done_ev, 3.5)
+        if self._recovery_aborted():
+            return
+        if do_backup and not self._wait_raw_backup(back_m):
+            return
         self.rotate_done_ev.clear()
         self.stalled_ev.clear()
         self._send_line(f"#ROTATE_REL {dyaw:.4f}")
@@ -216,12 +225,16 @@ class BumperTapActionsMixin:
             return self._clean_wall_stop_reached(ctx)
         return self.motion_profile == "edge" and edge_wall_stop_ok(ctx)
 
-    def _send_back_wait(self, dist_m: float, timeout_s: float = 3.5):
+    def _send_back_wait(self, dist_m: float, timeout_s: float = 3.5) -> bool:
+        if self._recovery_aborted():
+            return False
         if dist_m >= 0.010:
             self.move_done_ev.clear()
             self.stalled_ev.clear()
             self._send_move_m(-dist_m, 0.06)
-            self._wait_motion_ev(self.move_done_ev, timeout_s)
+            res = self._wait_motion_ev(self.move_done_ev, timeout_s)
+            return res not in ("cancelled", "fault") and not self._recovery_aborted()
+        return True
 
     def _exec_turret_action(self, ctx: dict) -> tuple:
         bmask, consec = ctx["bmask"], ctx["consec"]
@@ -286,8 +299,10 @@ class BumperTapActionsMixin:
 
     def _hazard_single_step(self, max_back: float):
         b_dist = min(0.16, max_back)
-        if b_dist >= 0.02:
-            self._send_back_wait(b_dist, 4.0)
+        if b_dist >= 0.02 and not self._send_back_wait(b_dist, 4.0):
+            return
+        if self._recovery_aborted():
+            return
         turn_sign = hazard_turn_sign(self, self.last_ranges)
         self.rotate_done_ev.clear()
         self.stalled_ev.clear()
@@ -319,7 +334,7 @@ class BumperTapActionsMixin:
         return self._dispatch_non_grazing(ctx, is_turret, is_headon)
 
     def _rotate_away_front_bump(self, bmask: int):
-        if (bmask & 6) not in (2, 4):
+        if (bmask & 6) not in (2, 4) or self._recovery_aborted():
             return
         self.rotate_done_ev.clear()
         self.stalled_ev.clear()

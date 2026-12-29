@@ -366,7 +366,7 @@ def is_non_default_active_robot(data_dir: str = None) -> bool:
         from robot_profiles import list_robots
         return _multi_robot_non_default(list_robots(data_dir))
     except Exception:
-        return False
+        return True
 
 
 def require_model_id(model, presets: dict) -> str:

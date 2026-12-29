@@ -382,8 +382,14 @@ class BumperSensorsMixin:
             return "D-corner tight before escape rotation -> pulling forward 90mm first", "#MOVE 90 70"
         return None, None
 
+    def _wait_escape_ev(self, ev, timeout_s: float) -> bool:
+        if hasattr(self, "_wait_motion_ev"):
+            return self._wait_motion_ev(ev, timeout_s) not in ("cancelled", "fault") and self._escape_ready()
+        ev.wait(timeout=timeout_s)
+        return self._escape_ready()
+
     def _make_turn_room(self, sector_min: dict, bumped_front: bool, recent_rear: bool):
-        if not self._front_corner_tight(None):
+        if not self._escape_ready() or not self._front_corner_tight(None):
             return
         msg, cmd = self._pick_turn_room_cmd(sector_min, bumped_front, recent_rear)
         if cmd is None:
@@ -391,8 +397,8 @@ class BumperSensorsMixin:
         self.get_logger().info(msg)
         self.move_done_ev.clear()
         self._send_line(cmd)
-        self.move_done_ev.wait(timeout=4.0)
-        self._wait_fresh_scan(timeout=2.0)
+        if self._wait_escape_ev(self.move_done_ev, 4.0):
+            self._wait_fresh_scan(timeout=2.0)
 
     @staticmethod
     def _escape_back_blocked(prefer_back: bool, recent_rear: bool, rear_min: float, min_rear: float = 0.30) -> bool:
@@ -404,11 +410,14 @@ class BumperSensorsMixin:
         return (not tight_profile) or bumped_front or sector_min.get(0, 0.0) < self._turret_front_m() + 0.035
 
     def _drive_escape_move(self, cmd: str, timeout_s: float, scan_timeout_s: float):
+        if not self._escape_ready():
+            return
         self.move_done_ev.clear()
         self._send_line(cmd)
-        self.move_done_ev.wait(timeout=timeout_s)
+        ok = self._wait_escape_ev(self.move_done_ev, timeout_s)
         self.last_bump_event_mask = 0
-        self._wait_fresh_scan(timeout=scan_timeout_s)
+        if ok:
+            self._wait_fresh_scan(timeout=scan_timeout_s)
 
     def _escape_drive_params(self, best_sec: int, sector_min: dict) -> tuple:
         wide = sector_min[best_sec] >= self._turret_front_m() + 0.095
@@ -426,8 +435,7 @@ class BumperSensorsMixin:
             return False
         self.rotate_done_ev.clear()
         self._send_line(f"#ROTATE_REL {rel:.4f}")
-        self.rotate_done_ev.wait(timeout=5.0)
-        return True
+        return self._wait_escape_ev(self.rotate_done_ev, 5.0)
 
     def _escape_turn_allowed(self, rel: float, sector_min: dict, bumped_front: bool, recent_rear: bool) -> bool:
         if abs(rel) > 0.15 and not self._rotate_for_escape(rel, sector_min, bumped_front, recent_rear):
@@ -447,8 +455,12 @@ class BumperSensorsMixin:
         self._drive_escape_move(f"#MOVE {move_mm} {move_spd}", 5.5, 2.5)
         return True
 
+    def _goal_cancelled(self) -> bool:
+        ce = getattr(self, "goal_cancel_ev", None)
+        return bool(ce is not None and ce.is_set())
+
     def _escape_ready(self) -> bool:
-        return bool(self.engaged and self.auto_mode and self.sock and not self.wheel_drops)
+        return bool(self.engaged and self.auto_mode and self.sock and not self.wheel_drops and not self._goal_cancelled())
 
     def _escape_open_space(self, prefer_back: bool = True) -> bool:
         """Scan 8 LIDAR sectors and drive toward the clearest direction."""

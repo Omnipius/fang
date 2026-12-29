@@ -856,11 +856,14 @@ inline void fail_closed_analog_refresh() {
   bool emitted_wheels = drop_queued_wheel_activates();
   bool had_motion = (ctrl_mode != MODE_IDLE) || wheels_moving;
   if (had_motion) {
-    if (wheels_moving) pending_stop_wheels = true;
     ctrl_mode = MODE_IDLE;
     v_cmd = 0.0f;
     w_cmd = 0.0f;
-    clear_wheels_after_stop();
+    if (wheels_moving) {
+      pending_stop_wheels = true;
+    } else {
+      clear_wheels_after_stop();
+    }
     if (!emitted_wheels) emit_frame("#E MOTOR_INTERLOCK wheels\x1A");
   }
 }

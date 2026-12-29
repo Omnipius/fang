@@ -208,9 +208,9 @@ class MappingManagerMixin:
         return {"success": False, "message": "Mapping stack exited during startup"}
 
     def _mapping_start_blocked(self):
-        from web.standby_helpers import _is_ros2_cmd_vel_backend
-        if _is_ros2_cmd_vel_backend():
-            return {"success": False, "message": "Mapping is not supported on ros2_cmd_vel backend", "_status": 409}
+        from web.standby_helpers import backend_op_blocked_err
+        if (bk := backend_op_blocked_err("Mapping")) is not None:
+            return bk
         if self.is_running():
             self.stop_stack()
         return None
@@ -264,9 +264,9 @@ class MappingManagerMixin:
         return compile_keepout_before_launch(self)
 
     def _remap_start_blocked(self):
-        from web.standby_helpers import _is_ros2_cmd_vel_backend
-        if _is_ros2_cmd_vel_backend():
-            return {"success": False, "message": "Mapping is not supported on ros2_cmd_vel backend", "_status": 409}
+        from web.standby_helpers import backend_op_blocked_err
+        if (bk := backend_op_blocked_err("Mapping")) is not None:
+            return bk
         ko_err = self._compile_remap_keepout()
         if ko_err is not None:
             return ko_err

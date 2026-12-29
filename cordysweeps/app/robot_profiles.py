@@ -233,9 +233,8 @@ def list_robots(data_dir: str = None) -> dict:
 def get_active_robot(data_dir: str = None, environ=None) -> dict:
     with _ROBOTS_LOCK: return _normalized_robot_snap(_active_robot_entry(_load_or_seed_locked(data_dir)[1]), environ=environ)
 def active_robot_env(data_dir: str = None) -> dict:
-    """Return env var overrides for the active robot profile (empty if unavailable)."""
-    try: return build_robot_env(get_active_robot(data_dir)) if has_robots_file(data_dir) else {}
-    except Exception: return {}
+    """Return env var overrides for the active robot profile (empty if no robots.json)."""
+    return build_robot_env(get_active_robot(data_dir)) if has_robots_file(data_dir) else {}
 
 
 def active_plan_kwargs(kin: dict = None, lane_override=None, data_dir: str = None) -> dict:

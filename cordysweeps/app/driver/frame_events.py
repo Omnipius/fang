@@ -306,6 +306,7 @@ class FrameEventsMixin:
     def _handle_motor_cutoff_ev(self, ev: str) -> bool:
         if ev == "MOTOR_INTERLOCK wheels":
             self._rear_clear_until_ts = 0.0
+            self.dock_result = "MOTOR_INTERLOCK"
             self.last_error = f"Motor cutoff ({ev})"
             self._wake_motion_interlock()
             self.get_logger().warning(f"[MOTOR_CUTOFF] {ev} -> cleared rear clear window and woke motion waiters")

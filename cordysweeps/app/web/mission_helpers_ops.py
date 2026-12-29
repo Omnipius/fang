@@ -336,9 +336,9 @@ def _has_sup_token(os_mod) -> bool:
 
 def _should_poll_tcp(runner, os_mod) -> bool:
     from web.standby_helpers import _is_ros2_cmd_vel_backend
-    if _is_ros2_cmd_vel_backend():
-        return False
     mgr = getattr(runner, "mgr", None)
+    if _is_ros2_cmd_vel_backend(mgr):
+        return False
     if mgr is None or not _robot_host_port(mgr)[0]:
         return False
     return (not _has_sup_token(os_mod)) or (not _has_ha_fuel_target(mgr, os_mod))

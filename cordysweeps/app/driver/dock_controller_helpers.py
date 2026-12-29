@@ -209,3 +209,29 @@ def apply_telem_power_and_drops(node, wd: bool, ep: int, mode: int = 0, vx_s: fl
     streak = int(getattr(node, "_ext_pwr_on_streak", 0) or 0) + 1
     node._ext_pwr_on_streak = streak
     maybe_snap_docked_pose_on_ext_pwr(node, streak, mode, vx_s)
+
+
+def undock_move_aborted(drv) -> str:
+    cancel_ev = getattr(drv, "goal_cancel_ev", None)
+    if getattr(drv, "wheel_drops", False) or (cancel_ev is not None and cancel_ev.is_set()):
+        return f"Undock aborted: {getattr(drv, 'last_error', '') or 'safety interlock'}"
+    return ""
+
+
+def prepare_undock_wait(drv) -> None:
+    if (ce := getattr(drv, "goal_cancel_ev", None)) is not None:
+        ce.clear()
+    drv.move_done_ev.clear()
+
+
+def _undock_ext_pwr_still_on(drv) -> bool:
+    return drv.ext_pwr != 0 and not undock_move_aborted(drv)
+
+
+def wait_undock_ext_pwr_clear(drv, timeout_s: float = 4.5) -> str:
+    deadline = time.monotonic() + float(timeout_s)
+    while time.monotonic() < deadline and _undock_ext_pwr_still_on(drv):
+        time.sleep(0.20)
+    if (abort_msg := undock_move_aborted(drv)):
+        return abort_msg
+    return f"Undock failed: robot still on external power (ext_pwr={drv.ext_pwr}, vext={drv.vext_v:.2f}V)" if drv.ext_pwr != 0 else ""

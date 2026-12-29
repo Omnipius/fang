@@ -313,11 +313,16 @@ class DockControllerMixin:
     def _backup_miss_outcome(self, attempt_num: int, has_more: bool) -> str:
         return self._retry_after_dock_miss(attempt_num) if has_more else "retry"
 
+    def _dock_abort_reason(self) -> str:
+        if self.dock_result in ("WHEEL_DROP", "MOTOR_INTERLOCK", "WATCHDOG"):
+            return self.dock_result
+        return "WHEEL_DROP" if self.wheel_drops else ""
+
     def _eval_dock_backup_post_wait(self, attempt_num: int, has_more: bool) -> str:
         if self.dock_result == "DOCK_REAR_BUMP":
             return self._recover_dock_rear_bump(attempt_num, has_more)
-        if self.dock_result == "WHEEL_DROP" or self.wheel_drops:
-            self.get_logger().error(f"Dock attempt {attempt_num} hit WHEEL_DROP; aborting dock")
+        if (reason := self._dock_abort_reason()):
+            self.get_logger().error(f"Dock attempt {attempt_num} hit {reason}; aborting dock")
             return "fail"
         if not self._dock_contacts_made():
             return self._backup_miss_outcome(attempt_num, has_more)
@@ -328,7 +333,8 @@ class DockControllerMixin:
         if self._dock_no_motion_detected(odom_before):
             self.get_logger().warning("[DOCK_NO_MOTION] ESP32 unresponsive during dock backup -> aborting for reconnect")
             return "fail"
-        time.sleep(0.75)
+        if self.dock_result not in ("WHEEL_DROP", "MOTOR_INTERLOCK", "WATCHDOG"):
+            time.sleep(0.75)
         return self._eval_dock_backup_post_wait(attempt_num, has_more)
 
     def _recover_dock_rear_bump(self, attempt_num: int, has_more: bool) -> str:

@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Safety regression tests for wheel interlocks, undock verification, and recovery cancellation."""
+
+import threading
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+from ros_stubs import install_ros_stubs
+
+install_ros_stubs()
+
+from driver.bumper_sensors import BumperSensorsMixin
+from driver.bumper_tap_actions import BumperTapActionsMixin
+from driver.dock_controller import DockControllerMixin
+from driver.driver_services import DriverServicesMixin
+from driver.motion_primitives import MotionPrimitivesMixin
+from driver.path_events import PathEventsMixin
+
+
+def _make_base_driver():
+    ev_cancel = threading.Event()
+    ev_move = threading.Event()
+    ev_rot = threading.Event()
+    ev_dock = threading.Event()
+    ev_stall = threading.Event()
+    ev_snag = threading.Event()
+    ev_obs = threading.Event()
+    ev_bump = threading.Event()
+    ev_uart = threading.Event()
+    sent = []
+    return SimpleNamespace(
+        engaged=True,
+        auto_mode=True,
+        sock=object(),
+        wheel_drops=False,
+        ext_pwr=1,
+        vext_v=14.0,
+        odom_x=0.0,
+        odom_y=0.0,
+        odom_th=0.0,
+        last_error="Motor cutoff (MOTOR_INTERLOCK wheels)",
+        dock_result=None,
+        motion_profile="clean",
+        last_ranges=[1.0] * 360,
+        lds_min_range_m=0.16,
+        lds_max_range_m=5.05,
+        last_bump_event_mask=0,
+        _last_rear_collision_ts=0.0,
+        goal_cancel_ev=ev_cancel,
+        move_done_ev=ev_move,
+        rotate_done_ev=ev_rot,
+        dock_ev=ev_dock,
+        stalled_ev=ev_stall,
+        snag_ev=ev_snag,
+        obstacle_ev=ev_obs,
+        bumper_ev=ev_bump,
+        uart_fault_ev=ev_uart,
+        _send_line=lambda line: sent.append(line),
+        _send_move_m=lambda dist, spd: sent.append(f"#MOVE {int(round(dist * 1000))} {int(round(spd * 1000))}"),
+        _wait_fresh_scan=lambda timeout=2.0: None,
+        _measure_dock_walls=lambda _scan: None,
+        _front_corner_tight=lambda _scan: True,
+        _pick_turn_room_cmd=lambda *_a: ("room", "#MOVE -40 60"),
+        _turret_front_m=lambda: 0.16,
+        _rear_escape_min_m=lambda base: base,
+        _min_lidar_sector=lambda *_a: 1.0,
+        _build_stripe_line_path=lambda *_a, **_kw: [],
+        _plan_with_recovery=lambda *_a, **_kw: [],
+        get_logger=lambda: MagicMock(),
+        _sent=sent,
+    )
+
+
+class InterlockAndUndockSafetyTests(unittest.TestCase):
+    def test_undock_aborts_on_interlock_or_persistent_ext_pwr(self):
+        drv = _make_base_driver()
+        drv._already_off_dock = lambda: None
+        drv.move_done_ev.wait = lambda timeout=10.0: (drv.goal_cancel_ev.set(), True)[1]
+        ok, msg = DriverServicesMixin._run_undock_move(drv)
+        self.assertFalse(ok)
+        self.assertIn("Undock aborted", msg)
+
+        drv2 = _make_base_driver()
+        drv2._already_off_dock = lambda: None
+        drv2.move_done_ev.wait = lambda timeout=10.0: True
+        drv2.ext_pwr = 1
+        ok2, msg2 = DriverServicesMixin._run_undock_move(drv2)
+        self.assertFalse(ok2)
+        self.assertIn("still on external power", msg2)
+
+    def test_dock_post_wait_fails_on_motor_interlock_even_with_ext_pwr(self):
+        drv = _make_base_driver()
+        drv.dock_result = "MOTOR_INTERLOCK"
+        drv.ext_pwr = 1
+        drv.vext_v = 14.5
+        drv._dock_no_motion_detected = lambda _o: False
+        drv._dock_contacts_made = lambda: True
+        drv._dock_abort_reason = lambda: DockControllerMixin._dock_abort_reason(drv)
+        drv._eval_dock_backup_post_wait = lambda a, h: DockControllerMixin._eval_dock_backup_post_wait(drv, a, h)
+        self.assertEqual(DockControllerMixin._eval_dock_backup_result(drv, 1, True, (0.0, 0.0, 0.0)), "fail")
+
+    def test_finish_motion_wait_checks_cancel_and_wheel_drop_at_deadline(self):
+        drv = _make_base_driver()
+        drv._check_motion_interrupt = lambda *_a: None
+        drv._check_abort_flags = lambda: MotionPrimitivesMixin._check_abort_flags(drv)
+        drv.goal_cancel_ev.set()
+        drv.move_done_ev.set()
+        self.assertEqual(MotionPrimitivesMixin._finish_motion_wait(drv, drv.move_done_ev, False, False), "cancelled")
+        drv.wheel_drops = True
+        self.assertEqual(MotionPrimitivesMixin._finish_motion_wait(drv, drv.move_done_ev, False, False), "fault")
+
+    def test_recovery_paths_stop_sending_motion_after_cancel(self):
+        drv = _make_base_driver()
+        drv.goal_cancel_ev.set()
+        drv._recovery_aborted = lambda: BumperTapActionsMixin._recovery_aborted(drv)
+        drv._send_back_wait = lambda d, timeout_s=3.5: BumperTapActionsMixin._send_back_wait(drv, d, timeout_s)
+        drv._wait_motion_ev = lambda *_a, **_kw: "cancelled"
+        drv._goal_cancelled = lambda: BumperSensorsMixin._goal_cancelled(drv)
+        drv._escape_ready = lambda: BumperSensorsMixin._escape_ready(drv)
+        drv._wait_escape_ev = lambda ev, timeout_s: BumperSensorsMixin._wait_escape_ev(drv, ev, timeout_s)
+        drv._sidestep_turn_sign = lambda: PathEventsMixin._sidestep_turn_sign(drv)
+        BumperTapActionsMixin._back_and_rotate(drv, 0.05, True, 0.4)
+        BumperTapActionsMixin._hazard_single_step(drv, 0.12)
+        BumperTapActionsMixin._rotate_away_front_bump(drv, 2)
+        ps = {"consec_obstacles": 1, "ls_xy": (0.0, 0.0), "x": 1.0, "y": 1.0, "yaw": 0.0, "allow_goal_nudge": False}
+        self.assertEqual(PathEventsMixin._edge_obstacle_sidestep(drv, ps, 0.10), ([], False))
+        self.assertFalse(BumperSensorsMixin._escape_open_space(drv, prefer_back=True))
+        BumperSensorsMixin._make_turn_room(drv, {0: 0.2, 180: 1.0}, True, False)
+        BumperSensorsMixin._drive_escape_move(drv, "#MOVE -50 60", 1.0, 0.5)
+        self.assertEqual(drv._sent, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

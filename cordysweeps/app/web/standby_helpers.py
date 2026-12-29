@@ -71,13 +71,20 @@ def _effective_standby_target(mgr) -> tuple:
     return host, port, sw
 
 
+def _mgr_is_non_default_robot(mgr) -> bool:
+    if getattr(mgr, "_robot_target_synced", False) and getattr(mgr, "active_robot_id", None):
+        return str(mgr.active_robot_id) != "default"
+    from robot_profiles_helpers import is_non_default_active_robot
+    return is_non_default_active_robot()
+
+
 def _standby_sw_overridden(mgr) -> tuple:
     from web.config import BRIDGE_SWITCH
-    from robot_profiles_helpers import active_target_override, is_non_default_active_robot
+    from robot_profiles_helpers import active_target_override
     _h, _p, ov_sw = active_target_override(mgr)
     if ov_sw is None:
         return BRIDGE_SWITCH, False
-    if ov_sw == "" and BRIDGE_SWITCH == "" and is_non_default_active_robot():
+    if ov_sw == "" and BRIDGE_SWITCH == "" and _mgr_is_non_default_robot(mgr):
         return "", True
     return ov_sw, (ov_sw != BRIDGE_SWITCH)
 
@@ -149,34 +156,48 @@ def _ha_standby_active(sw: str, ov: bool) -> bool:
     return bool(SUPERVISOR_TOKEN and _has_ha_standby_target(sw, sw_overridden=ov))
 
 
-def _is_ros2_cmd_vel_backend() -> bool:
-    from robot_tuning_env import active_robot_backend
-    return active_robot_backend() == "ros2_cmd_vel"
+def _is_ros2_cmd_vel_backend(mgr=None) -> bool:
+    from robot_tuning_env import active_robot_backend_state
+    bk, err = active_robot_backend_state()
+    if not err:
+        return bk == "ros2_cmd_vel"
+    return bool(getattr(mgr, "_robot_target_synced", False) and getattr(mgr, "robot_backend", "") == "ros2_cmd_vel")
+
+
+def _store_corrupt_or_ros2(mgr=None) -> bool:
+    from robot_tuning_env import active_robot_backend_state
+    return _is_ros2_cmd_vel_backend(mgr) or bool(active_robot_backend_state()[1])
+
+
+def backend_op_blocked_err(op_name: str, extra_msg: str = ""):
+    if _is_ros2_cmd_vel_backend():
+        return {"success": False, "message": f"{op_name} is not supported on ros2_cmd_vel backend{extra_msg}", "_status": 409}
+    from robot_tuning_env import active_robot_backend_state
+    _bk, err = active_robot_backend_state()
+    if err:
+        return {"success": False, "message": f"{op_name} blocked: {err}", "_status": 500}
+    return None
 
 
 def do_uart_recover(mgr) -> dict:
-    if _is_ros2_cmd_vel_backend():
-        return {"success": False, "message": "UART recovery is not supported on ros2_cmd_vel backend", "_status": 409}
+    if (bk := backend_op_blocked_err("UART recovery")) is not None:
+        return bk
     return mgr.call_driver("POST", "/internal/uart_recover", {}, 35.0)
 
 
 def dock_backend_blocked_err():
-    if _is_ros2_cmd_vel_backend():
-        return {"success": False, "message": "Dock is not supported on ros2_cmd_vel backend", "_status": 409}
-    return None
+    return backend_op_blocked_err("Dock")
 
 
 def undock_backend_blocked_err():
-    if _is_ros2_cmd_vel_backend():
-        return {"success": False, "message": "Undock is not supported on ros2_cmd_vel backend", "_status": 409}
-    return None
+    return backend_op_blocked_err("Undock")
 
 
 async def handle_undock_req(ctx):
     from aiohttp import web
     from web.routes_control import run_reserved_bridge_op
     if (bk := undock_backend_blocked_err()) is not None:
-        return web.json_response({"success": False, "message": bk["message"]}, status=409)
+        return web.json_response({"success": False, "message": bk["message"]}, status=bk.get("_status", 409))
     return await run_reserved_bridge_op(ctx, "undock", lambda: ctx["mgr"].call_driver("POST", "/internal/undock", None, 35.0))
 
 
@@ -186,7 +207,7 @@ def _default_tcp_standby(sw: str) -> bool:
 
 
 def _tcp_standby_enabled(mgr) -> bool:
-    if _is_ros2_cmd_vel_backend():
+    if _store_corrupt_or_ros2(mgr):
         return False
     raw = os.environ.get("NEATO_STANDBY_TCP_POLL", "").strip().lower()
     if raw in ("0", "false", "no", "off"):
@@ -210,7 +231,7 @@ def _standby_op_busy(mgr, check_map_lock: bool = True) -> bool:
 
 
 def _tcp_standby_blocked(mgr) -> bool:
-    return _is_ros2_cmd_vel_backend() or _tcp_session_busy(mgr)
+    return _store_corrupt_or_ros2(mgr) or _tcp_session_busy(mgr)
 
 
 def _tcp_session_busy(mgr) -> bool:

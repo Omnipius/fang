@@ -4841,13 +4841,13 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   const swOpen = swCtx.sandbox.openTuningModal();
   await new Promise((r) => setImmediate(r));
   swCtx.getEl('toast_txt').innerText = '';
-  await swCtx.sandbox.resyncInvalidatedTuning('bot_a', 0, 'Tuning saved.');
-  assert.equal(swCtx.getEl('toast_txt').innerText, 'Tuning saved.');
+  await swCtx.sandbox.resyncInvalidatedTuning('bot_a', 'Tuning saved.');
+  assert.equal(swCtx.getEl('toast_txt').innerText, 'bot_a: Tuning saved.');
   botBGetResolve({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.25 }, model_defaults: { max_linear_vel: 0.2 } }) });
   await swOpen;
   assert.equal(vm.runInContext('tuningLoaded', swCtx.sandbox), true);
   assert.equal(vm.runInContext('tuningRobotId', swCtx.sandbox), 'bot_b');
-  // Late bot_a resync while bot_b openTuningModal awaits loadRobots does not slam shut bot_b modal
+  // Late bot_a resync while bot_b openTuningModal awaits loadRobots does not slam shut bot_b modal or flash bot_a toast
   let openRobotsRes, lateResyncHit = 0;
   const olCtx = loadAppSandbox((url) => {
     if (url === 'api/robots') {
@@ -4859,13 +4859,16 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
     return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
   });
   vm.runInContext(`tuningRobotId = 'bot_a';`, olCtx.sandbox);
+  olCtx.getEl('toast_txt').innerText = '';
   const olOpen = olCtx.sandbox.openTuningModal();
-  await olCtx.sandbox.resyncInvalidatedTuning('bot_a', 0, 'Tuning saved.');
+  const olResync = olCtx.sandbox.resyncInvalidatedTuning('bot_a', 'Tuning saved.');
   assert.equal(olCtx.getEl('tuning_modal').open, true);
+  assert.equal(lateResyncHit, 1);
   openRobotsRes({ ok: true, json: async () => ({ active_robot: 'bot_b', robots: [{ id: 'bot_b', name: 'B', model: 'neato_d3_d7', tuning: { max_linear_vel: 0.2 } }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', group: 'driving', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }) });
-  await olOpen;
+  await Promise.all([olOpen, olResync]);
   assert.equal(olCtx.getEl('tuning_modal').open, true);
   assert.equal(vm.runInContext('tuningRobotId', olCtx.sandbox), 'bot_b');
+  assert.equal(olCtx.getEl('toast_txt').innerText, '');
   // refreshRobotsForTuning with stale robotsLoadErr waits on superseding loadRobots promise
   const robotResolvers = [];
   const wrCtx = loadAppSandbox((url) => {
@@ -4887,4 +4890,29 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   vm.runInContext(`robotsData = { active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d3_d7' }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', group: 'driving', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }; tuningBusy = true; tuningLoaded = true;`, fbCtx.sandbox);
   fbCtx.sandbox.applySingleTuningReset('unknown_key', { max_linear_vel: 0.2 });
   assert.deepEqual([fbInp.disabled, fbRst.disabled], [true, true]);
+  // commitRobotsData updates robotsLoadPromise so pending refreshRobotsForTuning resolves true
+  let holdCommitGet;
+  const cmCtx = loadAppSandbox((url) => {
+    if (url === 'api/robots') return new Promise((r) => { holdCommitGet = () => r({ ok: true, json: async () => ({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d3_d7' }], tuning_schema: [] }) }); });
+    return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
+  });
+  const cmRefresh = cmCtx.sandbox.refreshRobotsForTuning();
+  cmCtx.sandbox.commitRobotsData({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d3_d7' }], tuning_schema: [] }, false);
+  holdCommitGet();
+  assert.equal(await cmRefresh, true);
+  // openTuningModal waits on superseding loadRobots promise when robotsData starts empty
+  const opResolvers = [];
+  const opCtx = loadAppSandbox((url) => {
+    if (url === 'api/robots') return new Promise((r) => { opResolvers.push(r); });
+    if (url.endsWith('/tuning')) return Promise.resolve({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.22 }, model_defaults: { max_linear_vel: 0.2 } }) });
+    return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
+  });
+  const opOpen = opCtx.sandbox.openTuningModal();
+  const opSup = opCtx.sandbox.loadRobots();
+  opResolvers[0]({ ok: true, json: async () => ({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d3_d7' }], tuning_schema: [] }) });
+  await new Promise((r) => setImmediate(r));
+  opResolvers[1]({ ok: true, json: async () => ({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d3_d7' }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', group: 'driving', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }) });
+  await Promise.all([opOpen, opSup]);
+  assert.equal(opCtx.getEl('tuning_modal').open, true);
+  assert.equal(vm.runInContext('tuningRobotId', opCtx.sandbox), 'bot_a');
 });

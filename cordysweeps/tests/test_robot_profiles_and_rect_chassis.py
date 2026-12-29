@@ -170,7 +170,7 @@ class TestProfileHelpersAndStandbyCache(unittest.TestCase):
             self.assertEqual(synced_r["model"], "generic_rect")
             (pathlib.Path(td) / "robots.json").write_text("{bad", encoding="utf-8")
             self.assertEqual(rph.active_target_override(None, data_dir=td), (None, None, None))
-            self.assertFalse(rph.is_non_default_active_robot(data_dir=td))
+            self.assertTrue(rph.is_non_default_active_robot(data_dir=td))
 
     def test_standby_tcp_poll_due_and_refresh_cache(self):
         from web import standby_helpers as sh

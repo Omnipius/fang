@@ -355,7 +355,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     float v = 0.0f, w = 0.0f;
     if (sscanf(line.c_str() + 5, "%f %f", &v, &w) == 2 &&
         std::isfinite(v) && std::isfinite(w)) {
-      if ((fabsf(v) > 0.005f || fabsf(w) > 0.02f) && reject_if_analog_refresh_pending()) return;
+      if ((v != 0.0f || w != 0.0f) && reject_if_analog_refresh_pending()) return;
       if (v >= 0.0f) last_reverse_ms = 0;
       vel_target_v = v;
       vel_target_w = w;

@@ -179,7 +179,7 @@ class _DummyHazardActions(BumperTapActionsMixin):
     def get_logger(self): return _DummyLogger()
     def _maybe_set_edge_hold(self, hold_m, active): self.edge_hold = hold_m if active else 0.0
     def _stamp_confirmed_obstacle_to_live_env(self, pts): self.stamped = pts
-    def _send_back_wait(self, dist_m, timeout_s=3.5): self.backed = dist_m
+    def _send_back_wait(self, dist_m, timeout_s=3.5): self.backed = dist_m; return True
     def _min_lidar_sector(self, ranges, lo, hi, lds_min_m=0.14, lds_max_m=5.05): return min(ranges[d % 360] for d in range(lo, hi + 1))
     def _send_line(self, cmd): self.sent_cmds.append(cmd)
     def _wait_motion_ev(self, _ev, _tout): return True

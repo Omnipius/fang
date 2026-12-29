@@ -117,7 +117,7 @@ class RobotBackendAndEnvDefaultsTests(unittest.TestCase):
                 self.assertEqual(rte.active_robot_backend(data_dir=tmp), "ros2_cmd_vel")
             self.assertEqual(rp.update_robot(r_d8["id"], {"model": "neato_d3_d7"}, data_dir=tmp)["robot_backend"], "esp32_bridge")
             self.assertEqual(rp.update_robot(r_d8["id"], {"model": "neato_d8_d10", "robot_backend": "   "}, data_dir=tmp)["robot_backend"], "ros2_cmd_vel")
-            with patch("robot_tuning_env.active_robot_backend", return_value="ros2_cmd_vel"):
+            with patch("robot_tuning_env.active_robot_backend_state", return_value=("ros2_cmd_vel", "")):
                 self.assertTrue(sh._is_ros2_cmd_vel_backend())
 
     def test_preset_sync_standby_reset_and_caller_environ(self):
@@ -157,11 +157,24 @@ class RobotBackendAndEnvDefaultsTests(unittest.TestCase):
                 json.dump(raw, f)
             with patch.dict(os.environ, {"NEATO_ROBOT_BACKEND": "esp32_bridge"}, clear=False):
                 self.assertEqual(rte.active_robot_backend(data_dir=tmp, environ={"NEATO_ROBOT_BACKEND": "ros2_cmd_vel"}), "ros2_cmd_vel")
-            # Corrupt robots.json fails closed to ros2_cmd_vel even when env is esp32_bridge
+            # Corrupt robots.json fails closed without masquerading as ros2_cmd_vel
             with open(rpath, "w", encoding="utf-8") as f:
                 f.write("{not-valid-json")
-            with patch.dict(os.environ, {"NEATO_ROBOT_BACKEND": "esp32_bridge"}, clear=False):
-                self.assertEqual(rte.active_robot_backend(data_dir=tmp), "ros2_cmd_vel")
+            with patch.dict(os.environ, {"NEATO_ROBOT_BACKEND": "esp32_bridge", "NEATO_DATA_DIR": tmp}, clear=False):
+                with self.assertRaises(RuntimeError):
+                    rte.active_robot_backend(data_dir=tmp)
+                with self.assertRaises(RuntimeError):
+                    rp.active_robot_env(data_dir=tmp)
+                from web import nav2_manager_helpers as nmh
+                with self.assertRaises(RuntimeError):
+                    nmh.build_launch_env()
+                err_dock = sh.backend_op_blocked_err("Dock")
+                self.assertEqual(err_dock["_status"], 500)
+                self.assertIn("corrupt or unreadable", err_dock["message"])
+                nd_mgr = SimpleNamespace(_robot_target_synced=True, active_robot_id="robot_b", robot_host="h", robot_port=9100, bridge_switch_entity="", robot_backend="esp32_bridge")
+                self.assertFalse(sh._is_ros2_cmd_vel_backend(nd_mgr))
+                with patch("web.config.BRIDGE_SWITCH", ""):
+                    self.assertEqual(sh._standby_sw_overridden(nd_mgr), ("", True))
         mgr = SimpleNamespace(_robot_target_synced=True, robot_host="h", robot_port=9100, bridge_switch_entity="", robot_backend="esp32_bridge", _standby_gen=0, last_known_fuel_pct=88.0, last_known_raw_fuel_pct=90.0, last_known_ext_pwr=1, last_known_charging=1, _ha_standby_ts=1.0, _tcp_standby_ts=1.0, _dock_snap_ext_pwr=1, standby_fuel_live=True, robot_name="Bot", suction_preset="normal")
         rr._sync_active_mgr_fields(mgr, None, {"name": "Bot", "host": "h", "port": 9100, "bridge_switch_entity": "", "model": "neato_d8_d10", "robot_backend": "ros2_cmd_vel", "tuning": {}})
         self.assertEqual((mgr.robot_backend, mgr.last_known_fuel_pct, mgr.standby_fuel_live), ("ros2_cmd_vel", None, False))

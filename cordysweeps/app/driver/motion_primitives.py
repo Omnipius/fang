@@ -70,17 +70,24 @@ class MotionPrimitivesMixin:
             return "snag"
         return self._check_obstacle_interrupt(stop_on_obstacle, stop_on_bumper)
 
-    def _poll_motion_abort(self, stop_on_obstacle: bool, stop_on_bumper: bool):
+    def _check_abort_flags(self):
         if not self.engaged or self.wheel_drops:
             return "fault"
         if self.goal_cancel_ev.is_set():
             self._send_line("#STOP_WHEELS")
             return "cancelled"
+        return None
+
+    def _poll_motion_abort(self, stop_on_obstacle: bool, stop_on_bumper: bool):
+        if (ab := self._check_abort_flags()) is not None:
+            return ab
         if self.uart_fault_ev.is_set():
             return self._wait_uart_during_motion()
         return self._check_motion_interrupt(stop_on_obstacle, stop_on_bumper)
 
     def _finish_motion_wait(self, ev: threading.Event, stop_on_obstacle: bool, stop_on_bumper: bool) -> str:
+        if (ab := self._check_abort_flags()) is not None:
+            return ab
         hit = self._check_motion_interrupt(stop_on_obstacle, stop_on_bumper)
         if hit is not None:
             return hit

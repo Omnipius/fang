@@ -434,7 +434,7 @@ class MissionHelpersMixin:
     def _maybe_recharge(self, cur: dict, leg_start_ts: float, dock_after: bool, room_metrics: list, vacuum: bool, brush: bool, seg_kind: str = None, seg_label: str = None, remap_mode: bool = False) -> tuple:
         """If recharge is needed and dock_after is enabled, cleanly close segment, recharge, and resume."""
         from web.standby_helpers import _is_ros2_cmd_vel_backend
-        need, reason = self._check_recharge_needed(cur, leg_start_ts) if (dock_after and not _is_ros2_cmd_vel_backend()) else (False, "")
+        need, reason = self._check_recharge_needed(cur, leg_start_ts) if (dock_after and not _is_ros2_cmd_vel_backend(getattr(self, "mgr", None))) else (False, "")
         if not need:
             return ("ok", leg_start_ts, False)
         if remap_mode:

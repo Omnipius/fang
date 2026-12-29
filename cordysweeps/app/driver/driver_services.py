@@ -466,19 +466,13 @@ class DriverServicesMixin:
         return None
 
     def _run_undock_move(self) -> tuple:
-        d_back = self._already_off_dock()
-        if d_back is not None:
-            msg = f"Already off dock (d_back={d_back:.2f}m, ext_pwr=0, vext={self.vext_v:.2f}V)"
-            self.get_logger().info(f"Undock skipped: {msg}")
-            return True, msg
-        self.move_done_ev.clear()
+        from driver.dock_controller_helpers import prepare_undock_wait, undock_move_aborted, wait_undock_ext_pwr_clear
+        if (d_back := self._already_off_dock()) is not None:
+            return True, f"Already off dock (d_back={d_back:.2f}m, ext_pwr=0, vext={self.vext_v:.2f}V)"
+        prepare_undock_wait(self)
         self._send_line("#MOVE 340 120")
-        if not self.move_done_ev.wait(timeout=10.0):
-            self._send_line("#STOP")
-            return False, "Undock move timed out"
-        deadline = time.monotonic() + 4.5
-        while time.monotonic() < deadline and self.ext_pwr != 0:
-            time.sleep(0.20)
+        if not self.move_done_ev.wait(timeout=10.0): self._send_line("#STOP"); return False, "Undock move timed out"
+        if (err := undock_move_aborted(self) or wait_undock_ext_pwr_clear(self, 4.5)): return False, err
         wcheck = self._measure_dock_walls(self._wait_fresh_scan(timeout=3.0))
         self.get_logger().info(f"Post-undock wall check: {wcheck}")
         return True, f"Undocked to odom=({self.odom_x:.2f}, {self.odom_y:.2f}), ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V"

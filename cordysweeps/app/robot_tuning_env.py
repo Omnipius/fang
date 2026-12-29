@@ -157,21 +157,25 @@ def sync_backend_on_model_change(r: dict, prev_model: str, new_model: str, paylo
         r["robot_backend"] = "esp32_bridge"
 
 
-def _read_active_backend_from_store(data_dir: str, environ) -> str:
+def active_robot_backend_state(data_dir: str = None, environ=None) -> tuple:
+    """Return (backend, error_msg) for the active robot profile without masking corrupt stores."""
+    from robot_profiles_helpers import has_robots_file
+    if not has_robots_file(data_dir):
+        return (normalize_robot_backend(None, "", environ=environ), "")
     try:
         from robot_profiles import get_active_robot
         r = get_active_robot(data_dir, environ=environ)
-        return normalize_robot_backend(r.get("robot_backend"), r.get("model", ""), environ=environ)
-    except Exception:
-        return "ros2_cmd_vel"
+        return (normalize_robot_backend(r.get("robot_backend"), r.get("model", ""), environ=environ), "")
+    except Exception as exc:
+        return ("", f"Robot profiles store (robots.json) is corrupt or unreadable: {exc}")
 
 
 def active_robot_backend(data_dir: str = None, environ=None) -> str:
     """Return the effective transport backend for the active robot profile or env fallback."""
-    from robot_profiles_helpers import has_robots_file
-    if has_robots_file(data_dir):
-        return _read_active_backend_from_store(data_dir, environ)
-    return normalize_robot_backend(None, "", environ=environ)
+    bk, err = active_robot_backend_state(data_dir=data_dir, environ=environ)
+    if err:
+        raise RuntimeError(err)
+    return bk
 
 
 def env_stop_dist_mm(environ=None):

@@ -88,11 +88,15 @@ class PathEventsMixin:
         ps[key] = (ps[key] + 1) if math.hypot(here[0] - ps["last_evt_xy"][0], here[1] - ps["last_evt_xy"][1]) < 0.35 else 1
         ps["last_evt_xy"] = here
 
-    def _edge_obstacle_sidestep(self, ps: dict, rear_ok_back: float) -> tuple:
+    def _sidestep_turn_sign(self) -> float:
         r_min, r_max = float(getattr(self, "lds_min_range_m", 0.16)), float(getattr(self, "lds_max_range_m", 5.05))
-        turn_sign = 1.0 if self._min_lidar_sector(self.last_ranges, 20, 75, r_min, r_max) >= self._min_lidar_sector(self.last_ranges, 285, 340, r_min, r_max) else -1.0
+        return 1.0 if self._min_lidar_sector(self.last_ranges, 20, 75, r_min, r_max) >= self._min_lidar_sector(self.last_ranges, 285, 340, r_min, r_max) else -1.0
+
+    def _edge_obstacle_sidestep(self, ps: dict, rear_ok_back: float) -> tuple:
+        turn_sign = self._sidestep_turn_sign()
         obs_hold, obs_lat = (0.35, 0.045 * turn_sign) if ps["consec_obstacles"] == 1 else (0.55, 0.080 * turn_sign)
-        self._send_back_wait(min(0.035, rear_ok_back), 3.0)
+        if not self._send_back_wait(min(0.035, rear_ok_back), 3.0) or self._recovery_aborted():
+            return ([], False)
         self.rotate_done_ev.clear()
         self.stalled_ev.clear()
         self._send_line(f"#ROTATE_REL {0.1047 * turn_sign:.4f}")

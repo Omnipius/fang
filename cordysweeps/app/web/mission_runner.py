@@ -435,7 +435,7 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
 
     def _undock_if_needed(self):
         from web.standby_helpers import _is_ros2_cmd_vel_backend
-        if self.mgr.latest_status.get("ext_pwr", 0) != 1 or _is_ros2_cmd_vel_backend(): return
+        if self.mgr.latest_status.get("ext_pwr", 0) != 1 or _is_ros2_cmd_vel_backend(self.mgr): return
         self._set_msg("Undocking...")
         r = self.mgr.call_driver("POST", "/internal/undock", timeout=35.0)
         if not r.get("success"): raise RuntimeError(r.get("message") or "Undock failed")

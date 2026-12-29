@@ -337,9 +337,9 @@ class KinematicsCalibrator:
         return cand
 
     def start_step(self, step_name: str):
-        from web.standby_helpers import _is_ros2_cmd_vel_backend
-        if _is_ros2_cmd_vel_backend():
-            raise RuntimeError("Raw UART calibration steps are not supported on ros2_cmd_vel backend; use manual calibration values.")
+        from web.standby_helpers import backend_op_blocked_err
+        if (bk := backend_op_blocked_err("Raw UART calibration steps", "; use manual calibration values.")) is not None:
+            raise RuntimeError(bk["message"])
         if step_name not in ("right_wall", "front_wall", "rear_wall", "spin"):
             raise ValueError(f"Unknown calibration step: {step_name}")
         with self.lock:
