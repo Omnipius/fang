@@ -34,12 +34,18 @@ def ros2_undock_service_configured() -> bool:
     return bool(ros2_undock_service_name())
 
 
+def _ros2_brush_rpm_live(driver) -> bool:
+    ts = float(getattr(driver, "_ros2_brush_rpm_ts", 0.0) or 0.0)
+    return ts > 0.0 and (time.monotonic() - ts) <= 10.0
+
+
 def ros2_aux_capabilities(driver) -> dict:
     """Derive capability flags reflecting actual created ROS 2 topics and services."""
     return {
         "accel": getattr(driver, "sub_ros2_imu", None) is not None,
         "side_brush": bool(getattr(driver, "side_brush_enabled", False)),
         "brush_rpm": getattr(driver, "sub_ros2_brush_rpm", None) is not None,
+        "brush_rpm_live": _ros2_brush_rpm_live(driver),
         "dock_service": getattr(driver, "cli_ros2_dock", None) is not None,
         "undock_service": getattr(driver, "cli_ros2_undock", None) is not None,
     }
@@ -212,6 +218,7 @@ def ingest_ros2_brush_rpm(driver, msg) -> None:
     val = _safe_float(getattr(msg, "data", float("nan")))
     if math.isfinite(val) and val >= 0.0:
         driver.brush_rpm = int(round(val))
+        driver._ros2_brush_rpm_ts = time.monotonic()
 
 
 def publish_ros2_float(driver, attr: str, value: float) -> bool:
@@ -276,10 +283,33 @@ def _wait_future(future, timeout_s: float, cancel_ev=None) -> str:
     return "done"
 
 
-def _trigger_client_ready(client, label: str, timeout_s: float) -> str:
+def _is_ev_set(cancel_ev) -> bool:
+    return cancel_ev is not None and cancel_ev.is_set()
+
+
+def _service_ready_step(client, deadline: float, cancel_ev) -> str:
+    if _is_ev_set(cancel_ev):
+        return "cancelled"
+    rem = deadline - time.monotonic()
+    if rem <= 0.0:
+        return "unavailable"
+    return "ready" if client.wait_for_service(timeout_sec=min(0.25, rem)) else ""
+
+
+def _wait_service_ready(client, timeout_s: float, cancel_ev) -> str:
+    deadline = time.monotonic() + max(0.05, min(3.0, float(timeout_s)))
+    while not (st := _service_ready_step(client, deadline, cancel_ev)):
+        pass
+    return st
+
+
+def _trigger_client_ready(client, label: str, timeout_s: float, cancel_ev=None) -> str:
+    if _is_ev_set(cancel_ev):
+        return f"{label} ROS 2 service cancelled"
     if client is None:
         return f"{label} ROS 2 service not configured"
-    return "" if client.wait_for_service(timeout_sec=min(3.0, timeout_s)) else f"{label} ROS 2 service unavailable"
+    st = _wait_service_ready(client, timeout_s, cancel_ev)
+    return "" if st == "ready" else f"{label} ROS 2 service {st}"
 
 
 def _cleanup_timed_out_future(client, future) -> None:
@@ -302,8 +332,10 @@ def _read_trigger_result(future, label: str) -> tuple:
 
 def call_ros2_trigger_service(client, label: str, timeout_s: float = 15.0, cancel_ev=None) -> tuple:
     """Call an optional ROS 2 std_srvs/Trigger client and return ``(success, message)``."""
-    if (err := _trigger_client_ready(client, label, timeout_s)):
+    if (err := _trigger_client_ready(client, label, timeout_s, cancel_ev=cancel_ev)):
         return False, err
+    if _is_ev_set(cancel_ev):
+        return False, f"{label} ROS 2 service cancelled"
     from std_srvs.srv import Trigger
     future = client.call_async(Trigger.Request())
     st = _wait_future(future, timeout_s, cancel_ev=cancel_ev)

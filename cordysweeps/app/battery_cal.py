@@ -132,12 +132,23 @@ def _resolve_batt_bounds(empty_raw: Optional[float], full_raw: Optional[float], 
 
 
 def _eval_battery_pct(raw: float, eff_empty: float, eff_full: float, prof: str) -> float:
-    if prof in ("linear", "raw", "direct"):
+    if prof in ("raw", "direct"):
         return round(max(0.0, min(100.0, raw)), 1)
     curve = _selected_curve(prof, eff_empty, eff_full)
     if curve is not None:
         return round(max(0.0, min(100.0, _interp_curve(raw, curve))), 1)
     return _linear_battery_pct(raw, eff_empty, eff_full)
+
+
+def _clean_lower(rec: dict, key: str) -> str:
+    return str(rec.get(key) or "").strip().lower() if isinstance(rec, dict) else ""
+
+
+def battery_profile_for_robot(rec: dict, is_ros2: bool = False) -> str:
+    """Resolve effective battery calibration profile name for a robot record."""
+    if (prof := _clean_lower(rec, "battery_profile")):
+        return prof
+    return "raw" if (is_ros2 or _clean_lower(rec, "model") in ("generic_round", "generic_rect")) else ""
 
 
 def calibrate_battery_pct(

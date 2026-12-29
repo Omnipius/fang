@@ -185,7 +185,10 @@ def _cap_rpm_available(s: dict, cap_key: str) -> bool:
 
 
 def _has_brush_rpm_telemetry(s: dict) -> bool:
-    return _cap_rpm_available(s, "brush_rpm")
+    caps = s.get("bridge_caps")
+    if isinstance(caps, dict) and caps.get("proto") == 0:
+        return bool(caps.get("brush_rpm")) and bool(caps.get("brush_rpm_live", True))
+    return True
 
 
 def _has_vac_rpm_telemetry(s: dict) -> bool:

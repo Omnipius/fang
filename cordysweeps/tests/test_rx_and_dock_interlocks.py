@@ -219,7 +219,12 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         self.assertGreaterEqual(fw35.count("last_bump_mask == 0 &&"), 3)
         self.assertIn("if (near_edge_plane && last_bump_mask == 0)", fw35)
         self.assertIn("if (last_bump_mask != 0 && !active_side_graze)", fw35)
-        self.assertIn("inline void halt_motion_to_idle()", fw40)
+        self.assertIn("inline void halt_motion_to_idle(bool preserve_recovery = false)", fw40)
+        self.assertIn("pending_motor_update = false;", fw40)
+        self.assertIn('emit_frame("#E BAD_PATH\\x1A");', fw40)
+        self.assertIn("if (was_dock) halt_motion_to_idle(false);", fw40)
+        self.assertIn('if (was_dock) emit_frame("#E DOCK_MISS\\x1A");', fw40)
+        self.assertNotIn("|| bmask != side_graze_last_mask", fw20)
         self.assertIn("clampf(spd_mms * 0.001f, 0.015f, 0.035f)", fw40)
         self.assertIn("if (nz && reject_if_cliff_hold()) return;", fw40)
         self.assertIn("if (last_bump_mask != 0) {", fw40)
@@ -340,7 +345,9 @@ class RxAndDockInterlocksTests(unittest.TestCase):
                 with patch("driver.robot_backend_ros2.ros2_undock_service_configured", return_value=True):
                     with patch("web.mission_helpers_ops._has_sup_token", return_value=False):
                         self.assertFalse(can_mid_mission_recharge(SimpleNamespace(), True))
-                    with patch("web.mission_helpers_ops._has_sup_token", return_value=True), patch("web.mission_helpers_ops._has_ha_fuel_target", return_value=True):
+                    with patch("robot_tuning_env.active_robot_backend_state", return_value=("", "corrupt")):
+                        self.assertFalse(can_mid_mission_recharge(SimpleNamespace(), True))
+                    with patch("robot_tuning_env.active_robot_backend_state", return_value=("ros2_cmd_vel", "")), patch("web.mission_helpers_ops._has_sup_token", return_value=True), patch("web.mission_helpers_ops._has_ha_fuel_target", return_value=True):
                         self.assertTrue(can_mid_mission_recharge(SimpleNamespace(), True))
                 with patch("driver.robot_backend_ros2.ros2_undock_service_configured", return_value=False):
                     self.assertFalse(can_mid_mission_recharge(SimpleNamespace(), True))

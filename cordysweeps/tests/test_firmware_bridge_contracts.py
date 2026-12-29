@@ -336,6 +336,9 @@ class FirmwareBridgeContractTests(unittest.TestCase):
         self.assertEqual(parse_path_points('bad 0.0 0.5,0.0'), [])
         self.assertEqual(parse_path_points('0 nan 0.5,0.0'), [])
         sess.handle_line('#VEL 0.15 0.0')
+        self.assertEqual(sess.handle_line('#PATH'), ['#E BAD_PATH'])
+        self.assertEqual((ad.vx, ad.vth), (0.0, 0.0))
+        sess.handle_line('#VEL 0.15 0.0')
         self.assertEqual(sess.handle_line('#PATH 0 nan 0.5,0.0'), ['#E BAD_PATH'])
         self.assertEqual((ad.vx, ad.vth), (0.0, 0.0))
         sess.handle_line('#GEOM2 max_v=0.25 clean_v=0.14 edge_v=0.09')
@@ -346,6 +349,8 @@ class FirmwareBridgeContractTests(unittest.TestCase):
         sess.handle_line('#BRUSH 9999')
         self.assertEqual(br_vals[-1], 3000)
         sess.handle_line('#DOCK_BACK 500 120 0')
+        self.assertEqual(sess.mode, 5)
+        self.assertIn('hold_yaw', sess._motion)
         self.assertAlmostEqual(sess._motion['speed'], 0.035, places=3)
         sess.handle_line('#DOCK_STEER 0.3 120 300')
         self.assertAlmostEqual(sess._motion['speed'], 0.035, places=3)
@@ -357,6 +362,9 @@ class FirmwareBridgeContractTests(unittest.TestCase):
             s_ad = SysfsLinuxAdapter(sysfs_root=td, gpio_paths={'lfront': bad_gpio})
             self.assertTrue(bool(s_ad.read_sensors()['bmask'] & 2))
         srv = CordySweepsBridgeServer(ad)
+        srv._last_rx_ts = 12.5
+        self.assertEqual(srv._process_rx_chunk(b'junk_no_delim', ''), ('junk_no_delim', True))
+        self.assertEqual(srv._last_rx_ts, 12.5)
         self.assertEqual(srv._process_rx_chunk(b'x' * (_MAX_RX_BUF_BYTES + 1), ''), ('', False))
 
 

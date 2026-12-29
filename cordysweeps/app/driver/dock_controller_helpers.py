@@ -484,6 +484,11 @@ def dock_backup_abort_reason(drv) -> str:
     return _dock_hazard_abort_code(drv) or _dock_link_abort_reason(drv)
 
 
+def cancel_and_clear_goal(drv) -> None:
+    if hasattr(drv, "cancel_active_goal"): drv.cancel_active_goal()
+    if (ev := getattr(drv, "goal_cancel_ev", None)) is not None: ev.clear()
+
+
 def dock_recover_rotate(drv, dyaw: float) -> None:
     if abs(dyaw) <= 0.15:
         return

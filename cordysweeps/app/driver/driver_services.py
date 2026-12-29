@@ -479,8 +479,8 @@ class DriverServicesMixin:
         return True, f"Undocked to odom=({self.odom_x:.2f}, {self.odom_y:.2f}), ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V"
 
     def _run_undock_guarded(self, res):
-        from driver.dock_controller_helpers import maybe_ros2_undock, undock_abort_reason
-        if hasattr(self, "cancel_active_goal"): self.cancel_active_goal()
+        from driver.dock_controller_helpers import cancel_and_clear_goal, maybe_ros2_undock, undock_abort_reason
+        cancel_and_clear_goal(self)
         with self.ctrl_lock:
             if (reason := undock_abort_reason(self)): res.success, res.message = False, reason; return res
             self.busy_maneuver = "undock"

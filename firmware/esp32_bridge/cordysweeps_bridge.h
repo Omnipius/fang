@@ -2499,11 +2499,11 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
                             (ctrl_mode == MODE_PATH && !rotating_in_place && v_cmd > 0.01f));
       bool handle_side_graze = false;
       if (pure_side_fwd) {
-        if (side_graze_window_ms == 0 || (now_ms - side_graze_window_ms) > 2500 || bmask != side_graze_last_mask) {
+        if (side_graze_window_ms == 0 || (now_ms - side_graze_window_ms) > 2500) {
           side_graze_count = 0;
           side_graze_window_ms = now_ms;
-          side_graze_last_mask = bmask;
         }
+        side_graze_last_mask = bmask;
         bool new_graze_ep = (side_graze_until_ms == 0 || ms_reached(now_ms, side_graze_until_ms) ||
                              (side_graze_emit_ms > 0 && (now_ms - side_graze_emit_ms) >= 450));
         if (new_graze_ep) {
@@ -4581,9 +4581,17 @@ inline bool reject_if_wheel_drop() {
   return true;
 }
 
-inline void halt_motion_to_idle() {
+inline void halt_motion_to_idle(bool preserve_recovery = false) {
   vel_target_v = 0.0f; vel_target_w = 0.0f;
+  v_cmd = 0.0f; w_cmd = 0.0f;
   ctrl_mode = MODE_IDLE; path_len = 0; path_idx = 0;
+  rotating_in_place = false; side_graze_until_ms = 0;
+  move_allow_rear_touch = false; last_reverse_ms = 0;
+  dock_seat_stage = 0; dock_rock_start_ms = 0;
+  pending_motor_update = false;
+  if (!preserve_recovery) {
+    rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear();
+  }
   pending_stop_wheels = true; clear_aux_wheel_cmds();
 }
 
@@ -4903,10 +4911,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     const char *p = line.c_str() + 6;
     char *endptr = nullptr;
     int hy = (int) strtol(p, &endptr, 10);
-    if (endptr == p) { halt_motion_to_idle(); return; }
+    if (endptr == p) { halt_motion_to_idle(false); emit_frame("#E BAD_PATH\x1A"); return; }
     p = endptr;
     float fy = strtof(p, &endptr);
-    if (endptr == p || !std::isfinite(fy)) { halt_motion_to_idle(); return; }
+    if (endptr == p || !std::isfinite(fy)) { halt_motion_to_idle(false); emit_frame("#E BAD_PATH\x1A"); return; }
     p = endptr;
     int cnt = 0;
     Waypoint tmp[MAX_PATH];
@@ -4914,10 +4922,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       while (*p == ' ' || *p == '\t') p++;
       if (!*p) break;
       float wx = strtof(p, &endptr);
-      if (endptr == p || *endptr != ',' || !std::isfinite(wx)) { halt_motion_to_idle(); return; }
+      if (endptr == p || *endptr != ',' || !std::isfinite(wx)) { halt_motion_to_idle(false); emit_frame("#E BAD_PATH\x1A"); return; }
       p = endptr + 1;
       float wy = strtof(p, &endptr);
-      if (endptr == p || !std::isfinite(wy)) { halt_motion_to_idle(); return; }
+      if (endptr == p || !std::isfinite(wy)) { halt_motion_to_idle(false); emit_frame("#E BAD_PATH\x1A"); return; }
       tmp[cnt].x = wx;
       tmp[cnt].y = wy;
       cnt++;
@@ -4952,7 +4960,8 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       snprintf(ack, sizeof(ack), "#ACK PATH %d\x1A", cnt);
       emit_frame(ack);
     } else {
-      halt_motion_to_idle();
+      halt_motion_to_idle(false);
+      emit_frame("#E BAD_PATH\x1A");
       ESP_LOGW(TAG, "Ignored empty #PATH: %s", line.c_str());
     }
     return;
@@ -4968,7 +4977,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       if (nz && reject_if_analog_refresh_pending()) return;
       if (nz && is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
       if (!nz && (is_docked_power() || wheel_drops || raw_wheel_drop || cliff_hold_active(esphome::millis()))) {
-        halt_motion_to_idle();
+        halt_motion_to_idle(true);
         return;
       }
       if (v >= 0.0f) last_reverse_ms = 0;
@@ -5087,6 +5096,12 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (reject_if_analog_refresh_pending()) return;
     stop_clean_motors_for_dock(uart);
     if (reject_if_wheel_drop()) return;
+    if (last_bump_mask != 0) {
+      halt_motion_to_idle(false);
+      emit_bumper_event(last_bump_mask);
+      emit_frame("#E DOCK_MISS\x1A");
+      return;
+    }
     if (is_docked_power()) {
       ctrl_mode = MODE_IDLE;
       dock_seat_stage = 0;
@@ -5148,9 +5163,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (reject_if_cliff_hold()) return;
     if (reject_if_analog_refresh_pending()) return;
     if (last_bump_mask != 0) {
-      char bev[24];
-      snprintf(bev, sizeof(bev), "#E BUMPER %u\x1A", (unsigned) last_bump_mask);
-      emit_frame(bev);
+      bool was_dock = (ctrl_mode == MODE_DOCK_BACK);
+      if (was_dock) halt_motion_to_idle(false);
+      emit_bumper_event(last_bump_mask);
+      if (was_dock) emit_frame("#E DOCK_MISS\x1A");
       return;
     }
     if (ctrl_mode == MODE_DOCK_BACK && dock_seat_stage == 0) {

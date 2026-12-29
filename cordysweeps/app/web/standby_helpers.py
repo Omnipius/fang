@@ -243,7 +243,8 @@ async def handle_undock_req(ctx):
     from web.routes_control import run_reserved_bridge_op
     if (bk := undock_backend_blocked_err(ctx["mgr"])) is not None:
         return web.json_response({"success": False, "message": bk["message"]}, status=bk.get("_status", 409))
-    return await run_reserved_bridge_op(ctx, "undock", lambda: ctx["mgr"].call_driver("POST", "/internal/undock", None, 35.0))
+    from web.mission_helpers_ops import undock_http_timeout_s
+    return await run_reserved_bridge_op(ctx, "undock", lambda: ctx["mgr"].call_driver("POST", "/internal/undock", None, undock_http_timeout_s(ctx["mgr"])))
 
 
 def _default_tcp_standby(sw: str) -> bool:
@@ -345,14 +346,14 @@ def _apply_tcp_power_flags(mgr, kv: dict) -> None:
 
 def _refresh_tcp_standby(mgr, now: float) -> None:
     from web.config import calibrate_battery_pct
-    from web.mission_helpers_ops import poll_charger_via_tcp
+    from web.mission_helpers_ops import calibrate_recharge_fuel, poll_charger_via_tcp
     gen, target = int(getattr(mgr, "_standby_gen", 0) or 0), _effective_standby_target(mgr)
     host, port, _sw = target
     kv = poll_charger_via_tcp(host, port, should_turn_off_fn=lambda: not _tcp_session_busy(mgr) and not _standby_poll_stale(mgr, gen, target)) or {}
     if _standby_poll_stale(mgr, gen, target):
         return
     mgr._tcp_standby_ts = now
-    _apply_standby_fuel(mgr, parse_ha_float(kv.get("FuelPercent")), calibrate_battery_pct)
+    _apply_standby_fuel(mgr, parse_ha_float(kv.get("FuelPercent")), lambda raw: calibrate_recharge_fuel(mgr, raw, calibrate_battery_pct))
     _apply_tcp_power_flags(mgr, kv)
 
 

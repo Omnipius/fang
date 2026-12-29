@@ -200,24 +200,18 @@ def _base_robot_env(robot: dict) -> dict:
 
 def build_robot_env(robot: dict) -> dict:
     """Build subprocess environment overrides for an active robot profile."""
-    if not isinstance(robot, dict):
-        return {}
-    env = _base_robot_env(robot)
-    env.update(_tuning_env_map(robot.get("tuning") or {}))
+    from battery_cal import battery_profile_for_robot
+    if not isinstance(robot, dict): return {}
+    env = {**_base_robot_env(robot), **_tuning_env_map(robot.get("tuning") or {})}
+    if (bprof := battery_profile_for_robot(robot, env.get("NEATO_ROBOT_BACKEND") == "ros2_cmd_vel")): env["NEATO_BATT_PROFILE"] = bprof
     return env
 
 
 def build_plan_kwargs(tuning: dict, kin: dict, lane_override=None) -> dict:
     """Convert additive margin tuning values into center-to-obstacle radii for plan_coverage."""
-    t = tuning or {}
-    hw = chassis_half_w_m(kin or {})
+    t, hw = tuning or {}, chassis_half_w_m(kin or {})
     lane = float(lane_override) if lane_override is not None else float(t.get("lane_spacing_m", 0.19))
-    return {
-        "lane_spacing_m": round(lane, 4),
-        "wall_clearance_m": round(hw + float(t.get("wall_clearance_m", 0.025)), 4),
-        "edge_clearance_m": round(hw + float(t.get("edge_clearance_m", 0.020)), 4),
-        "leg_clearance_m": round(hw + float(t.get("leg_clearance_m", 0.020)), 4),
-    }
+    return {"lane_spacing_m": round(lane, 4), "wall_clearance_m": round(hw + float(t.get("wall_clearance_m", 0.025)), 4), "edge_clearance_m": round(hw + float(t.get("edge_clearance_m", 0.020)), 4), "leg_clearance_m": round(hw + float(t.get("leg_clearance_m", 0.020)), 4)}
 
 
 def apply_env_shape_sensor_defaults(out: dict) -> None:

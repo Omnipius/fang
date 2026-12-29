@@ -207,10 +207,13 @@ class BrushEntanglementTests(unittest.TestCase):
         no_rpm_status = {"engaged": True, "brush_on": True, "brush_rpm": 0, "vac_rpm": 0, "bridge_caps": {"proto": 0, "brush_rpm": False}}
         self.assertFalse(bg.check_entanglement(runner, no_rpm_status, (0.0, 0.0, 0.0), False, True, now=1.0))
         self.assertFalse(bg.check_entanglement(runner, no_rpm_status, (0.0, 0.0, 0.0), False, True, now=5.0))
-        rpm_status = {"engaged": True, "brush_on": True, "brush_rpm": 0, "vac_rpm": 0, "bridge_caps": {"proto": 0, "brush_rpm": True}}
+        rpm_status = {"engaged": True, "brush_on": True, "brush_rpm": 0, "vac_rpm": 0, "bridge_caps": {"proto": 0, "brush_rpm": True, "brush_rpm_live": False}}
+        self.assertFalse(bg.check_entanglement(runner, rpm_status, (0.0, 0.0, 0.0), True, True, now=6.0))
+        self.assertFalse(bg.check_entanglement(runner, rpm_status, (0.0, 0.0, 0.0), True, True, now=9.0))
+        rpm_live = {"engaged": True, "brush_on": True, "brush_rpm": 0, "vac_rpm": 0, "bridge_caps": {"proto": 0, "brush_rpm": True, "brush_rpm_live": True}}
         with patch("web.mission_phase_helpers.uses_nav2_turn_primitives", return_value=True):
-            self.assertFalse(bg.check_entanglement(runner, rpm_status, (0.0, 0.0, 0.0), True, True, now=10.0))
-            self.assertTrue(bg.check_entanglement(runner, rpm_status, (0.0, 0.0, 0.0), True, True, now=13.0))
+            self.assertFalse(bg.check_entanglement(runner, rpm_live, (0.0, 0.0, 0.0), True, True, now=10.0))
+            self.assertTrue(bg.check_entanglement(runner, rpm_live, (0.0, 0.0, 0.0), True, True, now=13.0))
         move_calls = [c for c in runner.mgr.call_driver.call_args_list if "/internal/move" in c.args]
         self.assertEqual(move_calls, [])
 

@@ -327,7 +327,7 @@ class RootedVacuumBridgeTests(unittest.TestCase):
         sess.handle_line("#PATH 0 0 1.0,0.0 2.0,0.0")
         self.assertEqual(sess.mode, 1)
         self.assertEqual(sess.handle_line("#VEL 0.05 0.0"), [])
-        self.assertEqual((sess.mode, sess._path_wps), (0, []))
+        self.assertEqual((sess.mode, sess._path_wps), (2, []))
 
     def test_malformed_shim_values_and_broken_pipe_mark_unhealthy(self):
         class _BrokenStdin:

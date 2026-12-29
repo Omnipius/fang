@@ -161,22 +161,65 @@ class TestRos2BackendAndBoardGeometry(unittest.TestCase):
         with patch.dict(os.environ, {"NEATO_ROS2_DOCK_TIMEOUT_S": "bad", "NEATO_ROS2_UNDOCK_TIMEOUT_S": "1"}):
             self.assertEqual((ros2_dock_timeout_s(), ros2_undock_timeout_s()), (120.0, 5.0))
         fake_fut = type("F", (), {"done": lambda self: False, "cancel": lambda self: setattr(self, "cancelled", True)})()
-        fake_cli = type("C", (), {"wait_for_service": lambda self, timeout_sec=1.0: True, "call_async": lambda self, _r: fake_fut, "remove_pending_request": lambda self, _f: None})()
+        wfs_calls, async_calls = [], []
+        fake_cli = type("C", (), {
+            "wait_for_service": lambda self, timeout_sec=1.0: (wfs_calls.append(timeout_sec), True)[1],
+            "call_async": lambda self, _r: (async_calls.append(1), fake_fut)[1],
+            "remove_pending_request": lambda self, _f: None,
+        })()
         ce = threading.Event(); ce.set()
         fake_srv = type("M", (), {"Trigger": type("T", (), {"Request": staticmethod(lambda: object())})})()
         with patch.dict("sys.modules", {"std_srvs": type("P", (), {"srv": fake_srv})(), "std_srvs.srv": fake_srv}):
             ok, msg = call_ros2_trigger_service(fake_cli, "Dock", timeout_s=30.0, cancel_ev=ce)
-        self.assertEqual((ok, "cancelled" in msg, getattr(fake_fut, "cancelled", False)), (False, True, True))
+        self.assertEqual((ok, "cancelled" in msg, wfs_calls, async_calls), (False, True, [], []))
         be = StandardRos2Backend(type("D", (), {"cli_ros2_dock": fake_cli, "cli_ros2_undock": fake_cli, "goal_cancel_ev": ce})())
         self.assertFalse(be.call_dock()[0]); self.assertFalse(be.call_undock()[0])
-        self.assertEqual(calibrate_battery_pct(74.0, profile="linear"), 74.0)
+        self.assertEqual(calibrate_battery_pct(60.0, empty_raw=20.0, full_raw=100.0, profile="linear"), 50.0)
+        self.assertEqual(calibrate_battery_pct(74.0, empty_raw=20.0, full_raw=100.0, profile="raw"), 74.0)
+        from robot_profiles_helpers import build_robot_env
+        from web.mission_helpers_ops import undock_http_timeout_s
+        self.assertEqual(build_robot_env({"model": "generic_round", "host": "h", "port": 9100})["NEATO_BATT_PROFILE"], "raw")
+        self.assertEqual(build_robot_env({"model": "neato_d8_d10", "robot_backend": "ros2_cmd_vel", "host": "h", "port": 9100})["NEATO_BATT_PROFILE"], "raw")
         with patch("web.standby_helpers._is_ros2_cmd_vel_backend", return_value=True):
-            self.assertEqual(calibrate_recharge_fuel(object(), 80.0, lambda _v: 59.7), 80.0)
+            with patch.dict(os.environ, {"NEATO_ROS2_UNDOCK_TIMEOUT_S": "90"}):
+                self.assertEqual(undock_http_timeout_s(object()), 100.0)
+            with patch("web.mission_helpers_ops._read_active_robot_readonly", return_value=({}, False)):
+                self.assertEqual(calibrate_recharge_fuel(object(), 80.0, lambda _v: 59.7), 80.0)
+            with patch("web.mission_helpers_ops._read_active_robot_readonly", return_value=({"battery_profile": "neato_d3_liion_degraded"}, False)):
+                self.assertLess(calibrate_recharge_fuel(object(), 80.0, lambda _v: 80.0), 70.0)
         with patch("web.standby_helpers._is_ros2_cmd_vel_backend", return_value=False):
-            m_round = type("M", (), {"active_robot_model": "generic_round"})()
-            self.assertEqual(calibrate_recharge_fuel(m_round, 80.0, lambda _v: 59.7), 80.0)
-            m_neato = type("M", (), {"active_robot_record": {"model": "neato_d3_d7"}})()
-            self.assertEqual(calibrate_recharge_fuel(m_neato, 80.0, lambda _v: 59.7), 59.7)
+            self.assertEqual(undock_http_timeout_s(object()), 35.0)
+            with patch("web.mission_helpers_ops._read_active_robot_readonly", return_value=({"model": "generic_round"}, False)):
+                self.assertEqual(calibrate_recharge_fuel(object(), 80.0, lambda _v: 59.7), 80.0)
+            with patch("web.mission_helpers_ops._read_active_robot_readonly", return_value=({}, True)):
+                self.assertEqual(calibrate_recharge_fuel(object(), 80.0, lambda _v: 59.7), 59.7)
+
+    def test_ros2_undock_clears_cancel_and_dock_nav_skips_power_abort(self):
+        import threading
+        from driver.driver_services import DriverServicesMixin
+        from driver.robot_backend import StandardRos2Backend
+        ev = threading.Event()
+        d_ud = type("D", (), {
+            "engaged": True, "auto_mode": True, "sock": None, "wheel_drops": False, "cliff_active": False,
+            "ctrl_lock": threading.Lock(), "goal_cancel_ev": ev, "busy_maneuver": None,
+            "cancel_active_goal": lambda self: self.goal_cancel_ev.set(),
+            "backend": type("B", (), {"uses_nav2_controller": True, "call_undock": lambda self: (not ev.is_set(), "ok")})(),
+        })()
+        res = type("R", (), {"success": False, "message": ""})()
+        with patch.dict(os.environ, {"NEATO_ROS2_UNDOCK_SERVICE": "/undock"}):
+            DriverServicesMixin._run_undock_guarded(d_ud, res)
+        self.assertTrue(res.success)
+        dk_ev = threading.Event()
+        stopped = []
+        d_dk = type("D", (), {
+            "busy_maneuver": "dock_nav", "engaged": True, "vacuum_on": True, "brush_on": False, "side_brush_on": False,
+            "goal_cancel_ev": dk_ev, "_follow_path_handle": None,
+        })()
+        be = StandardRos2Backend(d_dk)
+        be.stop_wheels = lambda: stopped.append(1)
+        with patch("driver.robot_backend_ros2.publish_ros2_motors_off"), patch("driver.robot_backend_ros2.abort_active_goal_on_dock", side_effect=lambda d: d.goal_cancel_ev.set()):
+            be._halt_on_dock_power(d_dk)
+        self.assertEqual((d_dk.vacuum_on, dk_ev.is_set(), stopped), (False, False, []))
 
 if __name__ == "__main__":
     unittest.main()

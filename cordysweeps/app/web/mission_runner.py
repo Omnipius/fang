@@ -437,7 +437,8 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         if skip: return
         if err: raise RuntimeError(err)
         self._set_msg("Undocking...")
-        r = self.mgr.call_driver("POST", "/internal/undock", timeout=35.0)
+        from web.mission_helpers_ops import undock_http_timeout_s
+        r = self.mgr.call_driver("POST", "/internal/undock", timeout=undock_http_timeout_s(self.mgr))
         if not r.get("success"): raise RuntimeError(r.get("message") or "Undock failed")
 
     def _seed_one_zone_env_sig(self, zp: dict, init_ver: int, has_live: bool):

@@ -4206,6 +4206,7 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.equal(sandbox.canSleepIdleBridge(true, false, { active: false, stopping: false, docking: false, calibOn: false }), true);
   // startMapping, saveMap, and stopMapping surface keepout_sync_ok: false warnings
   sandbox.loadMetaSafe = async () => true;
+  sandbox.loadMeta = async () => true;
   sandbox.refreshMapImg = () => {};
   vm.runInContext('globalThis.uiConfirm = async () => true; st.stack_mode = "mapping";', sandbox);
   await sandbox.startMapping('quiet_remap');
@@ -5783,5 +5784,42 @@ test('robot-switch asset recovery, mapping refresh ordering, cleaned abort, and 
   const epNow = vm.runInContext('pollEpoch', ctx.sandbox), drNow = vm.runInContext('drawEpoch', ctx.sandbox);
   ctx.sandbox.restoreDrawSavedFoot(epNow, drNow, false, 'Keep-out saved (mask updated)');
   assert.equal(foot.innerText, 'Keep-out saved (mask updated)');
+  // finishSavedMap combines keep-out sync warning, dock-cal warning, and meta refresh error without clobbering
+  toast.innerText = '';
+  ctx.sandbox.loadMeta = async () => { throw new Error('meta-500'); };
+  await ctx.sandbox.finishSavedMap({ message: 'Map saved', keepout_sync_ok: false, keepout_sync_msg: 'KO sync fail', dock_calibration: { warning: 'bad dock cal' } }, vm.runInContext('pollEpoch', ctx.sandbox));
+  assert.match(toast.innerText, /KO sync fail/);
+  assert.match(toast.innerText, /bad dock cal/);
+  assert.match(toast.innerText, /meta-500/);
+  ctx.sandbox.loadMeta = origLoadMeta;
+  // zone mutation combines keep-out sync warning with zone refresh error
+  toast.innerText = '';
+  ctx.sandbox.refreshZones = async () => { throw new Error('zone-500'); };
+  await ctx.sandbox.finishZoneMutation(vm.runInContext('pollEpoch', ctx.sandbox), 'KO warn');
+  assert.match(toast.innerText, /KO warn · Zone refresh failed: zone-500/);
+  // showPlanTimeout clears stuck startMsg when raced with planOverlaySeq advance
+  foot.innerText = 'Computing route preview...';
+  vm.runInContext('planBusyKind = ""; planOverlaySeq = 20;', ctx.sandbox);
+  ctx.sandbox.showPlanTimeout({ startMsg: 'Computing route preview...' }, 19, vm.runInContext('pollEpoch', ctx.sandbox));
+  assert.equal(foot.innerText, 'Path planning cancelled.');
+  // callApi suppresses #foot and toast when pollEpoch advances mid-flight
+  const origReq = ctx.sandbox.apiRequest;
+  ctx.sandbox.apiRequest = async () => { vm.runInContext('pollEpoch++;', ctx.sandbox); return { success: true, message: 'Old floor msg' }; };
+  foot.innerText = 'Active floor msg';
+  await ctx.sandbox.callApi('api/test', {}, 'POST', { epoch: vm.runInContext('pollEpoch', ctx.sandbox) });
+  assert.equal(foot.innerText, 'Active floor msg');
+  ctx.sandbox.apiRequest = origReq;
+  // finishSwitchRobotOk keeps specific metadata reload error toast instead of generic fallback
+  toast.innerText = '';
+  ctx.sandbox.loadMeta = async () => { throw new Error('switch-meta-down'); };
+  await ctx.sandbox.finishSwitchRobotOk({ robots: [{ id: 'r1', name: 'Bot1' }], active_robot: 'r1', robot: { id: 'r1', name: 'Bot1' } }, 'r1');
+  assert.match(toast.innerText, /switch-meta-down/);
+  assert.doesNotMatch(toast.innerText, /failed to reload map\/zones/);
+  ctx.sandbox.loadMeta = origLoadMeta;
+  // handleStaleCalibActionRes skips refreshMetaWithNotice when myPollEp is stale
+  const callsBefore = metaCalls;
+  ctx.sandbox.handleStaleCalibActionRes({ saved: true }, vm.runInContext('pollEpoch', ctx.sandbox) - 1);
+  await new Promise(r => setImmediate(r));
+  assert.equal(metaCalls, callsBefore);
   assert.ok(metaCalls >= 0);
 });

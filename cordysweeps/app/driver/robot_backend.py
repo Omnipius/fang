@@ -330,14 +330,19 @@ class StandardRos2Backend(CommonRobotBackend):
     def _has_active_clean_motors(d) -> bool:
         return bool(getattr(d, "vacuum_on", False) or getattr(d, "brush_on", False) or getattr(d, "side_brush_on", False))
 
+    @staticmethod
+    def _can_abort_dock_power(d, maneuver) -> bool:
+        return maneuver != "dock_nav" and (getattr(d, "engaged", False) or getattr(d, "_follow_path_handle", None) is not None)
+
     def _halt_on_dock_power(self, d) -> None:
         from driver.robot_backend_ros2 import abort_active_goal_on_dock, publish_ros2_motors_off
-        if getattr(d, "busy_maneuver", None) == "undock":
+        maneuver = getattr(d, "busy_maneuver", None)
+        if maneuver == "undock":
             return
         if self._has_active_clean_motors(d):
             publish_ros2_motors_off(d)
             d.vacuum_on = d.brush_on = d.side_brush_on = False
-        if getattr(d, "engaged", False) or getattr(d, "_follow_path_handle", None) is not None:
+        if self._can_abort_dock_power(d, maneuver):
             abort_active_goal_on_dock(d)
             self.stop_wheels()
 

@@ -136,6 +136,7 @@ class BridgeProtocolSession:
             ("#ROTATE_REL ", self._cmd_rotate_rel),
             ("#ROTATE ", self._cmd_rotate),
             ("#PATH ", self._cmd_path),
+            ("#PATH", lambda _a: (self._halt_wheels_only(), ["#E BAD_PATH"])[1]),
             ("#EDGE_HOLD", lambda _a: ["#ACK EDGE_HOLD"]),
             ("#DOCK_BACK", self._cmd_dock_back),
             ("#DOCK_STEER ", self._cmd_dock_steer),
@@ -359,7 +360,7 @@ class BridgeProtocolSession:
     def _apply_vel_cmd(self, lin: float, ang: float) -> list:
         nonzero = (lin != 0.0 or ang != 0.0)
         if (blk := self._vel_cmd_blk(nonzero)): return blk
-        self._motion, self._path_wps, self.mode, self._wheels_active = None, [], 0, nonzero; self.adapter.set_wheel_velocity(lin, ang); return []
+        self._motion, self._path_wps, self.mode, self._wheels_active = None, [], (2 if nonzero else 0), nonzero; self.adapter.set_wheel_velocity(lin, ang); return []
 
     def _cmd_vel(self, arg: str) -> list:
         parts = arg.split()
@@ -380,6 +381,7 @@ class BridgeProtocolSession:
         ox, oy, oth, _vx, _vth = self.adapter.read_odometry()
         self.mode = mode
         motion = {"kind": kind, "x0": ox, "y0": oy, "th0": oth, "target": dist, "speed": speed}
+        if kind == "dock_back": motion["hold_yaw"] = oth
         if extra: motion.update(extra)
         self._motion = motion; return [f"#ACK {kind.upper()}"]
 
@@ -388,17 +390,17 @@ class BridgeProtocolSession:
         dist_m = (safe_float(parts[0]) / 1000.0) if parts else 0.0
         spd = _parse_speed_mms(parts, 1, self.max_lin, 0.02, self.max_lin)
         rear_touch = len(parts) >= 3 and parts[2] == "1"
-        return self._start_move_cmd("move", dist_m, spd, 2, {"allow_rear_touch": rear_touch})
+        return self._start_move_cmd("move", dist_m, spd, 3, {"allow_rear_touch": rear_touch})
 
     def _cmd_rotate(self, arg: str) -> list:
         parts = arg.split()
         target = wrap_angle(safe_float(parts[0])) if parts else 0.0
-        return self._start_move_cmd("rotate_abs", target, _parse_rot_speed(parts, self.max_ang), 3)
+        return self._start_move_cmd("rotate_abs", target, _parse_rot_speed(parts, self.max_ang), 4)
 
     def _cmd_rotate_rel(self, arg: str) -> list:
         parts = arg.split()
         delta = safe_float(parts[0]) if parts else 0.0
-        return self._start_move_cmd("rotate_rel", delta, _parse_rot_speed(parts, self.max_ang), 3)
+        return self._start_move_cmd("rotate_rel", delta, _parse_rot_speed(parts, self.max_ang), 4)
 
     def _cmd_path(self, arg: str) -> list:
         if (haz := self._hazard_active()): return [haz]
@@ -418,7 +420,7 @@ class BridgeProtocolSession:
         max_m = clamp(abs(safe_float(parts[0], 800.0)) / 1000.0, 0.10, 1.50) if parts else 0.80
         spd = _parse_speed_mms(parts, 1, 0.025, 0.015, 0.035)
         wiggle_m = (abs(safe_float(parts[2], 0.0)) / 1000.0) if len(parts) >= 3 else 0.0
-        return self._start_move_cmd("dock_back", -max_m, spd, 4, {"steer_ang": 0.0, "wiggle_m": wiggle_m, "init_max_m": max_m})
+        return self._start_move_cmd("dock_back", -max_m, spd, 5, {"wiggle_m": wiggle_m, "init_max_m": max_m})
 
     def _apply_dock_steer_motion(self, dyaw: float, spd: float, rem_m: float) -> float:
         ox, oy, oth, _vx, _vth = self.adapter.read_odometry()

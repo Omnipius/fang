@@ -490,11 +490,11 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
                             (ctrl_mode == MODE_PATH && !rotating_in_place && v_cmd > 0.01f));
       bool handle_side_graze = false;
       if (pure_side_fwd) {
-        if (side_graze_window_ms == 0 || (now_ms - side_graze_window_ms) > 2500 || bmask != side_graze_last_mask) {
+        if (side_graze_window_ms == 0 || (now_ms - side_graze_window_ms) > 2500) {
           side_graze_count = 0;
           side_graze_window_ms = now_ms;
-          side_graze_last_mask = bmask;
         }
+        side_graze_last_mask = bmask;
         bool new_graze_ep = (side_graze_until_ms == 0 || ms_reached(now_ms, side_graze_until_ms) ||
                              (side_graze_emit_ms > 0 && (now_ms - side_graze_emit_ms) >= 450));
         if (new_graze_ep) {

@@ -603,16 +603,19 @@ function handleStopDockError(r, silentToast) {
   if (!silentToast) { setFoot(msg); showToast(msg); }
   return true;
 }
+function surfaceCallApiRes(url, r, suppressUi) {
+  if (r && r.success === false) handleCallApiFail(url, r, suppressUi);
+  else if (!handleStopDockError(r, suppressUi) && r && r.message && !suppressUi) setFoot(r.message);
+}
 async function callApi(url, body = null, method = 'POST', reqOpts = {}) {
-  const silentToast = !!reqOpts.silentToast;
+  const silentToast = !!reqOpts.silentToast, myEp = reqOpts.epoch ?? pollEpoch;
   try {
     const r = await apiRequest(url, body, method, reqOpts);
-    if (r && r.success === false) handleCallApiFail(url, r, silentToast);
-    else if (!handleStopDockError(r, silentToast) && r && r.message && !silentToast) setFoot(r.message);
+    surfaceCallApiRes(url, r, silentToast || myEp !== pollEpoch);
     void poll();
     return r;
   } catch (e) {
-    return handleCallApiError(url, e, silentToast);
+    return handleCallApiError(url, e, silentToast || myEp !== pollEpoch);
   }
 }
 function isClosedContainer(p) {
@@ -1987,40 +1990,59 @@ async function poll() {
 
 async function startMapping(modeName) {
   closeMenus();
-  const label = modeName === 'quiet_remap' ? 'Quiet Auto-Map' : 'Map Home';
-  if (!(await uiConfirm(`Start ${label}? The robot will undock and drive to map your floor.`))) return;
   const myEp = pollEpoch;
-  const r = await callApi('api/mapping/start', { mode: modeName });
+  const label = modeName === 'quiet_remap' ? 'Quiet Auto-Map' : 'Map Home';
+  if (!(await uiConfirm(`Start ${label}? The robot will undock and drive to map your floor.`)) || floorChangedAbort(myEp)) return;
+  const r = await callApi('api/mapping/start', { mode: modeName }, 'POST', { epoch: myEp });
   if (r) warnKeepoutSync(r, myEp);
 }
 async function stopMapping() {
   closeMenus();
-  if (!(await uiConfirm('Stop the active mapping run? Unsaved progress may be lost.'))) return;
+  const myEp = pollEpoch;
+  if (!(await uiConfirm('Stop the active mapping run? Unsaved progress may be lost.')) || floorChangedAbort(myEp)) return;
   if (!isMappingStackMode(st.stack_mode)) {
     const msg = 'Mapping run already ended.';
     setFoot(msg); showToast(msg); return;
   }
-  const myEp = pollEpoch;
   await withBusy('btn_stop_map', async () => {
-    const r = await callApi('api/mapping/stop', {});
+    const r = await callApi('api/mapping/stop', {}, 'POST', { epoch: myEp });
     if (r) warnKeepoutSync(r, myEp);
   });
 }
-function reportRefreshErr(msg, myEp) {
+function keepoutSyncWarnMsg(r) {
+  if (!r || (r.keepout_sync_ok !== false && r.nav2_reload_ok !== false)) return '';
+  return r.keepout_sync_msg || r.message || 'Keep-out mask sync failed';
+}
+function joinToastParts(parts) {
+  return parts.filter(Boolean).join(' · ');
+}
+function formatRefreshToast(msg, opts) {
+  return opts?.toastPrefix ? `${opts.toastPrefix} · ${msg}` : msg;
+}
+function reportRefreshErr(msg, myEp, opts = {}) {
   if (myEp !== pollEpoch) return;
-  setFoot(msg); showToast(msg);
+  setFoot(msg);
+  if (!opts.silentToast) showToast(formatRefreshToast(msg, opts));
 }
-async function loadMetaSafe(myEp = pollEpoch) {
+async function loadMetaSafe(myEp = pollEpoch, opts = {}) {
   try { return await loadMeta(); }
-  catch (e) { reportRefreshErr(`Map metadata refresh failed: ${e.message || e}`, myEp); return false; }
+  catch (e) { reportRefreshErr(`Map metadata refresh failed: ${e.message || e}`, myEp, opts); return false; }
 }
-async function refreshZonesSafe(myEp = pollEpoch) {
+async function refreshZonesSafe(myEp = pollEpoch, opts = {}) {
   try { return await refreshZones(); }
-  catch (e) { reportRefreshErr(`Zone refresh failed: ${e.message || e}`, myEp); return false; }
+  catch (e) { reportRefreshErr(`Zone refresh failed: ${e.message || e}`, myEp, opts); return false; }
 }
-async function reloadMetaForSave(myEp = pollEpoch) {
+async function reloadMetaForSave(myEp = pollEpoch, opts = {}) {
   try { await loadMeta(); return true; }
-  catch (e) { reportRefreshErr(`Map metadata refresh failed: ${e.message || e}`, myEp); return false; }
+  catch (e) { reportRefreshErr(`Map metadata refresh failed: ${e.message || e}`, myEp, opts); return false; }
+}
+async function reloadMetaForSaveWithErr(myEp) {
+  try { await loadMeta(); return { ok: true, err: '' }; }
+  catch (e) {
+    const err = `Map metadata refresh failed: ${e.message || e}`;
+    reportRefreshErr(err, myEp, { silentToast: true });
+    return { ok: false, err };
+  }
 }
 function formatSavedDockCalMsg(baseMsg, dc) {
   if (!dc) return '';
@@ -2030,20 +2052,25 @@ function formatSavedDockCalMsg(baseMsg, dc) {
   }
   return '';
 }
-async function finishSavedMap(r, myEp) {
-  warnKeepoutSync(r, myEp);
-  const metaOk = await reloadMetaForSave(myEp);
-  if (myEp !== pollEpoch) return;
-  refreshMapImgAt(buildMapUrl('t=' + Date.now()));
-  if (r.dock_calibration?.warning) showToast(`Dock calibration warning: ${r.dock_calibration.warning}`);
+function finishSavedMapFeedback(r, metaOk, metaErr) {
+  const koWarn = keepoutSyncWarnMsg(r);
+  const dockWarn = r.dock_calibration?.warning ? `Dock calibration warning: ${r.dock_calibration.warning}` : '';
+  const combinedToast = joinToastParts([koWarn, dockWarn, metaErr]);
+  if (combinedToast) showToast(combinedToast);
   const calMsg = metaOk ? formatSavedDockCalMsg(r.message, r.dock_calibration) : '';
   if (calMsg) setFoot(calMsg);
+}
+async function finishSavedMap(r, myEp) {
+  const { ok: metaOk, err: metaErr } = await reloadMetaForSaveWithErr(myEp);
+  if (myEp !== pollEpoch) return;
+  refreshMapImgAt(buildMapUrl('t=' + Date.now()));
+  finishSavedMapFeedback(r, metaOk, metaErr);
 }
 async function saveMap() {
   closeMenus();
   const myEp = pollEpoch;
   await withBusy('btn_save_map', async () => {
-    const r = await callApi('api/mapping/save', {});
+    const r = await callApi('api/mapping/save', {}, 'POST', { epoch: myEp });
     if (r && r.success !== false && myEp === pollEpoch) await finishSavedMap(r, myEp);
   });
 }
@@ -2051,20 +2078,20 @@ async function pauseOrResumeClean() {
   const isPaused = st.mission?.state === 'paused';
   await withBusy('btn_pause_resume', () => callApi(isPaused ? 'api/resume' : 'api/pause', {}));
 }
-async function runStopCleanApi(inMap) {
-  const myEp = pollEpoch;
-  const r = await callApi(inMap ? 'api/mapping/stop' : 'api/stop', {});
+async function runStopCleanApi(inMap, myEp = pollEpoch) {
+  const r = await callApi(inMap ? 'api/mapping/stop' : 'api/stop', {}, 'POST', { epoch: myEp });
   if (inMap && r) warnKeepoutSync(r, myEp);
 }
 async function stopClean() {
   const inMap = isMappingStackMode(st.stack_mode);
-  if (inMap && !(await uiConfirm('Stop the active mapping run? Unsaved progress may be lost.'))) return;
+  const myEp = pollEpoch;
+  if (inMap && (!(await uiConfirm('Stop the active mapping run? Unsaved progress may be lost.')) || floorChangedAbort(myEp))) return;
   if (inMap && !isMappingStackMode(st.stack_mode)) {
     const msg = 'Mapping run already ended.';
     setFoot(msg); showToast(msg); return;
   }
   setFoot(inMap ? 'Stopping mapping run...' : 'Stopping cleaning mission...');
-  await withBusy('btn_stop_clean', () => runStopCleanApi(inMap));
+  await withBusy('btn_stop_clean', () => runStopCleanApi(inMap, myEp));
 }
 async function returnToDock() {
   setFoot('Returning to dock...');
@@ -2363,13 +2390,16 @@ async function withZoneOp(key, fn) {
   zoneOpsInFlight.add(scopedKey);
   try { await fn(); } finally { zoneOpsInFlight.delete(scopedKey); }
 }
-async function finishZoneMutation(myEp) {
+async function finishZoneMutation(myEp, koWarn = '') {
   if (myEp !== pollEpoch) return;
   clearPlanOverlays();
-  await refreshZonesSafe(myEp);
+  const zOk = await refreshZonesSafe(myEp, { toastPrefix: koWarn });
+  if (zOk && koWarn && myEp === pollEpoch) showToast(koWarn);
 }
-async function refreshZonesIfSameFloor(myEp) {
-  if (myEp === pollEpoch) await refreshZonesSafe(myEp);
+async function refreshZonesIfSameFloor(myEp, koWarn = '') {
+  if (myEp !== pollEpoch) return;
+  const zOk = await refreshZonesSafe(myEp, { toastPrefix: koWarn });
+  if (zOk && koWarn && myEp === pollEpoch) showToast(koWarn);
 }
 function isFocusInDrawbar() {
   return !!document.getElementById('drawbar')?.contains?.(document.activeElement);
@@ -2415,11 +2445,10 @@ function buildDrawnZoneReq() {
 async function saveDrawnZone(myDrawEp, fromDrawbar) {
   const myEp = pollEpoch;
   const [url, payload] = buildDrawnZoneReq();
-  const r = await callApi(url, payload);
+  const r = await callApi(url, payload, 'POST', { epoch: myEp });
   if (!r || r.success === false) return false;
-  warnKeepoutSync(r, myEp);
   restoreDrawSavedFoot(myEp, myDrawEp, fromDrawbar, r.message);
-  await finishZoneMutation(myEp);
+  await finishZoneMutation(myEp, keepoutSyncWarnMsg(r));
   return true;
 }
 async function finishPoly() {
@@ -2434,10 +2463,9 @@ async function finishPoly() {
 async function toggleKeepout(id) {
   const myEp = pollEpoch;
   await withZoneOp(`zone:keepout:${id}`, async () => {
-    const r = await callApi(`api/zones/keepout/${encodeURIComponent(id)}/toggle`, {});
+    const r = await callApi(`api/zones/keepout/${encodeURIComponent(id)}/toggle`, {}, 'POST', { epoch: myEp });
     if (!r || r.success === false) return;
-    warnKeepoutSync(r, myEp);
-    await finishZoneMutation(myEp);
+    await finishZoneMutation(myEp, keepoutSyncWarnMsg(r));
   });
 }
 function floorChangedAbort(myEp) {
@@ -2447,12 +2475,11 @@ function floorChangedAbort(myEp) {
 }
 function warnKeepoutSync(r, myEp = pollEpoch) {
   if (myEp !== pollEpoch) return;
-  if (r && (r.keepout_sync_ok === false || r.nav2_reload_ok === false)) {
-    showToast(r.keepout_sync_msg || r.message || 'Keep-out mask sync failed');
-  }
+  const msg = keepoutSyncWarnMsg(r);
+  if (msg) showToast(msg);
 }
 async function finishZoneDel(r, myEp) {
-  if (r && r.success !== false) { warnKeepoutSync(r, myEp); await finishZoneMutation(myEp); return; }
+  if (r && r.success !== false) { await finishZoneMutation(myEp, keepoutSyncWarnMsg(r)); return; }
   if (r?.status === 404 && myEp === pollEpoch) { clearPlanOverlays(); await refreshZonesSafe(myEp); }
 }
 async function delKeepout(id) {
@@ -2600,8 +2627,12 @@ function makePlanAbortCtrl() {
   activePlanReq = req;
   return req;
 }
-function showPlanTimeout(mySeq, myEp) {
-  if (mySeq !== planOverlaySeq || myEp !== pollEpoch) return;
+function showPlanTimeout(req, mySeq, myEp) {
+  if (myEp !== pollEpoch) return;
+  if (mySeq !== planOverlaySeq) {
+    if (canShowPlanCancel(myEp) && isFootShowingStartMsg(req)) setFoot('Path planning cancelled.');
+    return;
+  }
   const msg = 'Path planning timed out after 90s.';
   setPlanStatsMsg(msg, 'polite');
   setFoot(msg);
@@ -2620,7 +2651,7 @@ function applyPlanCancel(req, isCurSeq) {
 }
 function handlePlanAbort(req, mySeq, myEp) {
   if (myEp === pollEpoch && !planBusyKind) setPlanStatsLive('polite');
-  if (req?.timedOut) { showPlanTimeout(mySeq, myEp); return; }
+  if (req?.timedOut) { showPlanTimeout(req, mySeq, myEp); return; }
   if (!canShowPlanCancel(myEp)) return;
   applyPlanCancel(req, mySeq === planOverlaySeq);
 }
@@ -2902,8 +2933,8 @@ async function submitToggleZoneRename(kind, id, name, myEp = pollEpoch) {
   const cur = cleanZoneItems(zones[toggleZoneListKey(kind)]).find(z => z.id === id);
   if (!cur) { setFoot('Zone no longer exists.'); return; }
   const url = kind === 'brush_off' ? 'api/zones/brush_off' : 'api/zones/keepout';
-  const r = await callApi(url, { id: cur.id, name, update_only: true });
-  if (r && r.success !== false) { warnKeepoutSync(r, myEp); await refreshZonesIfSameFloor(myEp); }
+  const r = await callApi(url, { id: cur.id, name, update_only: true }, 'POST', { epoch: myEp });
+  if (r && r.success !== false) await refreshZonesIfSameFloor(myEp, keepoutSyncWarnMsg(r));
 }
 async function renameToggleZone(kind, item, fallbackName) {
   const myEp = pollEpoch;
@@ -4295,33 +4326,36 @@ function syncActiveRobotBackendNow() {
   syncButtonStates();
   if (prevBk) void poll();
 }
-async function applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots, editSnap = null) {
-  if (reloadRobots) clearTuningCommitForRobot(currentRobotObj()?.id || '');
+function clearCalibRobotTuningIfReload(reloadRobots, myRobotId) {
+  if (reloadRobots) clearTuningCommitForRobot(myRobotId || currentRobotObj()?.id || '');
+}
+async function applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots, editSnap = null, myPollEp = pollEpoch, myRobotId = '') {
+  clearCalibRobotTuningIfReload(reloadRobots, myRobotId);
   const ok = reloadRobots ? await loadRobots() : true;
   if (reloadRobots && ok) syncActiveRobotBackendNow();
   if (isCalibModalFresh(myEp, mySeq)) finalizeCalibSaveView(res, okMsg, reloadRobots, ok, editSnap);
-  refreshMetaWithNotice();
+  refreshMetaWithNotice(myPollEp);
 }
 function reportCalibSaveFail(res, failMsg, myEp, mySeq) {
   const errMsg = res?.message || res?.error || failMsg;
   if (isCalibModalFresh(myEp, mySeq)) { calibPreserveErr = true; setCalibStatusText(errMsg, true); }
   else showToast(errMsg);
 }
-async function finishCalibSaveRes(res, okMsg, failMsg, myEp, mySeq, reloadRobots, editSnap = null) {
+async function finishCalibSaveRes(res, okMsg, failMsg, myEp, mySeq, reloadRobots, editSnap = null, myPollEp = pollEpoch, myRobotId = '') {
   if (!res || res.success === false) { reportCalibSaveFail(res, failMsg, myEp, mySeq); return; }
-  clearPlanOverlays();
-  await applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots, editSnap);
+  if (myPollEp === pollEpoch) clearPlanOverlays();
+  await applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots, editSnap, myPollEp, myRobotId);
   if (!calibModalVisible()) showToast(okMsg);
 }
 async function saveManualCalib() {
   if (calibActionBlocked('btn_cal_save_manual', false)) return;
   const parsed = readManualCalibPayload();
   if (parsed.error) { calibPreserveErr = true; setCalibStatusText(parsed.error, true); return; }
-  const myEp = calibModalEpoch, mySeq = ++calibLoadSeq;
+  const myEp = calibModalEpoch, mySeq = ++calibLoadSeq, myPollEp = pollEpoch, myRobotId = currentRobotObj()?.id || '';
   const editSnap = { manSeq: calibManualEditSeq, modSeq: calibModelEditSeq };
   await runCalibModalOp('btn_cal_save_manual', async () => {
     const res = await callApi('api/calibration/manual', parsed.payload, 'POST', { silentToast: true });
-    await finishCalibSaveRes(res, 'Manual calibration saved.', 'Failed to save manual calibration.', myEp, mySeq, false, editSnap);
+    await finishCalibSaveRes(res, 'Manual calibration saved.', 'Failed to save manual calibration.', myEp, mySeq, false, editSnap, myPollEp, myRobotId);
   });
 }
 function presetBackendFor(existing, model) {
@@ -4344,11 +4378,11 @@ async function loadCalibModelPreset() {
   const model = document.getElementById('cal_model_select')?.value || 'neato_d3_d7';
   const myEp = calibModalEpoch;
   if (!(await confirmLoadCalibPreset(model)) || !canProceedAfterCalibConfirm(myEp)) return;
-  const mySeq = ++calibLoadSeq;
+  const mySeq = ++calibLoadSeq, myPollEp = pollEpoch, myRobotId = currentRobotObj()?.id || '';
   const editSnap = { manSeq: calibManualEditSeq, modSeq: calibModelEditSeq };
   await runCalibModalOp('btn_cal_load_preset', async () => {
     const res = await callApi('api/calibration/preset', { model }, 'POST', { silentToast: true });
-    await finishCalibSaveRes(res, `Loaded ${model} defaults.`, 'Failed to load model defaults.', myEp, mySeq, true, editSnap);
+    await finishCalibSaveRes(res, `Loaded ${model} defaults.`, 'Failed to load model defaults.', myEp, mySeq, true, editSnap, myPollEp, myRobotId);
   });
 }
 function autoCalResMsg(res, isErr) {
@@ -4475,7 +4509,12 @@ async function reloadRobotSwitchAssets() {
   renderRobotControls();
   const metaOk = await loadMetaSafe();
   const zonesOk = metaOk ? await refreshZonesSafe() : false;
-  return flOk && metaOk && zonesOk;
+  return { ok: flOk && metaOk && zonesOk, specificToast: !metaOk || !zonesOk };
+}
+function handleSwitchAssetsFail(assets) {
+  floorReloadDirty = true;
+  syncButtonStates();
+  if (!assets.specificToast) showToast('Robot switched, but failed to reload map/zones.');
 }
 async function finishSwitchRobotOk(res, robotId) {
   const hasRobots = Array.isArray(res?.robots);
@@ -4497,12 +4536,8 @@ async function finishSwitchRobotOk(res, robotId) {
   resetRobotSwitchFloorState();
   resetRobotTelemetryState(res?.robot);
   if (!hasRobots) await loadRobots();
-  if (!(await reloadRobotSwitchAssets())) {
-    floorReloadDirty = true;
-    syncButtonStates();
-    showToast('Robot switched, but failed to reload map/zones.');
-    return;
-  }
+  const assets = await reloadRobotSwitchAssets();
+  if (!assets.ok) { handleSwitchAssetsFail(assets); return; }
   lastActiveFloor = activeFloorId;
   floorReloadDirty = false;
   restoreFootAfterRecovery((t) => isFloorAssetErrTxt(t) || t.startsWith('Floor list refresh failed:'));
@@ -4691,10 +4726,10 @@ function normRobotField(k, v, ref = null) {
   if (k === 'port') return Number(v);
   return k === 'robot_backend' ? defaultRobotBackend(v, ref?.model || '') : String(v ?? '');
 }
-function maybeRefreshActiveMeta(res, editId, clearOverlays = true) {
+function maybeRefreshActiveMeta(res, editId, clearOverlays = true, myPollEp = pollEpoch) {
   if (editId && editId === res.active_robot) {
-    if (clearOverlays) clearPlanOverlays();
-    refreshMetaWithNotice();
+    if (clearOverlays && myPollEp === pollEpoch) clearPlanOverlays();
+    refreshMetaWithNotice(myPollEp);
   }
 }
 function needsExplicitBackendOnModelSwap(existing, out, payload) {
@@ -4723,18 +4758,18 @@ function sameActiveRobotRes(res) {
 function maybeSyncEditedActiveBackend(res, editId, committed) {
   if (committed && (!editId || editId === res.active_robot)) syncActiveRobotBackendNow();
 }
-function finishRobotSaveMetaAndToast(res, editId, committed, clearOverlays) {
+function finishRobotSaveMetaAndToast(res, editId, committed, clearOverlays, myPollEp = pollEpoch) {
   maybeSyncEditedActiveBackend(res, editId, committed);
-  if (committed || sameActiveRobotRes(res)) maybeRefreshActiveMeta(res, editId, clearOverlays);
+  if (committed || sameActiveRobotRes(res)) maybeRefreshActiveMeta(res, editId, clearOverlays, myPollEp);
   const base = editId ? 'Robot updated.' : 'Robot added.';
   showToast(committed ? base : `${base} Refreshing robot list...`);
 }
-function applyRobotSaveRes(res, editId, myEp, clearOverlays = true, startSeq = -1) {
+function applyRobotSaveRes(res, editId, myEp, clearOverlays = true, startSeq = -1, myPollEp = pollEpoch) {
   if (!res || res.success === false) { handleRobotSaveErr(res, myEp); return; }
   clearEditTuningIfModelChanged(editId, clearOverlays);
   const committed = commitRobotsData(res, true, startSeq);
   if (myEp === robotModalEpoch) closeRobotModal();
-  finishRobotSaveMetaAndToast(res, editId, committed, clearOverlays);
+  finishRobotSaveMetaAndToast(res, editId, committed, clearOverlays, myPollEp);
 }
 function effectiveNextBackend(existing, payload) {
   if (payload.robot_backend) return defaultRobotBackend(payload.robot_backend, payload.model || existing.model);
@@ -4762,8 +4797,8 @@ async function submitRobotSave(editId, body, myEp) {
   const url = editId ? `api/robots/${encodeURIComponent(editId)}` : 'api/robots';
   await withBusy('rd_save', async () => {
     const clearOv = !editId || 'model' in body;
-    const startSeq = robotsLoadSeq;
-    applyRobotSaveRes(await callApi(url, body, editId ? 'PATCH' : 'POST', { silentToast: true }), editId, myEp, clearOv, startSeq);
+    const startSeq = robotsLoadSeq, myPollEp = pollEpoch;
+    applyRobotSaveRes(await callApi(url, body, editId ? 'PATCH' : 'POST', { silentToast: true }), editId, myEp, clearOv, startSeq, myPollEp);
   });
 }
 async function saveRobotModal(ev) {
@@ -5308,7 +5343,7 @@ function handleAutoCalStatusErr(data) {
   scheduleCalibPoll(false);
   return { done: false, preserveStatus: true };
 }
-function finishAutoCalStatus(data) {
+function finishAutoCalStatus(data, myPollEp = pollEpoch) {
   autoCalActive = false;
   activeCalibFlag = false;
   calibCancelPending = false;
@@ -5322,15 +5357,16 @@ function finishAutoCalStatus(data) {
     calibPreserveWasBlocked = !isErr && isCalibHardBlocked(!!st.status?.engaged);
     setCalibStatusText(msg, isErr);
   }
-  refreshMetaWithNotice();
+  refreshMetaWithNotice(myPollEp);
   void poll();
   return { done: true, preserveStatus: !!msg };
 }
 async function pollAutoCalStatus(mySeq) {
+  const myPollEp = pollEpoch;
   const data = await apiRequest('api/calibration/auto_status', null, 'GET');
   if (mySeq !== calibLoadSeq) return { done: false, preserveStatus: false };
   if (!data || data.success === false) return handleAutoCalStatusErr(data);
-  if (data.active === false) return finishAutoCalStatus(data);
+  if (data.active === false) return finishAutoCalStatus(data, myPollEp);
   renderAutoCalStatus(data);
   return { done: false, preserveStatus: false };
 }
@@ -5414,27 +5450,27 @@ function maybeClearCalibModelDirty(modSeqSnap, clearModelDirty) {
   calibModelDirty = false;
   populateCalibModelSelect();
 }
-function clearCalibDirtyOnSave(res, okMsg, manSeqSnap = null, errTxt = '', modSeqSnap = null, clearModelDirty = false) {
+function clearCalibDirtyOnSave(res, okMsg, manSeqSnap = null, errTxt = '', modSeqSnap = null, clearModelDirty = false, myPollEp = pollEpoch) {
   if (!(res?.saved || okMsg.includes('Calibration saved'))) return;
   if (!errTxt && (manSeqSnap === null || manSeqSnap === calibManualEditSeq)) calibManualDirty = false;
   if (!errTxt) maybeClearCalibModelDirty(modSeqSnap, clearModelDirty);
-  refreshMetaWithNotice();
+  refreshMetaWithNotice(myPollEp);
 }
-function handleStaleCalibActionRes(res) {
-  if (res?.saved) refreshMetaWithNotice();
+function handleStaleCalibActionRes(res, myPollEp = pollEpoch) {
+  if (res?.saved && myPollEp === pollEpoch) refreshMetaWithNotice(myPollEp);
   const errTxt = res?.success === false ? (res.error || res.message || 'Calibration failed') : calibResError(res);
   if (errTxt) showToast(errTxt);
 }
-async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, onlyWhileActive = false, myActSeq = calibActionSeq, manSeqSnap = null, modSeqSnap = null, clearModelDirty = false) {
+async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, onlyWhileActive = false, myActSeq = calibActionSeq, manSeqSnap = null, modSeqSnap = null, clearModelDirty = false, myPollEp = pollEpoch) {
   if (myActSeq !== calibActionSeq) { maybeRefreshStaleActiveCalib(res, actionEpoch); return; }
-  if (calibActionStale(actionEpoch)) { handleStaleCalibActionRes(res); return; }
+  if (calibActionStale(actionEpoch)) { handleStaleCalibActionRes(res, myPollEp); return; }
   if (res?.success === false) {
     calibLoadSeq++; scheduleCalibPoll(isCalibOn()); calibCancelPending = false; calibPollErrShown = false; calibPreserveErr = true;
     setCalibStatusText(`ERROR: ${res.error || res.message || 'Calibration failed'}`, true);
     return;
   }
   const errTxt = calibResError(res);
-  clearCalibDirtyOnSave(res, okMsg, manSeqSnap, errTxt, modSeqSnap, clearModelDirty);
+  clearCalibDirtyOnSave(res, okMsg, manSeqSnap, errTxt, modSeqSnap, clearModelDirty, myPollEp);
   syncCancelPendingFlag(res, onlyWhileActive);
   applyImmediateCalibRes(res, okMsg, onlyWhileActive);
   applyCalibOkMsg(okMsg, onlyWhileActive, errTxt);
@@ -5443,9 +5479,9 @@ async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, o
   await refreshCalib(errTxt ? { preserveStatus: true } : calibRefreshOpts(okMsg, onlyWhileActive));
 }
 async function execCalibActionReq(url, body, okMsg, onlyWhileActive = false, myActSeq = calibActionSeq, clearModelDirty = false) {
-  const actionEpoch = calibModalEpoch, manSeqSnap = calibManualEditSeq, modSeqSnap = calibModelEditSeq;
+  const actionEpoch = calibModalEpoch, myPollEp = pollEpoch, manSeqSnap = calibManualEditSeq, modSeqSnap = calibModelEditSeq;
   try {
-    await handleCalibActionRes(await apiRequest(url, body), okMsg, actionEpoch, onlyWhileActive, myActSeq, manSeqSnap, modSeqSnap, clearModelDirty);
+    await handleCalibActionRes(await apiRequest(url, body), okMsg, actionEpoch, onlyWhileActive, myActSeq, manSeqSnap, modSeqSnap, clearModelDirty, myPollEp);
   } catch (e) {
     if (!calibActionStale(actionEpoch) && myActSeq === calibActionSeq) handleCalibActionError(e);
     else if (!isAbortError(e)) showToast(e?.message || 'Calibration request failed');
