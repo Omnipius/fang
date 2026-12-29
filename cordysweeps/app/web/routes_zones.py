@@ -232,7 +232,7 @@ def _sync_keepout_and_publish(mgr) -> dict:
     try:
         return mgr.sync_keepout_mask()
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
-        mgr.keepout_sync_ok, mgr.keepout_sync_msg, mgr._keepout_sync_local_err = False, str(exc), True
+        from web.routes_map_helpers import set_keepout_sync_state; set_keepout_sync_state(mgr, False, str(exc), True)
         return {"keepout_sync_ok": False, "keepout_sync_msg": str(exc), "nav2_reload_ok": False, "message": str(exc)}
     finally:
         _publish_discovery(mgr)

@@ -35,7 +35,7 @@ def _mqtt_sync_keepout_safe(mgr) -> None:
     try:
         mgr.sync_keepout_mask()
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
-        mgr.keepout_sync_ok, mgr.keepout_sync_msg, mgr._keepout_sync_local_err = False, str(exc), True
+        from web.routes_map_helpers import set_keepout_sync_state; set_keepout_sync_state(mgr, False, str(exc), True)
         mgr.get_logger().warning(f"MQTT keepout mask sync failed: {exc}")
 def mqtt_toggle_keepout(mgr, kid, val) -> None:
     from web.routes_map import _MAPPING_OP_LOCK

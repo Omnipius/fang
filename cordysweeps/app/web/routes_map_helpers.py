@@ -349,16 +349,34 @@ async def read_strict_json_bool(request, key: str, default: bool) -> tuple:
         return None, str(exc)
 
 
+def _write_keepout_sync_fields(mgr, ok: bool, msg: str, local_err: bool) -> None:
+    mgr.keepout_sync_ok = ok
+    mgr.keepout_sync_msg = msg
+    mgr._keepout_sync_local_err = local_err
+    mgr._state_cache_val = None
+    mgr._state_cache_ts = 0.0
+
+
+def set_keepout_sync_state(mgr, ok: bool, msg: str, local_err: bool) -> None:
+    """Update keepout sync flags and invalidate state cache atomically."""
+    lock = getattr(mgr, "_state_lock", None)
+    if lock is None:
+        _write_keepout_sync_fields(mgr, ok, msg, local_err)
+        return
+    with lock:
+        _write_keepout_sync_fields(mgr, ok, msg, local_err)
+
+
 def safe_recompute_rooms(mgr, map_pgm: str) -> list:
     """Recompute rooms safely; skip and flag keepout status when zones.json is corrupt."""
     zm = mgr.zones_mgr
     if getattr(zm, "_corrupt_on_disk", False) is True:
-        mgr.keepout_sync_ok, mgr.keepout_sync_msg, mgr._keepout_sync_local_err = False, "Keepout sync skipped (corrupt zones.json)", True
+        set_keepout_sync_state(mgr, False, "Keepout sync skipped (corrupt zones.json)", True)
         return []
     try:
         return zm.recompute_rooms(mgr.meta, map_pgm)
     except RuntimeError:
-        mgr.keepout_sync_ok, mgr.keepout_sync_msg, mgr._keepout_sync_local_err = False, "Keepout sync skipped (corrupt zones.json)", True
+        set_keepout_sync_state(mgr, False, "Keepout sync skipped (corrupt zones.json)", True)
         return []
 
 

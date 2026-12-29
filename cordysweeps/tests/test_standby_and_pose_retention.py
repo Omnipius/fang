@@ -271,6 +271,64 @@ class PoseRetentionTests(unittest.TestCase):
                     paths.create_floor("Basement", data_dir=td)
             self.assertFalse(os.path.exists(os.path.join(td, "floors", "basement")))
 
+    def test_cliff_retract_hold_expiry_contract(self):
+        path = os.path.abspath(os.path.join(APP_DIR, "..", "..", "firmware", "esp32_bridge", "parts", "35_motion_control.h"))
+        with open(path, "r", encoding="utf-8") as fp:
+            src = fp.read()
+        self.assertIn("if (cliff_retract_hold_until_ms != 0 && !ms_before(now_ms, cliff_retract_hold_until_ms))", src)
+        self.assertIn("if (!cliff_hold_active(now_ms)) cliff_retract_hold_until_ms = 0;", src)
+
+    def test_set_keepout_sync_state_updates_flags_and_clears_cache(self):
+        from web.routes_map_helpers import set_keepout_sync_state
+        unlocked = SimpleNamespace(keepout_sync_ok=True, keepout_sync_msg="ok", _keepout_sync_local_err=False, _state_cache_val={"x": 1}, _state_cache_ts=9.0)
+        set_keepout_sync_state(unlocked, False, "corrupt", True)
+        self.assertEqual((unlocked.keepout_sync_ok, unlocked.keepout_sync_msg, unlocked._keepout_sync_local_err), (False, "corrupt", True))
+        self.assertIsNone(unlocked._state_cache_val)
+        self.assertEqual(unlocked._state_cache_ts, 0.0)
+        locked = SimpleNamespace(_state_lock=threading.Lock(), keepout_sync_ok=False, keepout_sync_msg="err", _keepout_sync_local_err=True, _state_cache_val={"y": 2}, _state_cache_ts=5.0)
+        set_keepout_sync_state(locked, True, "Standby (2 active)", False)
+        self.assertEqual((locked.keepout_sync_ok, locked.keepout_sync_msg, locked._keepout_sync_local_err), (True, "Standby (2 active)", False))
+        self.assertEqual(locked._state_cache_ts, 0.0)
+
+    def test_mapping_keepout_status_preserves_local_error_and_flags_corrupt(self):
+        from web.mapping_mixin import MappingManagerMixin
+        mm = SimpleNamespace(_state_lock=threading.Lock(), keepout_sync_ok=False, keepout_sync_msg="disk full", _keepout_sync_local_err=True, zones_mgr=SimpleNamespace(_corrupt_on_disk=False))
+        MappingManagerMixin._set_mapping_keepout_status(mm)
+        self.assertEqual((mm.keepout_sync_ok, mm.keepout_sync_msg, mm._keepout_sync_local_err), (False, "disk full", True))
+        mm._keepout_sync_local_err = False
+        MappingManagerMixin._set_mapping_keepout_status(mm)
+        self.assertEqual((mm.keepout_sync_ok, mm.keepout_sync_msg, mm._keepout_sync_local_err), (True, "Mapping Active", False))
+        mm.zones_mgr._corrupt_on_disk = True
+        MappingManagerMixin._set_mapping_keepout_status(mm)
+        self.assertEqual((mm.keepout_sync_ok, mm._keepout_sync_local_err), (False, True))
+
+    def test_post_save_keepout_refresh_propagates_corrupt_and_exception(self):
+        from web.mapping_mixin import MappingManagerMixin
+        from web.nav2_manager import Nav2Manager
+        mm = SimpleNamespace(
+            _state_lock=threading.Lock(), meta={}, last_preview={}, logger=MagicMock(),
+            keepout_sync_ok=True, keepout_sync_msg="", _keepout_sync_local_err=False,
+            _state_cache_val=None, _state_cache_ts=0.0, zones_version=0, mqtt_bridge=None,
+            zones_mgr=SimpleNamespace(recompute_rooms=MagicMock(return_value=[]), compile_keepout_mask=MagicMock(return_value={"skipped_corrupt": True})),
+            _apply_standby_keepout_status=lambda c: Nav2Manager._apply_standby_keepout_status(mm, c),
+            _stop_mapping_rpc_quiet=MagicMock(),
+            _default_status_fn=lambda: {}, error_state=None, last_amcl=[0.0, 0.0, 0.0], has_known_pose=False,
+        )
+        mm.stop_stack = lambda: nmh.apply_idle_mode(mm, 0)
+        mm._refresh_after_map_save = lambda: MappingManagerMixin._refresh_after_map_save(mm)
+        mm._record_post_save_refresh_error = lambda lbl, exc: MappingManagerMixin._record_post_save_refresh_error(mm, lbl, exc)
+        with patch("web.mapping_mixin.load_map_meta", return_value={}), patch("web.routes_zones.bump_zones_version"):
+            MappingManagerMixin._refresh_after_map_save(mm)
+        self.assertFalse(mm.keepout_sync_ok)
+        self.assertTrue(mm._keepout_sync_local_err)
+        mm.keepout_sync_ok, mm.keepout_sync_msg, mm._keepout_sync_local_err = True, "ok", False
+        mm._refresh_after_map_save = MagicMock(side_effect=OSError("readonly fs"))
+        with patch.object(nmh, "maybe_persist_pose"):
+            MappingManagerMixin._finalize_saved_mapping(mm)
+        self.assertFalse(mm.keepout_sync_ok)
+        self.assertTrue(mm._keepout_sync_local_err)
+        self.assertIn("readonly fs", mm.keepout_sync_msg)
+
 
 if __name__ == "__main__":
     unittest.main()

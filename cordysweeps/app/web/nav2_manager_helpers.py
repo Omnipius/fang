@@ -473,7 +473,7 @@ def _keepout_sync_result(ok: bool, code: int, count: int, msg: str, skipped: boo
 
 
 def _apply_keepout_result(mgr, ok: bool, msg: str, code: int, count: int, skipped: bool = False) -> dict:
-    mgr.keepout_sync_ok, mgr.keepout_sync_msg, mgr._keepout_sync_local_err = ok, msg, (not ok)
+    from web.routes_map_helpers import set_keepout_sync_state; set_keepout_sync_state(mgr, ok, msg, (not ok))
     return _keepout_sync_result(ok, code, count, msg, skipped=skipped)
 
 

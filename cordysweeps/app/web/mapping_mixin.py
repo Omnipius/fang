@@ -60,10 +60,11 @@ class MappingManagerMixin:
         return {**res, "stack_mode": self.stack_mode}
 
     def _set_mapping_keepout_status(self) -> None:
+        from web.routes_map_helpers import set_keepout_sync_state
         if getattr(getattr(self, "zones_mgr", None), "_corrupt_on_disk", False) is True:
-            self.keepout_sync_ok, self.keepout_sync_msg, self._keepout_sync_local_err = False, "Keepout sync skipped (corrupt zones.json)", True
-            return
-        self.keepout_sync_ok, self.keepout_sync_msg, self._keepout_sync_local_err = True, "Mapping Active", False
+            set_keepout_sync_state(self, False, "Keepout sync skipped (corrupt zones.json)", True)
+        elif not getattr(self, "_keepout_sync_local_err", False):
+            set_keepout_sync_state(self, True, "Mapping Active", False)
 
     def _handle_remap_not_ready(self, reason: str, timeout_s: float) -> dict:
         if reason == "timeout":
@@ -100,7 +101,8 @@ class MappingManagerMixin:
         self.meta = load_map_meta()
         self.last_preview = {"waypoints": [], "segments": [], "stats": {}}
         self.zones_mgr.recompute_rooms(self.meta, ap["map_pgm"])
-        self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
+        compiled = self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
+        self._apply_standby_keepout_status(compiled)
         from web.routes_zones import bump_zones_version
         bump_zones_version(self)
         if getattr(self, "mqtt_bridge", None):
@@ -117,11 +119,16 @@ class MappingManagerMixin:
         except Exception:
             pass
 
+    def _record_post_save_refresh_error(self, label: str, exc: Exception) -> None:
+        from web.routes_map_helpers import set_keepout_sync_state
+        set_keepout_sync_state(self, False, f"Post-save keepout refresh failed: {exc}", True)
+        self.logger.warning(f"{label}: {exc}")
+
     def _finalize_saved_mapping(self):
         try:
             self._refresh_after_map_save()
         except Exception as exc:
-            self.logger.warning(f"Post-save room/keepout refresh warning: {exc}")
+            self._record_post_save_refresh_error("Post-save room/keepout refresh warning", exc)
         finally:
             self._stop_mapping_rpc_quiet()
             self.stop_stack()
@@ -165,7 +172,7 @@ class MappingManagerMixin:
         try:
             self._refresh_after_map_save()
         except Exception as exc:
-            self.logger.warning(f"Post-stop map refresh warning: {exc}")
+            self._record_post_save_refresh_error("Post-stop map refresh warning", exc)
 
     def stop_mapping(self) -> dict:
         saved_explore = self._stop_active_mapping_rpc() if self._in_mapping_or_remap() else False

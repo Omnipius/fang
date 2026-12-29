@@ -289,11 +289,12 @@ def _snapshot_mgr_floor(mgr, mission=None) -> tuple:
 
 
 def _restore_mgr_floor(mgr, snap: tuple, mission=None) -> None:
+    from web.routes_map_helpers import set_keepout_sync_state
     from web.routes_zones import set_zones_mgr_and_bump
     (mgr.meta, prev_zm, mgr.last_amcl, mgr.has_known_pose,
      mgr.last_preview, mgr._last_pose_save_ts, mgr._last_saved_pose,
-     prev_zv, mgr.error_state, mgr.keepout_sync_ok, mgr.keepout_sync_msg, amcl, msnap) = snap
-    mgr._keepout_sync_local_err = (not mgr.keepout_sync_ok)
+     prev_zv, mgr.error_state, ks_ok, ks_msg, amcl, msnap) = snap
+    set_keepout_sync_state(mgr, ks_ok, ks_msg, not ks_ok)
     set_zones_mgr_and_bump(mgr, prev_zm, floor_val=prev_zv)
     if amcl is not None and isinstance(getattr(mgr, "latest_status", None), dict):
         mgr.latest_status["amcl"] = amcl

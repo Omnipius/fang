@@ -4061,10 +4061,13 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
   }
 
   if (ctrl_mode == MODE_IDLE && fabsf(v_cmd) < 0.015f && fabsf(w_cmd) < 0.03f) {
+    if (cliff_retract_hold_until_ms != 0 && !ms_before(now_ms, cliff_retract_hold_until_ms)) {
+      cliff_retract_hold_until_ms = 0;
+    }
     if (retract_hold_until_ms != 0) {
       if (ms_before(now_ms, retract_hold_until_ms)) return;
       retract_hold_until_ms = 0;
-      cliff_retract_hold_until_ms = 0;
+      if (!cliff_hold_active(now_ms)) cliff_retract_hold_until_ms = 0;
       wheels_moving = false;
       v_cmd = 0.0f;
       w_cmd = 0.0f;
