@@ -36,7 +36,7 @@ IR_PASSTHROUGH_BARRIER = 10
 IR_CLOSER_LOW = 40
 IR_RECESSED = 160
 
-HA_MIRROR_DIR = "/homeassistant/neato_nav2"
+HA_MIRROR_DIR = "/homeassistant/vacra"
 
 
 def _now_iso() -> str:

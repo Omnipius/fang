@@ -59,7 +59,7 @@ class RemapHardeningTests(unittest.TestCase):
         ):
             res = mapper.checkpoint_mapping(tag="entryway")
         self.assertTrue(res["success"])
-        self.assertEqual([p.replace("\\", "/") for p in written_dirs], ["/data/maps/checkpoint", "/homeassistant/neato_nav2/checkpoint"])
+        self.assertEqual([p.replace("\\", "/") for p in written_dirs], ["/data/maps/checkpoint", "/homeassistant/vacra/checkpoint"])
         self.assertEqual(mapper.last_pg[0].replace("\\", "/"), "/data/maps/checkpoint")
         self.assertEqual(mapper.last_pg[1], "map_checkpoint")
 
@@ -270,6 +270,17 @@ class RemapHardeningTests(unittest.TestCase):
             "silent_host",
         ):
             self.assertIn(token, src)
+
+
+    def test_addon_slug_and_mirror_defaults_use_vacra(self):
+        import kinematics_calibrator
+        import map_layers
+        cfg_path = os.path.abspath(os.path.join(APP_DIR, "..", "config.yaml"))
+        with open(cfg_path, encoding="utf-8") as fp:
+            cfg_txt = fp.read()
+        self.assertIn('slug: "vacra"', cfg_txt)
+        self.assertEqual(map_layers.HA_MIRROR_DIR, "/homeassistant/vacra")
+        self.assertEqual(kinematics_calibrator.MIRROR_KINEMATICS_PATH, "/homeassistant/vacra/kinematics.json")
 
 
 if __name__ == "__main__":

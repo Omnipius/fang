@@ -62,7 +62,7 @@ class TestMirrorBatchAndPreviewIsolationHomePortability(unittest.TestCase):
 
     def test_furniture_commit_hash_sync_and_three_mirror_gates(self):
         with tempfile.TemporaryDirectory() as td:
-            mir_base = os.path.join(td, "neato_nav2")
+            mir_base = os.path.join(td, "vacra")
             ha_floor = os.path.join(mir_base, "upstairs")
             maps_d = os.path.join(td, "maps")
             os.makedirs(maps_d, exist_ok=True)

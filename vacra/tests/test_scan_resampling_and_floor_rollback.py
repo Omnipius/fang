@@ -153,7 +153,7 @@ class TestScanResamplingAndFloorRollbackHomePortability(unittest.TestCase):
 
     def test_non_default_floor_mirror_available_when_only_parent_exists(self):
         with tempfile.TemporaryDirectory() as td:
-            mirror_base = os.path.join(td, "neato_nav2")
+            mirror_base = os.path.join(td, "vacra")
             floor_mir = os.path.join(mirror_base, "upstairs")
             with patch.dict(os.environ, {"NEATO_HA_MIRROR_DIR": mirror_base}, clear=False):
                 ok, base = web_paths.ha_mirror_root_available()

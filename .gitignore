@@ -140,6 +140,6 @@ __pycache__/
 .pytest_cache/
 .coverage
 .coverage.*
-neato_nav2/coverage.xml
-neato_nav2/lcov.info
+vacra/coverage.xml
+vacra/lcov.info
 *.tmp.*.pgm

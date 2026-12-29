@@ -100,7 +100,7 @@ class TestQuotedYamlAndStopWheelsGuardsHomePortability(unittest.TestCase):
 
     def test_default_outlines_respects_mirror_availability_and_non_ascii_floor_dedupe(self):
         with tempfile.TemporaryDirectory() as dd:
-            missing_mir = os.path.join(dd, "nonexistent_parent", "neato_nav2")
+            missing_mir = os.path.join(dd, "nonexistent_parent", "vacra")
             with patch.dict(os.environ, {"NEATO_DATA_DIR": dd, "NEATO_HA_MIRROR_DIR": missing_mir}):
                 self.assertTrue(_default_furniture_outlines_path().startswith(dd))
                 f1 = wp.create_floor("二階", data_dir=dd)

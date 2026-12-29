@@ -41,7 +41,7 @@ __all__ = [
 ]
 
 KINEMATICS_PATH = "/data/kinematics.json"
-MIRROR_KINEMATICS_PATH = "/homeassistant/neato_nav2/kinematics.json"
+MIRROR_KINEMATICS_PATH = "/homeassistant/vacra/kinematics.json"
 
 DEFAULT_KINEMATICS = {
     "chassis_shape": "d_shape",

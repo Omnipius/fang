@@ -34,16 +34,16 @@ Flash the ESP32 attached to your Neato vacuum, add it to Home Assistant, and not
 
 1. Go to **Settings -> Add-ons -> Add-on Store -> Repositories**.
 2. Add your GitHub fork URL (`https://github.com/Omnipius/vacra` or your own fork).
-3. Install **Vac'Ra** (`slug: neato_nav2`, preserved for seamless in-place upgrades).
+3. Install **Vac'Ra** (`slug: vacra`).
 
 ### 3. Map Your Home (or Supply an Existing Map)
 
-- **Option A — Built-in "Map Home" / "Quiet Auto-Map":** Place the Neato on its dock, open the Ingress UI, and start mapping (`POST /api/mapping/start`). Click **Save Map** (`POST /api/mapping/save`) to store `/config/neato_nav2/map.{pgm,yaml}` (mounted inside the add-on container at `/homeassistant/neato_nav2/`) and compute initial dock calibration.
-- **Option B — Existing ROS Floorplan Map:** Copy `map.pgm` and `map.yaml` (`image: map.pgm`) to `/config/neato_nav2/` (`/homeassistant/neato_nav2/` inside the container) and restart the add-on.
+- **Option A — Built-in "Map Home" / "Quiet Auto-Map":** Place the Neato on its dock, open the Ingress UI, and start mapping (`POST /api/mapping/start`). Click **Save Map** (`POST /api/mapping/save`) to store `/config/vacra/map.{pgm,yaml}` (mounted inside the add-on container at `/homeassistant/vacra/`) and compute initial dock calibration.
+- **Option B — Existing ROS Floorplan Map:** Copy `map.pgm` and `map.yaml` (`image: map.pgm`) to `/config/vacra/` (`/homeassistant/vacra/` inside the container) and restart the add-on.
 
 ### 4. Calibrate Robot Kinematics
 
-Ensure Nav2/cleaning is idle, open the Ingress UI, and run **Calibrate** (4-step sequence: `right_wall`, `front_wall`, `rear_wall`, `spin`). Click **Save Calibration** to persist `/data/kinematics.json` (mirrored to `/config/neato_nav2/kinematics.json`).
+Ensure Nav2/cleaning is idle, open the Ingress UI, and run **Calibrate** (4-step sequence: `right_wall`, `front_wall`, `rear_wall`, `spin`). Click **Save Calibration** to persist `/data/kinematics.json` (mirrored to `/config/vacra/kinematics.json`).
 
 - `vacra_driver.py` sends `#GEOM2` on `proto >= 2` bridges (or legacy `#GEOM` on older firmware) after every `#AUTO ON` handshake — no recompile required.
 - Reference calibrated Botvac D3 defaults: `wheel_base_m = 0.2555 m`, `d_front_x = 0.1525 m`, `d_half_w = 0.1680 m`, `d_rear_r = 0.1836 m`, `laser_x_offset = -0.0929 m`, `wall_sensor_zero_mm = 0.0 mm` (calibrate step 1 for your unit's right-wall IR zero offset).
@@ -62,7 +62,7 @@ Ensure Nav2/cleaning is idle, open the Ingress UI, and run **Calibrate** (4-step
 | `robot_port` | `9100` | TCP port of `vacra_bridge.h` |
 | `bridge_switch_entity` | `""` | Optional HA switch toggled on Engage/Disengage; leave blank for standalone always-on TCP:9100 bridge (set `NEATO_ESPHOME_HTTP_SWITCH=1` for legacy port-80 HTTP switch fallback) |
 | `robot_name` | `Vac'Ra` | Display name in Ingress Web UI and MQTT Discovery |
-| `mqtt_prefix` | `neato_nav2` | MQTT topic & entity ID prefix |
+| `mqtt_prefix` | `vacra` | MQTT topic & entity ID prefix |
 | `wheel_base_m` | `0.255` | Robot wheelbase in meters (fallback when no `kinematics.json` exists) |
 | `max_linear_vel` | `0.20` | Max linear speed cap (m/s) |
 | `max_angular_vel` | `0.75` | Max angular speed cap (rad/s) |

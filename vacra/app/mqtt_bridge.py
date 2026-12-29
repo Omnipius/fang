@@ -66,7 +66,7 @@ class MqttBridge:
         self.sw_version = str(sw_version or "0.0.1-alpha.1")
         self.on_clear_error = on_clear_error
 
-        self.prefix = os.environ.get("NEATO_MQTT_PREFIX", "neato_nav2").strip() or "neato_nav2"
+        self.prefix = os.environ.get("NEATO_MQTT_PREFIX", "vacra").strip() or "vacra"
         self.robot_name = self._resolve_robot_name(robot_name)
         self.sup_token = os.environ.get("SUPERVISOR_TOKEN", "")
         self.client = None

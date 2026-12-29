@@ -10,7 +10,11 @@ export PYTHONPATH="/app${PYTHONPATH:+:$PYTHONPATH}"
 export NEATO_DATA_DIR="${NEATO_DATA_DIR:-/data}"
 if [ -z "${NEATO_HA_MIRROR_DIR+x}" ]; then
     if [ "${NEATO_DATA_DIR}" = "/data" ]; then
-        export NEATO_HA_MIRROR_DIR="/homeassistant/neato_nav2"
+        if [ -d "/homeassistant/vacra" ] || [ ! -d "/homeassistant/neato_nav2" ]; then
+            export NEATO_HA_MIRROR_DIR="/homeassistant/vacra"
+        else
+            export NEATO_HA_MIRROR_DIR="/homeassistant/neato_nav2"
+        fi
     else
         export NEATO_HA_MIRROR_DIR=""
     fi
@@ -120,7 +124,7 @@ if [ -f "${NEATO_DATA_DIR}/options.json" ]; then
     export NEATO_PORT="$(jq -r '.robot_port // 9100' "${OPTIONS_FILE}")"
     export NEATO_BRIDGE_SWITCH="$(jq -r '.bridge_switch_entity // ""' "${OPTIONS_FILE}")"
     export NEATO_ROBOT_NAME="$(jq -r --arg def "Vac'Ra" '.robot_name // $def' "${OPTIONS_FILE}")"
-    export NEATO_MQTT_PREFIX="$(jq -r '.mqtt_prefix // "neato_nav2"' "${OPTIONS_FILE}")"
+    export NEATO_MQTT_PREFIX="$(jq -r '.mqtt_prefix // "vacra"' "${OPTIONS_FILE}")"
     export NEATO_CHASSIS_SHAPE="$(jq -r '.chassis_shape // "d_shape"' "${OPTIONS_FILE}")"
     _CS_NORM="$(printf '%s' "${NEATO_CHASSIS_SHAPE}" | tr '[:upper:]' '[:lower:]' | xargs)"
     if [ -z "${_CS_NORM}" ] || [ "${_CS_NORM}" = "d_shape" ]; then

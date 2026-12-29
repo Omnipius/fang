@@ -193,7 +193,7 @@ class BridgeSafetyAndExplorerStopTests(unittest.TestCase):
                 ok, _ = wp.ha_mirror_root_available()
                 self.assertFalse(ok)
         with patch("web.paths.os.name", "nt"):
-            self.assertFalse(wp._mirror_parent_ok("/homeassistant/neato_nav2"))
+            self.assertFalse(wp._mirror_parent_ok("/homeassistant/vacra"))
 
     def test_yaml_consecutive_props_folded_flow_scalar_and_origin_atom_state(self):
         with tempfile.TemporaryDirectory() as td:

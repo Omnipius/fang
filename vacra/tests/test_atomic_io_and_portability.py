@@ -74,9 +74,9 @@ class AtomicIoAndPortabilityTests(unittest.TestCase):
 
     def test_mirror_parent_ok_accepts_unc_style_path(self):
         with patch("web.paths.os.path.isdir", return_value=True), \
-             patch("web.paths.os.path.splitdrive", return_value=(r"\\server\share", r"\neato_nav2")), \
+             patch("web.paths.os.path.splitdrive", return_value=(r"\\server\share", r"\vacra")), \
              patch("web.paths.os.name", "nt"):
-            self.assertTrue(_mirror_parent_ok(r"\\server\share\neato_nav2"))
+            self.assertTrue(_mirror_parent_ok(r"\\server\share\vacra"))
 
     def test_mirror_root_normalizes_trailing_slash_before_invalid_check(self):
         from web.paths import ha_mirror_root_available

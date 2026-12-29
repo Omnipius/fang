@@ -142,7 +142,7 @@ def get_ha_mirror_dir(data_dir: str = None) -> str:
     if "NEATO_HA_MIRROR_DIR" in os.environ:
         return os.environ["NEATO_HA_MIRROR_DIR"].strip()
     dd = os.path.normpath(data_dir or get_data_dir())
-    return "/homeassistant/neato_nav2" if dd == os.path.normpath("/data") else ""
+    return "/homeassistant/vacra" if dd == os.path.normpath("/data") else ""
 
 
 def ha_floor_mirror_dir(floor_id: str = None, data_dir: str = None) -> str:

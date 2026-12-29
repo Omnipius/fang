@@ -78,7 +78,7 @@ class SafetyAndPersistenceContractTests(unittest.TestCase):
             with patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("NEATO_HA_MIRROR_DIR", None)
                 self.assertEqual(paths.get_ha_mirror_dir(td), "")
-                self.assertEqual(paths.get_ha_mirror_dir("/data"), "/homeassistant/neato_nav2")
+                self.assertEqual(paths.get_ha_mirror_dir("/data"), "/homeassistant/vacra")
             fp = os.path.join(td, "floors.json")
             with open(fp, "w", encoding="utf-8") as fh:
                 fh.write("{bad json")

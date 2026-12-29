@@ -6,7 +6,7 @@ Local-first **ROS 2 Jazzy + Nav2** autonomous navigation, room-by-room coverage 
 
 ## Repository Layout
 
-- [`vacra/`](./vacra) — Home Assistant OS add-on (`slug: neato_nav2` preserved for seamless upgrades), ROS 2 Jazzy + Nav2 stack, `vacra_driver.py`, coverage planner, SLAM/AMCL localization, multi-robot profiles, auto-calibration, MQTT Discovery, Web UI, and test suite.
+- [`vacra/`](./vacra) — Home Assistant OS add-on (`slug: vacra`), ROS 2 Jazzy + Nav2 stack, `vacra_driver.py`, coverage planner, SLAM/AMCL localization, multi-robot profiles, auto-calibration, MQTT Discovery, Web UI, and test suite.
 - [`firmware/esp32_bridge/`](./firmware/esp32_bridge) — Modular C++ ESP32 pure-pursuit motion bridge (`parts/*.h`) bundled into the single-file header `vacra_bridge.h` (with backwards-compatible `namespace nav2_bridge = vacra_bridge;` alias).
 - [`firmware/esphome/`](./firmware/esphome) — Self-contained standalone ESPHome configuration (`vacra-neato.yaml`) and board presets (`esp32`, `esp32c3`, `esp32c6`, `esp32s3`). No upstream base packages required.
 - [`firmware/rooted_vacuum_bridge/`](./firmware/rooted_vacuum_bridge) — Standalone, zero-Valetudo Python 3 TCP:9100 bridge daemon for rooted Linux robot vacuums (Roborock, Dreame, Xiaomi, Ecovacs, custom SBC rovers).
@@ -15,7 +15,7 @@ Local-first **ROS 2 Jazzy + Nav2** autonomous navigation, room-by-room coverage 
 ## Getting Started
 
 1. **ESP32 Firmware (Neato):** Copy [`firmware/esphome/vacra-neato.yaml`](./firmware/esphome/vacra-neato.yaml) and [`firmware/esp32_bridge/vacra_bridge.h`](./firmware/esp32_bridge/vacra_bridge.h) into your ESPHome config directory, set your Wi-Fi / OTA / API secrets and UART pins, and flash your ESP32.
-2. **Home Assistant Add-on:** Add this repository URL in **Settings → Add-ons → Add-on Store → Repositories** and install **Vac'Ra** (`slug: neato_nav2`).
+2. **Home Assistant Add-on:** Add this repository URL in **Settings → Add-ons → Add-on Store → Repositories** and install **Vac'Ra** (`slug: vacra`).
 3. **Full Documentation:** See [`vacra/DOCS.md`](./vacra/DOCS.md) for architecture details, multi-floor setup, calibration, standalone Docker usage, and generic `ros2_cmd_vel` configuration.
 
 ## Backends

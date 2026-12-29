@@ -38,8 +38,8 @@ class _JsonReqStub:
 
 class TestEdgeCorridorAndZoneIdGuardsHomePortability(unittest.TestCase):
     def test_outline_persist_dirs_gates_on_ha_mirror_root_available(self):
-        with patch("web.paths.ha_mirror_root_available", return_value=(False, "/homeassistant/neato_nav2")), \
-                patch("web.paths.ha_floor_mirror_dir", return_value="/homeassistant/neato_nav2"):
+        with patch("web.paths.ha_mirror_root_available", return_value=(False, "/homeassistant/vacra")), \
+                patch("web.paths.ha_floor_mirror_dir", return_value="/homeassistant/vacra"):
             self.assertEqual(rm._outline_persist_dirs("/tmp/maps"), ("/tmp/maps",))
         with patch("web.paths.ha_mirror_root_available", return_value=(True, "/mnt/mir")), \
                 patch("web.paths.ha_floor_mirror_dir", return_value="/mnt/mir"):

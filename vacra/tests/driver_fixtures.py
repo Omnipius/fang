@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Omnipius
-"""Shared mock logger, map, and stub driver fixtures for neato_nav2 tests."""
+"""Shared mock logger, map, and stub driver fixtures for vacra tests."""
 
 import threading
 import time
