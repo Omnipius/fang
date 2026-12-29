@@ -31,13 +31,19 @@ def _mqtt_publish_zones(mgr) -> None:
     from web.routes_zones import bump_zones_version
     bump_zones_version(mgr)
     if mgr.mqtt_bridge: mgr.mqtt_bridge.publish_discovery(); mgr.mqtt_bridge.publish_state()
+def _mqtt_sync_keepout_safe(mgr) -> None:
+    try:
+        mgr.sync_keepout_mask()
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        mgr.keepout_sync_ok, mgr.keepout_sync_msg, mgr._keepout_sync_local_err = False, str(exc), True
+        mgr.get_logger().warning(f"MQTT keepout mask sync failed: {exc}")
 def mqtt_toggle_keepout(mgr, kid, val) -> None:
     from web.routes_map import _MAPPING_OP_LOCK
     if not _MAPPING_OP_LOCK.acquire(timeout=2.0):
         mgr.get_logger().warning(f"Skipping MQTT keepout toggle for {kid}: mapping or floor operation in progress"); return
     try:
         mgr.zones_mgr.toggle_keepout(kid, val)
-        try: mgr.sync_keepout_mask()
+        try: _mqtt_sync_keepout_safe(mgr)
         finally: _mqtt_publish_zones(mgr)
     finally: _MAPPING_OP_LOCK.release()
 def estop_halt_motors(mgr) -> None:
@@ -166,12 +172,14 @@ def _refresh_ha_standby_cache(mgr) -> None:
     refresh_standby_cache(mgr)
 
 
-def _record_live_ext_pwr(mgr, ep) -> None:
-    if ep not in (0, 1):
-        return
-    mgr.last_known_ext_pwr = int(ep)
-    if int(ep) == 0:
-        mgr._dock_snap_ext_pwr = 0
+def _record_live_power_state(mgr, st: dict) -> None:
+    ep = st.get("ext_pwr")
+    if ep in (0, 1):
+        mgr.last_known_ext_pwr = int(ep)
+    if ep == 0:
+        mgr._dock_snap_ext_pwr, mgr.last_known_charging = 0, 0
+    if "charging_active" in st:
+        mgr.last_known_charging = int(bool(st.get("charging_active")))
 
 
 def resolve_standby_telemetry(mgr, status: dict) -> tuple:
@@ -179,9 +187,8 @@ def resolve_standby_telemetry(mgr, status: dict) -> tuple:
     st = status or {}
     if st.get("engaged") or st.get("passive_mapping"):
         mgr.standby_fuel_live = False
-        ep = st.get("ext_pwr")
-        _record_live_ext_pwr(mgr, ep)
-        return bool(st.get("fuel_valid")), update_last_known_fuel(mgr, st), ep
+        _record_live_power_state(mgr, st)
+        return bool(st.get("fuel_valid")), update_last_known_fuel(mgr, st), st.get("ext_pwr")
     update_last_known_fuel(mgr, st)
     _refresh_ha_standby_cache(mgr)
     ep = getattr(mgr, "last_known_ext_pwr", None)

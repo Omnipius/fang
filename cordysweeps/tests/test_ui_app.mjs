@@ -4151,6 +4151,9 @@ test('Auto-cal stays enabled when idle awake, robot edit sends diff only, zone 4
   assert.equal(sandbox.batteryStatusSuffix({ engaged: false, ext_pwr: 0 }), '');
   vm.runInContext('st.last_known_charging = 1; st.last_known_ext_pwr = null;', sandbox);
   assert.equal(sandbox.batteryStatusSuffix({ engaged: false, ext_pwr: 0 }), ' (Charging)');
+  vm.runInContext('st.last_known_charging = 1; st.last_known_ext_pwr = 1;', sandbox);
+  assert.equal(sandbox.isRobotDocked({ engaged: false, passive_mapping: true, ext_pwr: 0 }), false);
+  assert.equal(sandbox.batteryStatusSuffix({ engaged: false, passive_mapping: true, ext_pwr: 0, charging_active: false }), '');
   // Keepout rename triggers warnKeepoutSync on nav2_reload_ok: false
   vm.runInContext('zones.keepout_zones = [{ id: "ko1", name: "Old", polygon: [[0,0],[1,0],[1,1]] }];', sandbox);
   const origApi = sandbox.callApi;

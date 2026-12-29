@@ -73,9 +73,9 @@ class Nav2Manager(MappingManagerMixin):
 
     def _apply_standby_keepout_status(self, compiled: dict) -> None:
         if compiled.get("skipped_corrupt"):
-            self.keepout_sync_ok, self.keepout_sync_msg = False, "Keepout sync skipped (corrupt zones.json)"
+            self.keepout_sync_ok, self.keepout_sync_msg, self._keepout_sync_local_err = False, "Keepout sync skipped (corrupt zones.json)", True
             return
-        self.keepout_sync_ok, self.keepout_sync_msg = True, f"Standby ({compiled['enabled_keepouts']} active)"
+        self.keepout_sync_ok, self.keepout_sync_msg, self._keepout_sync_local_err = True, f"Standby ({compiled['enabled_keepouts']} active)", False
 
     def _rebuild_clean_layers(self, res_m: float):
         ap = active_paths()

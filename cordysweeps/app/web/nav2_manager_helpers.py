@@ -332,17 +332,19 @@ def capture_fault_pose(mgr, snap, error_state) -> None:
     maybe_persist_pose(mgr, force=True)
 
 
+def _apply_idle_keepout_status(mgr, enabled_cnt: int) -> None:
+    if getattr(getattr(mgr, "zones_mgr", None), "_corrupt_on_disk", False) is True:
+        mgr.keepout_sync_ok, mgr.keepout_sync_msg, mgr._keepout_sync_local_err = False, "Keepout sync skipped (corrupt zones.json)", True
+    elif not getattr(mgr, "_keepout_sync_local_err", False):
+        mgr.keepout_sync_ok, mgr.keepout_sync_msg = True, f"Standby ({enabled_cnt} active)"
 def apply_idle_mode(mgr, enabled_cnt: int) -> None:
     mode = "error" if mgr.error_state else "standby"
     with mgr._state_lock:
         mgr._state_cache_val, mgr._state_cache_ts = None, 0.0
         amcl_saved = list(mgr.last_amcl)
-        mgr.latest_status = dict(mgr._default_status_fn())
-        mgr.latest_status["amcl"] = amcl_saved
-        mgr.latest_scan = []
-        mgr.stack_mode = mgr.nav_state = mode
-        mgr.keepout_sync_ok = True
-        mgr.keepout_sync_msg = f"Standby ({enabled_cnt} active)"
+        mgr.latest_status = dict(mgr._default_status_fn()); mgr.latest_status["amcl"] = amcl_saved
+        mgr.latest_scan = []; mgr.stack_mode = mgr.nav_state = mode
+        _apply_idle_keepout_status(mgr, enabled_cnt)
     maybe_persist_pose(mgr, force=True)
 
 

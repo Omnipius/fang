@@ -2590,8 +2590,11 @@ function modeHeaderBadge() {
   if (isMappingStackMode(st.stack_mode)) return ['Mapping', 'ok'];
   return st.docking_active ? ['Docking', 'ok'] : null;
 }
+function isLiveStatus(s) {
+  return !!(s?.engaged || s?.passive_mapping);
+}
 function isRobotDocked(s) {
-  return !!(s?.ext_pwr || (!s?.engaged && st.last_known_ext_pwr === 1));
+  return !!(s?.ext_pwr || (!isLiveStatus(s) && st.last_known_ext_pwr === 1));
 }
 function formatHeaderStatus(s, err) {
   const ms = st.mission?.state;
@@ -2604,7 +2607,7 @@ function formatHeaderStatus(s, err) {
   return s.engaged ? ['Ready', 'ok'] : ['Standby', ''];
 }
 function batteryStatusSuffix(s, hideDocked = false) {
-  if (s.charging_active || (!s.engaged && st.last_known_charging === 1 && st.last_known_ext_pwr !== 0)) return ' (Charging)';
+  if (s.charging_active || (!isLiveStatus(s) && st.last_known_charging === 1 && st.last_known_ext_pwr !== 0)) return ' (Charging)';
   return (!hideDocked && isRobotDocked(s)) ? ' (Docked)' : '';
 }
 function formatCachedFuelBadge(s, suffix) {

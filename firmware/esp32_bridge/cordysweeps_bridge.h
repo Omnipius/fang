@@ -1473,10 +1473,11 @@ inline void brake_and_retract(esphome::uart::UARTComponent *uart, int dL, int dR
     uint32_t dur_ms = (uint32_t) (fmaxf(fabsf((float) dL), fabsf((float) dR)) * 1000.0f / (float) spd) + 150u;
     if (dur_ms > 1200u) dur_ms = 1200u;
     retract_hold_until_ms = last_motion_ms + dur_ms;
-    cliff_retract_hold_until_ms = is_cliff_retract ? retract_hold_until_ms : 0;
+    if (is_cliff_retract) cliff_retract_hold_until_ms = retract_hold_until_ms;
+    else if (!cliff_hold_active(last_motion_ms)) cliff_retract_hold_until_ms = 0;
   } else {
     retract_hold_until_ms = 0;
-    cliff_retract_hold_until_ms = 0;
+    if (is_cliff_retract || !cliff_hold_active(last_motion_ms)) cliff_retract_hold_until_ms = 0;
   }
   motors_active = true;
   if (uart) {

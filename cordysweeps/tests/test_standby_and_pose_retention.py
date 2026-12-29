@@ -225,11 +225,28 @@ class PoseRetentionTests(unittest.TestCase):
             self.assertIsNone(mission_helpers_ops._tcp_recharge_reading(runner, float, lambda x: x))
         poll_spy.assert_not_called()
         mgr._dock_snap_ext_pwr = 1
+        rch.resolve_standby_telemetry(mgr, {"engaged": True, "ext_pwr": 0, "charging_active": True, "fuel_valid": False})
+        self.assertEqual((mgr._dock_snap_ext_pwr, mgr.last_known_charging), (0, 1))
         rch.resolve_standby_telemetry(mgr, {"engaged": True, "ext_pwr": 0, "fuel_valid": False})
-        self.assertEqual(mgr._dock_snap_ext_pwr, 0)
+        self.assertEqual(mgr.last_known_charging, 0)
         from driver.odometry_tf import OdometryTfMixin
         st_obj = SimpleNamespace(engaged=False, auto_mode=False, busy_maneuver=None, passive_mapping=True, nav_state="mapping", odom_x=0.0, odom_y=0.0, odom_th=0.0, amcl_pose=[0.0, 0.0, 0.0], tf_map_odom=[0.0, 0.0, 0.0], fuel_pct=80.0, ext_pwr=0, vext_v=0.0, valid_rays=0, lds_hz=0.0, _scan_age_s=lambda: 0.0, vacuum_on=False, brush_on=False, vac_rpm=0, brush_rpm=0, wall_sensor_mm=0.0, wheel_drops=False, bumpers={}, esp_mode=0, esp_wp_idx=-1, uart_fault_active=False, uart_recoveries=0, last_event="", last_error="", _live_map_meta_dict=lambda: None)
         self.assertTrue(OdometryTfMixin.get_status_dict(st_obj)["passive_mapping"])
+
+    def test_keepout_local_err_preserved_across_idle_and_mqtt_toggle(self):
+        from web.nav2_manager import Nav2Manager
+        nm = SimpleNamespace(keepout_sync_ok=True, keepout_sync_msg="", _keepout_sync_local_err=False)
+        Nav2Manager._apply_standby_keepout_status(nm, {"skipped_corrupt": True})
+        self.assertTrue(nm._keepout_sync_local_err)
+        self.assertFalse(nm.keepout_sync_ok)
+        mgr = SimpleNamespace(_state_lock=threading.Lock(), error_state=None, last_amcl=[0.0, 0.0, 0.0], has_known_pose=False, keepout_sync_ok=False, keepout_sync_msg="err", _keepout_sync_local_err=True, zones_mgr=SimpleNamespace(_corrupt_on_disk=False), _default_status_fn=lambda: {}, get_logger=lambda: MagicMock(), sync_keepout_mask=MagicMock(side_effect=OSError("disk full")))
+        with patch.object(nmh, "maybe_persist_pose"):
+            nmh.apply_idle_mode(mgr, 0)
+        self.assertFalse(mgr.keepout_sync_ok)
+        self.assertTrue(mgr._keepout_sync_local_err)
+        rch._mqtt_sync_keepout_safe(mgr)
+        self.assertFalse(mgr.keepout_sync_ok)
+        self.assertTrue(mgr._keepout_sync_local_err)
 
     def test_tcp_standby_docking_guard_switch_off_callback_and_bridge_switch_fallback(self):
         from web import standby_helpers, mission_helpers_ops

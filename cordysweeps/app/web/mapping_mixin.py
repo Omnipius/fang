@@ -55,10 +55,15 @@ class MappingManagerMixin:
             self.stop_stack()
             return res
         self.nav_state = "mapping"
-        self.keepout_sync_ok = True
-        self.keepout_sync_msg = "Mapping Active"
+        self._set_mapping_keepout_status()
         self.last_activity_ts = time.monotonic()
         return {**res, "stack_mode": self.stack_mode}
+
+    def _set_mapping_keepout_status(self) -> None:
+        if getattr(getattr(self, "zones_mgr", None), "_corrupt_on_disk", False) is True:
+            self.keepout_sync_ok, self.keepout_sync_msg, self._keepout_sync_local_err = False, "Keepout sync skipped (corrupt zones.json)", True
+            return
+        self.keepout_sync_ok, self.keepout_sync_msg, self._keepout_sync_local_err = True, "Mapping Active", False
 
     def _handle_remap_not_ready(self, reason: str, timeout_s: float) -> dict:
         if reason == "timeout":
