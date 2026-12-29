@@ -132,6 +132,8 @@ def _resolve_batt_bounds(empty_raw: Optional[float], full_raw: Optional[float], 
 
 
 def _eval_battery_pct(raw: float, eff_empty: float, eff_full: float, prof: str) -> float:
+    if prof in ("linear", "raw", "direct"):
+        return round(max(0.0, min(100.0, raw)), 1)
     curve = _selected_curve(prof, eff_empty, eff_full)
     if curve is not None:
         return round(max(0.0, min(100.0, _interp_curve(raw, curve))), 1)

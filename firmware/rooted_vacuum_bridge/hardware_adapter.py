@@ -367,7 +367,7 @@ class SysfsLinuxAdapter(VacuumHardwareAdapter):
     def _overlay_gpios(self, sensors: dict) -> None:
         bmask = int(sensors.get("bmask", 0))
         for bit, name in enumerate(("lside", "lfront", "rfront", "rside", "llds", "rlds")):
-            bmask |= (1 << bit) if (name in self.gpio_paths and _read_gpio_bit(self.gpio_paths[name])) else 0
+            bmask |= (1 << bit) if (name in self.gpio_paths and _read_gpio_bit(self.gpio_paths[name], default_on_err=True)) else 0
         sensors["bmask"] = bmask
         self._overlay_bool_gpio(sensors, "wheel_drop", "wheel_drops")
         self._overlay_bool_gpio(sensors, "cliff", "cliff")

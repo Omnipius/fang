@@ -150,5 +150,33 @@ class TestRos2BackendAndBoardGeometry(unittest.TestCase):
         self.assertAlmostEqual(bump_o, 0.117, places=3)
         self.assertAlmostEqual(wall_o, 0.204, places=3)
 
+    def test_ros2_trigger_timeouts_cancel_and_recharge_fuel_profiles(self):
+        import threading
+        from battery_cal import calibrate_battery_pct
+        from driver.robot_backend import StandardRos2Backend
+        from driver.robot_backend_ros2 import call_ros2_trigger_service, ros2_dock_timeout_s, ros2_undock_timeout_s
+        from web.mission_helpers_ops import calibrate_recharge_fuel
+        with patch.dict(os.environ, {"NEATO_ROS2_DOCK_TIMEOUT_S": "240", "NEATO_ROS2_UNDOCK_TIMEOUT_S": "45"}):
+            self.assertEqual((ros2_dock_timeout_s(), ros2_undock_timeout_s()), (240.0, 45.0))
+        with patch.dict(os.environ, {"NEATO_ROS2_DOCK_TIMEOUT_S": "bad", "NEATO_ROS2_UNDOCK_TIMEOUT_S": "1"}):
+            self.assertEqual((ros2_dock_timeout_s(), ros2_undock_timeout_s()), (120.0, 5.0))
+        fake_fut = type("F", (), {"done": lambda self: False, "cancel": lambda self: setattr(self, "cancelled", True)})()
+        fake_cli = type("C", (), {"wait_for_service": lambda self, timeout_sec=1.0: True, "call_async": lambda self, _r: fake_fut, "remove_pending_request": lambda self, _f: None})()
+        ce = threading.Event(); ce.set()
+        fake_srv = type("M", (), {"Trigger": type("T", (), {"Request": staticmethod(lambda: object())})})()
+        with patch.dict("sys.modules", {"std_srvs": type("P", (), {"srv": fake_srv})(), "std_srvs.srv": fake_srv}):
+            ok, msg = call_ros2_trigger_service(fake_cli, "Dock", timeout_s=30.0, cancel_ev=ce)
+        self.assertEqual((ok, "cancelled" in msg, getattr(fake_fut, "cancelled", False)), (False, True, True))
+        be = StandardRos2Backend(type("D", (), {"cli_ros2_dock": fake_cli, "cli_ros2_undock": fake_cli, "goal_cancel_ev": ce})())
+        self.assertFalse(be.call_dock()[0]); self.assertFalse(be.call_undock()[0])
+        self.assertEqual(calibrate_battery_pct(74.0, profile="linear"), 74.0)
+        with patch("web.standby_helpers._is_ros2_cmd_vel_backend", return_value=True):
+            self.assertEqual(calibrate_recharge_fuel(object(), 80.0, lambda _v: 59.7), 80.0)
+        with patch("web.standby_helpers._is_ros2_cmd_vel_backend", return_value=False):
+            m_round = type("M", (), {"active_robot_model": "generic_round"})()
+            self.assertEqual(calibrate_recharge_fuel(m_round, 80.0, lambda _v: 59.7), 80.0)
+            m_neato = type("M", (), {"active_robot_record": {"model": "neato_d3_d7"}})()
+            self.assertEqual(calibrate_recharge_fuel(m_neato, 80.0, lambda _v: 59.7), 59.7)
+
 if __name__ == "__main__":
     unittest.main()

@@ -260,11 +260,11 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
 
         bool near_edge_plane = (edge_wall_leg && wall_aligned && along_rem <= 0.22f &&
                                 along_rem > -0.05f && fabsf(lat_err) <= 0.22f);
-        if (near_edge_plane) {
+        if (near_edge_plane && last_bump_mask == 0) {
           rotating_in_place = false;
         } else if (!rotating_in_place && fabsf(herr) > 0.90f) {
           rotating_in_place = true;
-        } else if (rotating_in_place && fabsf(herr) < 0.18f) {
+        } else if (rotating_in_place && last_bump_mask == 0 && fabsf(herr) < 0.18f) {
           rotating_in_place = false;
         }
 
@@ -283,7 +283,15 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             w_t = (herr >= 0.0f) ? mag : -mag;
             horizon_s = fminf(1.0f, fmaxf(0.18f, (rot_rem_yaw / mag) * 0.90f));
           }
-          if (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_fresh_window_ms())) {
+          if (last_bump_mask != 0 &&
+              ((last_bump_mask & 48) ||
+               (w_t > 0.01f && (last_bump_mask & 3)) ||
+               (w_t < -0.01f && (last_bump_mask & 12)) ||
+               (fabsf(w_t) <= 0.01f && (last_bump_mask & 15)))) {
+            ctrl_mode = MODE_IDLE;
+            immediate_stop = true;
+          }
+          if (!immediate_stop && last_lds_ms > 0 && (now_ms - last_lds_ms < lds_fresh_window_ms())) {
             float rot_clr = eval_arc_clearance(0.0f, w_t, d_half_w - 0.006f, 0.50f);
             if (rot_clr < 0.012f) {
               float arc_w = (herr >= 0.0f) ? 0.35f : -0.35f;
@@ -316,6 +324,12 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             }
           }
         } else {
+          bool active_side_graze = (side_graze_until_ms > 0 && ms_before(now_ms, side_graze_until_ms) &&
+                                    (last_bump_mask == 1 || last_bump_mask == 8) && last_bump_mask == side_graze_last_mask);
+          if (last_bump_mask != 0 && !active_side_graze) {
+            ctrl_mode = MODE_IDLE;
+            immediate_stop = true;
+          } else {
           float prof_max_v = profile_max_lin_vel();
           float L_eff = fmaxf(0.16f, hypotf(lx, ly));
           float kappa = (2.0f * ly) / (L_eff * L_eff);
@@ -608,6 +622,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           }
           if (side_graze_until_ms > 0 && ms_before(now_ms, side_graze_until_ms)) {
             horizon_s = fminf(horizon_s, 0.45f);
+          }
           }
         }
       }

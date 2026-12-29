@@ -341,13 +341,19 @@ class FrameEventsMixin:
         if callable(log_fn):
             log_fn().warning(f"[{ev}] Bridge reported {ev}")
 
+    def _apply_blocked_reason(self, reason: str):
+        if reason == "docked":
+            self.ext_pwr = 1
+        elif reason == "wheel_drop":
+            self.wheel_drops = True
+            self.dock_result = "WHEEL_DROP"
+
     def _handle_blocked_ev(self, ev: str) -> bool:
         if not ev.startswith("BLOCKED "):
             return False
         reason = ev[8:].strip() or "interlock"
         self.vacuum_on = self.brush_on = self.side_brush_on = False
-        if reason == "docked":
-            self.ext_pwr = 1
+        FrameEventsMixin._apply_blocked_reason(self, reason)
         self.last_error = f"Motion blocked ({reason})"
         self._wake_motion_interlock()
         return True

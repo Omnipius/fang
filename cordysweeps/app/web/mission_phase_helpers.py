@@ -288,12 +288,20 @@ def post_recover_fresh_status(runner, rs: dict, context: str) -> tuple:
     return cur, True
 
 
-def can_mid_mission_recharge(mgr, dock_after: bool) -> bool:
+def _ros2_recharge_pollable(mgr) -> bool:
+    import os
     from driver.robot_backend_ros2 import ros2_dock_service_configured, ros2_undock_service_configured
+    from web.mission_helpers_ops import _has_ha_fuel_target, _has_sup_token
+    if not (ros2_dock_service_configured() and ros2_undock_service_configured()):
+        return False
+    return _has_sup_token(os) and _has_ha_fuel_target(mgr, os)
+
+
+def can_mid_mission_recharge(mgr, dock_after: bool) -> bool:
     from web.standby_helpers import _is_ros2_cmd_vel_backend
     if not dock_after:
         return False
     if not _is_ros2_cmd_vel_backend(mgr):
         return True
-    return ros2_dock_service_configured() and ros2_undock_service_configured()
+    return _ros2_recharge_pollable(mgr)
 

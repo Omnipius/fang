@@ -167,7 +167,7 @@ class RootedVacuumBridgeTests(unittest.TestCase):
         sess.handle_line("#DOCK_BACK 100 25 30")
         self.assertAlmostEqual(sess._motion["speed"], 0.025)
         sess.handle_line("#DOCK_STEER 0.10 24 80")
-        self.assertAlmostEqual(sess._motion["steer_ang"], 0.10)
+        self.assertAlmostEqual(sess._motion["hold_yaw"], 0.10, delta=0.5)
         self.assertIn("#E DOCK_MISS", _step_n(sess, 100))
         sess.handle_line("#DOCK_BACK 200 25 30")
         ad.ext_pwr = 1

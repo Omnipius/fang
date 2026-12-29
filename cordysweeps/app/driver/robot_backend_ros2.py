@@ -39,6 +39,7 @@ def ros2_aux_capabilities(driver) -> dict:
     return {
         "accel": getattr(driver, "sub_ros2_imu", None) is not None,
         "side_brush": bool(getattr(driver, "side_brush_enabled", False)),
+        "brush_rpm": getattr(driver, "sub_ros2_brush_rpm", None) is not None,
         "dock_service": getattr(driver, "cli_ros2_dock", None) is not None,
         "undock_service": getattr(driver, "cli_ros2_undock", None) is not None,
     }
@@ -244,13 +245,35 @@ def publish_ros2_motors_off(driver) -> None:
     publish_ros2_bool(driver, "pub_ros2_side_brush", False)
 
 
-def _wait_future(future, timeout_s: float) -> bool:
+def _ros2_service_timeout_s(env_name: str, default_s: float, lo: float, hi: float) -> float:
+    raw = _topic_env(env_name)
+    val = _safe_float(raw) if raw else float("nan")
+    return max(lo, min(hi, val)) if math.isfinite(val) else default_s
+
+
+def ros2_dock_timeout_s() -> float:
+    """Return timeout in seconds for optional ROS 2 dock Trigger service."""
+    return _ros2_service_timeout_s("NEATO_ROS2_DOCK_TIMEOUT_S", 120.0, 5.0, 600.0)
+
+
+def ros2_undock_timeout_s() -> float:
+    """Return timeout in seconds for optional ROS 2 undock Trigger service."""
+    return _ros2_service_timeout_s("NEATO_ROS2_UNDOCK_TIMEOUT_S", 30.0, 5.0, 120.0)
+
+
+def _future_abort_state(deadline: float, cancel_ev) -> str:
+    if cancel_ev is not None and cancel_ev.is_set():
+        return "cancelled"
+    return "timeout" if time.monotonic() >= deadline else ""
+
+
+def _wait_future(future, timeout_s: float, cancel_ev=None) -> str:
     deadline = time.monotonic() + max(0.5, float(timeout_s))
     while not future.done():
-        if time.monotonic() >= deadline:
-            return False
+        if (st := _future_abort_state(deadline, cancel_ev)):
+            return st
         time.sleep(0.05)
-    return True
+    return "done"
 
 
 def _trigger_client_ready(client, label: str, timeout_s: float) -> str:
@@ -277,15 +300,16 @@ def _read_trigger_result(future, label: str) -> tuple:
     return (bool(res.success), str(res.message or "")) if res is not None else (False, f"{label} ROS 2 service returned no result")
 
 
-def call_ros2_trigger_service(client, label: str, timeout_s: float = 15.0) -> tuple:
+def call_ros2_trigger_service(client, label: str, timeout_s: float = 15.0, cancel_ev=None) -> tuple:
     """Call an optional ROS 2 std_srvs/Trigger client and return ``(success, message)``."""
     if (err := _trigger_client_ready(client, label, timeout_s)):
         return False, err
     from std_srvs.srv import Trigger
     future = client.call_async(Trigger.Request())
-    if not _wait_future(future, timeout_s):
+    st = _wait_future(future, timeout_s, cancel_ev=cancel_ev)
+    if st != "done":
         _cleanup_timed_out_future(client, future)
-        return False, f"{label} ROS 2 service timed out"
+        return False, f"{label} ROS 2 service {'cancelled' if st == 'cancelled' else 'timed out'}"
     return _read_trigger_result(future, label)
 
 

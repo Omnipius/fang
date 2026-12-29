@@ -2212,8 +2212,10 @@ inline bool is_bumper_escape_mode(uint8_t bmask) {
       }
       rot_rem = wrap_angle(rotate_target_yaw - cur_th);
     }
-    bool turning_left = (w_cmd > 0.01f) || (ctrl_mode == MODE_ROTATE && rot_rem > 0.01f);
-    bool turning_right = (w_cmd < -0.01f) || (ctrl_mode == MODE_ROTATE && rot_rem < -0.01f);
+    bool turning_left = (w_cmd > 0.01f && (ctrl_mode != MODE_ROTATE || rot_rem >= -0.01f)) ||
+                        (ctrl_mode == MODE_ROTATE && w_cmd >= -0.01f && rot_rem > 0.01f);
+    bool turning_right = (w_cmd < -0.01f && (ctrl_mode != MODE_ROTATE || rot_rem <= 0.01f)) ||
+                         (ctrl_mode == MODE_ROTATE && w_cmd <= 0.01f && rot_rem < -0.01f);
     if ((turning_left && (bmask & 12) && !(bmask & 3)) ||
         (turning_right && (bmask & 3) && !(bmask & 12))) {
       return true;
@@ -4102,11 +4104,11 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
 
         bool near_edge_plane = (edge_wall_leg && wall_aligned && along_rem <= 0.22f &&
                                 along_rem > -0.05f && fabsf(lat_err) <= 0.22f);
-        if (near_edge_plane) {
+        if (near_edge_plane && last_bump_mask == 0) {
           rotating_in_place = false;
         } else if (!rotating_in_place && fabsf(herr) > 0.90f) {
           rotating_in_place = true;
-        } else if (rotating_in_place && fabsf(herr) < 0.18f) {
+        } else if (rotating_in_place && last_bump_mask == 0 && fabsf(herr) < 0.18f) {
           rotating_in_place = false;
         }
 
@@ -4125,7 +4127,15 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             w_t = (herr >= 0.0f) ? mag : -mag;
             horizon_s = fminf(1.0f, fmaxf(0.18f, (rot_rem_yaw / mag) * 0.90f));
           }
-          if (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_fresh_window_ms())) {
+          if (last_bump_mask != 0 &&
+              ((last_bump_mask & 48) ||
+               (w_t > 0.01f && (last_bump_mask & 3)) ||
+               (w_t < -0.01f && (last_bump_mask & 12)) ||
+               (fabsf(w_t) <= 0.01f && (last_bump_mask & 15)))) {
+            ctrl_mode = MODE_IDLE;
+            immediate_stop = true;
+          }
+          if (!immediate_stop && last_lds_ms > 0 && (now_ms - last_lds_ms < lds_fresh_window_ms())) {
             float rot_clr = eval_arc_clearance(0.0f, w_t, d_half_w - 0.006f, 0.50f);
             if (rot_clr < 0.012f) {
               float arc_w = (herr >= 0.0f) ? 0.35f : -0.35f;
@@ -4158,6 +4168,12 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             }
           }
         } else {
+          bool active_side_graze = (side_graze_until_ms > 0 && ms_before(now_ms, side_graze_until_ms) &&
+                                    (last_bump_mask == 1 || last_bump_mask == 8) && last_bump_mask == side_graze_last_mask);
+          if (last_bump_mask != 0 && !active_side_graze) {
+            ctrl_mode = MODE_IDLE;
+            immediate_stop = true;
+          } else {
           float prof_max_v = profile_max_lin_vel();
           float L_eff = fmaxf(0.16f, hypotf(lx, ly));
           float kappa = (2.0f * ly) / (L_eff * L_eff);
@@ -4451,6 +4467,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           if (side_graze_until_ms > 0 && ms_before(now_ms, side_graze_until_ms)) {
             horizon_s = fminf(horizon_s, 0.45f);
           }
+          }
         }
       }
     }
@@ -4562,6 +4579,12 @@ inline bool reject_if_wheel_drop() {
   if (!wheel_drops && !raw_wheel_drop) return false;
   emit_frame("#E BLOCKED wheel_drop\x1A");
   return true;
+}
+
+inline void halt_motion_to_idle() {
+  vel_target_v = 0.0f; vel_target_w = 0.0f;
+  ctrl_mode = MODE_IDLE; path_len = 0; path_idx = 0;
+  pending_stop_wheels = true; clear_aux_wheel_cmds();
 }
 
 inline void stop_clean_motors_for_dock(esphome::uart::UARTComponent *uart) {
@@ -4880,10 +4903,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     const char *p = line.c_str() + 6;
     char *endptr = nullptr;
     int hy = (int) strtol(p, &endptr, 10);
-    if (endptr == p) return;
+    if (endptr == p) { halt_motion_to_idle(); return; }
     p = endptr;
     float fy = strtof(p, &endptr);
-    if (endptr == p || !std::isfinite(fy)) return;
+    if (endptr == p || !std::isfinite(fy)) { halt_motion_to_idle(); return; }
     p = endptr;
     int cnt = 0;
     Waypoint tmp[MAX_PATH];
@@ -4891,10 +4914,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       while (*p == ' ' || *p == '\t') p++;
       if (!*p) break;
       float wx = strtof(p, &endptr);
-      if (endptr == p || *endptr != ',' || !std::isfinite(wx)) return;
+      if (endptr == p || *endptr != ',' || !std::isfinite(wx)) { halt_motion_to_idle(); return; }
       p = endptr + 1;
       float wy = strtof(p, &endptr);
-      if (endptr == p || !std::isfinite(wy)) return;
+      if (endptr == p || !std::isfinite(wy)) { halt_motion_to_idle(); return; }
       tmp[cnt].x = wx;
       tmp[cnt].y = wy;
       cnt++;
@@ -4929,23 +4952,23 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       snprintf(ack, sizeof(ack), "#ACK PATH %d\x1A", cnt);
       emit_frame(ack);
     } else {
+      halt_motion_to_idle();
       ESP_LOGW(TAG, "Ignored empty #PATH: %s", line.c_str());
     }
     return;
   }
   if (starts_with(line, "#VEL ")) {
-    if (reject_if_cliff_hold()) return;
     float v = 0.0f, w = 0.0f;
     if (sscanf(line.c_str() + 5, "%f %f", &v, &w) == 2 &&
         std::isfinite(v) && std::isfinite(w)) {
-      if ((v != 0.0f || w != 0.0f) && reject_if_uart_fault()) return;
-      if ((v != 0.0f || w != 0.0f) && reject_if_wheel_drop()) return;
-      if ((v != 0.0f || w != 0.0f) && reject_if_analog_refresh_pending()) return;
-      if ((v != 0.0f || w != 0.0f) && is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
-      if (v == 0.0f && w == 0.0f && is_docked_power()) {
-        vel_target_v = 0.0f; vel_target_w = 0.0f;
-        ctrl_mode = MODE_IDLE; path_len = 0; path_idx = 0;
-        pending_stop_wheels = true; clear_aux_wheel_cmds();
+      bool nz = (v != 0.0f || w != 0.0f);
+      if (nz && reject_if_cliff_hold()) return;
+      if (nz && reject_if_uart_fault()) return;
+      if (nz && reject_if_wheel_drop()) return;
+      if (nz && reject_if_analog_refresh_pending()) return;
+      if (nz && is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
+      if (!nz && (is_docked_power() || wheel_drops || raw_wheel_drop || cliff_hold_active(esphome::millis()))) {
+        halt_motion_to_idle();
         return;
       }
       if (v >= 0.0f) last_reverse_ms = 0;
@@ -4956,7 +4979,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       ctrl_mode = MODE_VEL;
       side_graze_until_ms = 0;
       move_allow_rear_touch = false;
-      if (v != 0.0f || w != 0.0f) pending_stop_wheels = false;
+      if (nz) pending_stop_wheels = false;
       rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear();
       retract_hold_until_ms = 0;
       cliff_retract_hold_until_ms = 0;
@@ -5121,13 +5144,22 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (starts_with(line, "#DOCK_STEER ")) {
     if (reject_if_uart_fault()) return;
+    if (reject_if_wheel_drop()) return;
+    if (reject_if_cliff_hold()) return;
+    if (reject_if_analog_refresh_pending()) return;
+    if (last_bump_mask != 0) {
+      char bev[24];
+      snprintf(bev, sizeof(bev), "#E BUMPER %u\x1A", (unsigned) last_bump_mask);
+      emit_frame(bev);
+      return;
+    }
     if (ctrl_mode == MODE_DOCK_BACK && dock_seat_stage == 0) {
       float dyaw = 0.0f, spd_mms = -1.0f, rem_mm = -1.0f;
       int parsed = sscanf(line.c_str() + 12, "%f %f %f", &dyaw, &spd_mms, &rem_mm);
       if (parsed >= 1 && std::isfinite(dyaw) && std::isfinite(spd_mms) && std::isfinite(rem_mm)) {
         dock_hold_yaw = wrap_angle(odom_th + clampf(dyaw, -0.45f, 0.45f));
         if (parsed >= 2 && spd_mms >= 10.0f) {
-          dock_speed_mps = clampf(spd_mms * 0.001f, 0.015f, 0.045f);
+          dock_speed_mps = clampf(spd_mms * 0.001f, 0.015f, 0.035f);
         }
         if (parsed >= 3 && rem_mm >= 20.0f) {
           float backed = hypotf(odom_x - dock_start_ox, odom_y - dock_start_oy);

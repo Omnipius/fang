@@ -148,12 +148,13 @@ def _apply_ha_charging(mgr, has_pwr: bool, pwr_val, has_chg: bool, chg_val) -> N
 
 def _refresh_ha_locked(mgr, now: float) -> None:
     from web.config import calibrate_battery_pct
+    from web.mission_helpers_ops import calibrate_recharge_fuel
     gen, target = int(getattr(mgr, "_standby_gen", 0) or 0), _effective_standby_target(mgr)
     raw_fuel, has_pwr, pwr_val, has_chg, chg_val = _fetch_ha_standby_vals(mgr)
     if _standby_poll_stale(mgr, gen, target):
         return
     mgr._ha_standby_ts = now
-    _apply_standby_fuel(mgr, raw_fuel, calibrate_battery_pct)
+    _apply_standby_fuel(mgr, raw_fuel, lambda raw: calibrate_recharge_fuel(mgr, raw, calibrate_battery_pct))
     if has_pwr:
         _apply_ha_opt(mgr, "last_known_ext_pwr", pwr_val)
     _apply_ha_charging(mgr, has_pwr, pwr_val, has_chg, chg_val)

@@ -411,3 +411,40 @@ def poll_recharge_reading(runner, os_mod, parse_float, norm_state, valid_fuel, h
     if not _has_ha_recharge_target(runner, os_mod):
         return None
     return _ha_recharge_reading(runner, parse_float, norm_state, valid_fuel, ha_entity_for, ha_get_state, ha_press_button)
+
+
+def _mgr_robot_record(mgr):
+    rec = getattr(mgr, "active_robot_record", None)
+    if isinstance(rec, dict):
+        return rec
+    model = str(getattr(mgr, "active_robot_model", "") or "").strip()
+    return {"model": model} if model else None
+
+
+def _active_robot_record_safe(mgr) -> dict:
+    if (rec := _mgr_robot_record(mgr)) is not None:
+        return rec
+    try:
+        from robot_profiles import get_active_robot, has_robots_file
+        return (get_active_robot() or {}) if has_robots_file() else {}
+    except Exception:
+        return {}
+
+
+def _direct_fuel_profile(mgr, rec: dict) -> bool:
+    from web.standby_helpers import _is_ros2_cmd_vel_backend
+    if _is_ros2_cmd_vel_backend(mgr):
+        return True
+    model = str(rec.get("model") or "").strip().lower()
+    prof = str(rec.get("battery_profile") or "").strip().lower()
+    return model in ("generic_round", "generic_rect") or prof in ("linear", "raw", "direct")
+
+
+def calibrate_recharge_fuel(mgr, raw_fuel: float, calibrate_fn) -> float:
+    """Calibrate HA recharge battery % without forcing Neato degraded curves onto other robots."""
+    from battery_cal import calibrate_battery_pct as _cal_pct
+    rec = _active_robot_record_safe(mgr)
+    if _direct_fuel_profile(mgr, rec):
+        return round(max(0.0, min(100.0, float(raw_fuel))), 1)
+    prof = str(rec.get("battery_profile") or "").strip().lower()
+    return float(_cal_pct(raw_fuel, profile=prof)) if prof else float(calibrate_fn(raw_fuel))

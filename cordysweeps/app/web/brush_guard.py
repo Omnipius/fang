@@ -177,6 +177,31 @@ def _zone_exit_status_ok(runner, status) -> bool:
     return _status_allows_brush_rearm(s) if isinstance(s, dict) else True
 
 
+def _cap_rpm_available(s: dict, cap_key: str) -> bool:
+    caps = s.get("bridge_caps")
+    if isinstance(caps, dict) and caps.get("proto") == 0:
+        return bool(caps.get(cap_key))
+    return True
+
+
+def _has_brush_rpm_telemetry(s: dict) -> bool:
+    return _cap_rpm_available(s, "brush_rpm")
+
+
+def _has_vac_rpm_telemetry(s: dict) -> bool:
+    return _cap_rpm_available(s, "vac_rpm")
+
+
+def _maybe_entanglement_backoff(runner) -> None:
+    from web.mission_phase_helpers import uses_nav2_turn_primitives
+    if uses_nav2_turn_primitives(runner.mgr):
+        return
+    try:
+        runner.mgr.call_driver("POST", "/internal/move", {"dist_m": -0.12, "speed_mps": 0.06, "stop_on_obstacle": True}, timeout=10.0)
+    except Exception:
+        pass
+
+
 class BrushGuard:
     """Per-mission brush-off zone controller and autonomous brush entanglement guard."""
 
@@ -295,10 +320,7 @@ class BrushGuard:
         if hasattr(runner.mgr, "cancel_nav"):
             runner.mgr.cancel_nav()
         _wait_nav_settled(runner, max_s=0.6)
-        try:
-            runner.mgr.call_driver("POST", "/internal/move", {"dist_m": -0.12, "speed_mps": 0.06, "stop_on_obstacle": True}, timeout=10.0)
-        except Exception:
-            pass
+        _maybe_entanglement_backoff(runner)
         self._record_entanglement_state(pose, now)
         if len(self.recent_stall_ts) >= 2 or self.total_stalls >= 3:
             self.latched_off = True
@@ -329,13 +351,16 @@ class BrushGuard:
         return vacuum_enabled and v_rpm < 300 and b_rpm < 100
 
     @staticmethod
+    def _skip_vac_rpm_check(s: dict, vacuum_enabled: bool, b_rpm: int) -> bool:
+        return _has_vac_rpm_telemetry(s) and BrushGuard._motors_both_off(vacuum_enabled, int(s.get("vac_rpm") or 0), b_rpm)
+
+    @staticmethod
     def _rpm_indicates_stall(s: dict, vacuum_enabled: bool, stall_rpm: int) -> tuple:
-        if s.get("brush_rpm") is None:
+        raw_b = s.get("brush_rpm")
+        if raw_b is None or not _has_brush_rpm_telemetry(s):
             return False, 0
-        b_rpm, v_rpm = int(s.get("brush_rpm") or 0), int(s.get("vac_rpm") or 0)
-        if BrushGuard._motors_both_off(vacuum_enabled, v_rpm, b_rpm):
-            return False, b_rpm
-        return b_rpm < stall_rpm, b_rpm
+        b_rpm = int(raw_b)
+        return (False, b_rpm) if BrushGuard._skip_vac_rpm_check(s, vacuum_enabled, b_rpm) else (b_rpm < stall_rpm, b_rpm)
 
     def _eval_low_rpm_hold(self, runner, pose, b_rpm: int, t: float) -> bool:
         if self.low_rpm_since <= 0.0:

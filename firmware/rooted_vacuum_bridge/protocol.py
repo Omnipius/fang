@@ -10,6 +10,7 @@ try:
         bumper_dock_events,
         clamp,
         clamp_dock_steer_target,
+        dock_steer_ang_vel,
         format_caps_frame,
         format_charger_reply,
         format_digital_sensors_reply,
@@ -30,6 +31,7 @@ except ImportError:
         bumper_dock_events,
         clamp,
         clamp_dock_steer_target,
+        dock_steer_ang_vel,
         format_caps_frame,
         format_charger_reply,
         format_digital_sensors_reply,
@@ -78,6 +80,7 @@ class BridgeProtocolSession:
         self.test_mode = False
         self.profile = "TRANSIT"
         self.max_lin = 0.22
+        self.clean_lin = 0.20
         self.edge_lin = 0.12
         self.max_ang = 0.75
         self.side_brush_enabled = True
@@ -313,15 +316,9 @@ class BridgeProtocolSession:
         return [f"#E BAD_PROFILE {tok}"]
 
     def _cmd_geom2(self, arg: str) -> list:
-        cur = {
-            "max_lin": self.max_lin, "edge_lin": self.edge_lin,
-            "max_ang": self.max_ang, "side_brush_enabled": self.side_brush_enabled,
-        }
-        updated = parse_geom2_kv(arg, cur)
-        self.max_lin = updated["max_lin"]
-        self.edge_lin = updated["edge_lin"]
-        self.max_ang = updated["max_ang"]
-        self.side_brush_enabled = updated["side_brush_enabled"]
+        keys = ("max_lin", "clean_lin", "edge_lin", "max_ang", "side_brush_enabled")
+        updated = parse_geom2_kv(arg, {k: getattr(self, k) for k in keys})
+        for k in keys: setattr(self, k, updated[k])
         return ["#ACK GEOM2"]
 
     def _motor_interlock_events(self, kind: str) -> list:
@@ -349,7 +346,7 @@ class BridgeProtocolSession:
         return [f"#ACK {kind.upper()}"]
 
     def _cmd_vac(self, arg: str) -> list: return self._cmd_motor("vac", max(0, min(100, safe_int(arg))), self.adapter.set_vacuum)
-    def _cmd_brush(self, arg: str) -> list: return self._cmd_motor("brush", max(0, safe_int(arg)), self.adapter.set_brush)
+    def _cmd_brush(self, arg: str) -> list: return self._cmd_motor("brush", max(0, min(3000, safe_int(arg))), self.adapter.set_brush)
     def _cmd_side_brush(self, arg: str) -> list:
         return ["#E CAP_DISABLED side_brush"] if (not self.side_brush_enabled and safe_int(arg) > 0) else self._cmd_motor("side_brush", max(0, min(100, safe_int(arg))), self.adapter.set_side_brush)
 
@@ -409,7 +406,7 @@ class BridgeProtocolSession:
         if (blk := self._bumper_blk()): return blk
         wps = parse_path_points(arg)
         if not wps:
-            return ["#E BAD_PATH"]
+            self._halt_wheels_only(); return ["#E BAD_PATH"]
         self._path_wps = wps
         self.wp_idx = 0
         self.mode = 1
@@ -419,17 +416,18 @@ class BridgeProtocolSession:
     def _cmd_dock_back(self, arg: str) -> list:
         self._stop_clean_motors(); parts = arg.split()
         max_m = clamp(abs(safe_float(parts[0], 800.0)) / 1000.0, 0.10, 1.50) if parts else 0.80
-        spd = _parse_speed_mms(parts, 1, 0.025, 0.015, 0.12)
+        spd = _parse_speed_mms(parts, 1, 0.025, 0.015, 0.035)
         wiggle_m = (abs(safe_float(parts[2], 0.0)) / 1000.0) if len(parts) >= 3 else 0.0
         return self._start_move_cmd("dock_back", -max_m, spd, 4, {"steer_ang": 0.0, "wiggle_m": wiggle_m, "init_max_m": max_m})
 
-    def _apply_dock_steer_motion(self, dyaw: float, spd: float, rem_m: float) -> None:
-        if not self._in_dock_back_mode(): return
-        ox, oy, _oth, _vx, _vth = self.adapter.read_odometry()
-        self._motion["steer_ang"], self._motion["speed"] = dyaw, spd
+    def _apply_dock_steer_motion(self, dyaw: float, spd: float, rem_m: float) -> float:
+        ox, oy, oth, _vx, _vth = self.adapter.read_odometry()
+        hold_yaw = wrap_angle(oth + dyaw)
+        self._motion["hold_yaw"], self._motion["speed"] = hold_yaw, spd
         if rem_m >= 0.02:
             backed = math.hypot(ox - self._motion["x0"], oy - self._motion["y0"])
             self._motion["target"] = clamp_dock_steer_target(backed, rem_m, self._motion.get("init_max_m", 1.50))
+        return dock_steer_ang_vel(hold_yaw, oth)
 
     def _in_dock_back_mode(self) -> bool:
         return isinstance(self._motion, dict) and self._motion.get("kind") == "dock_back"
@@ -447,10 +445,10 @@ class BridgeProtocolSession:
         if (blk := self._dock_steer_blocked()): return blk
         parts = arg.split()
         dyaw = clamp(safe_float(parts[0]) if parts else 0.0, -0.45, 0.45)
-        spd = _parse_speed_mms(parts, 1, 0.024, 0.015, 0.10)
+        spd = _parse_speed_mms(parts, 1, 0.024, 0.015, 0.035)
         rem_m = (safe_float(parts[2], 0.0) / 1000.0) if len(parts) >= 3 else 0.0
-        self._apply_dock_steer_motion(dyaw, spd, rem_m)
-        self.adapter.set_wheel_velocity(-spd, dyaw); return []
+        w = self._apply_dock_steer_motion(dyaw, spd, rem_m)
+        self.adapter.set_wheel_velocity(-spd, w); return []
 
     def _finish_motion(self, event: str) -> list:
         self._motion = None; self._path_wps = []; self._wheels_active = False

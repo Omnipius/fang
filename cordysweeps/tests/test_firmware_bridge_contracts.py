@@ -323,6 +323,42 @@ class FirmwareBridgeContractTests(unittest.TestCase):
             else:
                 self.assertGreaterEqual(count, expected, f'{name}: {snippet!r} count={count}')
 
+    def test_rooted_bridge_safety_caps_header_validation_and_rx_limit(self):
+        import os, sys, tempfile
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from firmware.rooted_vacuum_bridge import BridgeProtocolSession, LoopbackSimAdapter, SysfsLinuxAdapter
+        from firmware.rooted_vacuum_bridge.cordysweeps_linux_bridge import CordySweepsBridgeServer, _MAX_RX_BUF_BYTES
+        from firmware.rooted_vacuum_bridge.motion_stepper import _path_lin_speed, parse_path_points
+        ad = LoopbackSimAdapter(ext_pwr=0, fuel_pct=90.0)
+        sess = BridgeProtocolSession(ad)
+        self.assertEqual(parse_path_points('bad 0.0 0.5,0.0'), [])
+        self.assertEqual(parse_path_points('0 nan 0.5,0.0'), [])
+        sess.handle_line('#VEL 0.15 0.0')
+        self.assertEqual(sess.handle_line('#PATH 0 nan 0.5,0.0'), ['#E BAD_PATH'])
+        self.assertEqual((ad.vx, ad.vth), (0.0, 0.0))
+        sess.handle_line('#GEOM2 max_v=0.25 clean_v=0.14 edge_v=0.09')
+        sess.handle_line('#PROFILE CLEAN')
+        self.assertAlmostEqual(_path_lin_speed(sess, 0.0), 0.14, places=3)
+        br_vals = []
+        ad.set_brush = lambda v: br_vals.append(v)
+        sess.handle_line('#BRUSH 9999')
+        self.assertEqual(br_vals[-1], 3000)
+        sess.handle_line('#DOCK_BACK 500 120 0')
+        self.assertAlmostEqual(sess._motion['speed'], 0.035, places=3)
+        sess.handle_line('#DOCK_STEER 0.3 120 300')
+        self.assertAlmostEqual(sess._motion['speed'], 0.035, places=3)
+        ad.oth = sess._motion['hold_yaw']
+        sess.tick_motion(0.0)
+        self.assertAlmostEqual(ad.vth, 0.0, places=3)
+        with tempfile.TemporaryDirectory() as td:
+            bad_gpio = os.path.join(td, 'bumper_missing')
+            s_ad = SysfsLinuxAdapter(sysfs_root=td, gpio_paths={'lfront': bad_gpio})
+            self.assertTrue(bool(s_ad.read_sensors()['bmask'] & 2))
+        srv = CordySweepsBridgeServer(ad)
+        self.assertEqual(srv._process_rx_chunk(b'x' * (_MAX_RX_BUF_BYTES + 1), ''), ('', False))
+
 
 if __name__ == '__main__':
     unittest.main()

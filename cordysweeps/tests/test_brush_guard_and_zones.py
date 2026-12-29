@@ -197,6 +197,23 @@ class BrushEntanglementTests(unittest.TestCase):
         _wait_nav_settled(r, max_s=0.3)
         self.assertEqual(calls, [True])
 
+    def test_brush_guard_respects_ros2_rpm_capabilities_and_skips_move_primitive(self):
+        from unittest.mock import patch
+        from web.brush_guard import BrushGuard
+        bg = BrushGuard(stall_rpm=450)
+        bg.spinup_until = 0.0
+        runner = MagicMock()
+        runner._motors_desired_on = True
+        no_rpm_status = {"engaged": True, "brush_on": True, "brush_rpm": 0, "vac_rpm": 0, "bridge_caps": {"proto": 0, "brush_rpm": False}}
+        self.assertFalse(bg.check_entanglement(runner, no_rpm_status, (0.0, 0.0, 0.0), False, True, now=1.0))
+        self.assertFalse(bg.check_entanglement(runner, no_rpm_status, (0.0, 0.0, 0.0), False, True, now=5.0))
+        rpm_status = {"engaged": True, "brush_on": True, "brush_rpm": 0, "vac_rpm": 0, "bridge_caps": {"proto": 0, "brush_rpm": True}}
+        with patch("web.mission_phase_helpers.uses_nav2_turn_primitives", return_value=True):
+            self.assertFalse(bg.check_entanglement(runner, rpm_status, (0.0, 0.0, 0.0), True, True, now=10.0))
+            self.assertTrue(bg.check_entanglement(runner, rpm_status, (0.0, 0.0, 0.0), True, True, now=13.0))
+        move_calls = [c for c in runner.mgr.call_driver.call_args_list if "/internal/move" in c.args]
+        self.assertEqual(move_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

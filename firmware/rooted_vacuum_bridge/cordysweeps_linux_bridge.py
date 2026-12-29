@@ -17,6 +17,7 @@ except ImportError:
     from protocol import BridgeProtocolSession, FRAME_DELIM
 
 _MAX_TX_BUF_BYTES = 262144
+_MAX_RX_BUF_BYTES = 65536
 
 
 def _encode_frames(frames: list) -> bytes:
@@ -154,8 +155,12 @@ class CordySweepsBridgeServer:
         return ok
 
     def _process_rx_chunk(self, chunk: bytes, buf: str) -> tuple:
+        if len(buf) + len(chunk) > _MAX_RX_BUF_BYTES:
+            return "", False
         self._last_rx_ts = time.monotonic()
         lines, rest = _drain_lines(buf + chunk.decode("utf-8", errors="ignore"))
+        if len(rest) > _MAX_RX_BUF_BYTES:
+            return "", False
         replies = [r for line in lines for r in self.session.handle_line(line)]
         return rest, self._queue_frames(replies)
 

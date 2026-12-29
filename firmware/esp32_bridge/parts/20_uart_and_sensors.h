@@ -203,8 +203,10 @@ inline bool is_bumper_escape_mode(uint8_t bmask) {
       }
       rot_rem = wrap_angle(rotate_target_yaw - cur_th);
     }
-    bool turning_left = (w_cmd > 0.01f) || (ctrl_mode == MODE_ROTATE && rot_rem > 0.01f);
-    bool turning_right = (w_cmd < -0.01f) || (ctrl_mode == MODE_ROTATE && rot_rem < -0.01f);
+    bool turning_left = (w_cmd > 0.01f && (ctrl_mode != MODE_ROTATE || rot_rem >= -0.01f)) ||
+                        (ctrl_mode == MODE_ROTATE && w_cmd >= -0.01f && rot_rem > 0.01f);
+    bool turning_right = (w_cmd < -0.01f && (ctrl_mode != MODE_ROTATE || rot_rem <= 0.01f)) ||
+                         (ctrl_mode == MODE_ROTATE && w_cmd <= 0.01f && rot_rem < -0.01f);
     if ((turning_left && (bmask & 12) && !(bmask & 3)) ||
         (turning_right && (bmask & 3) && !(bmask & 12))) {
       return true;

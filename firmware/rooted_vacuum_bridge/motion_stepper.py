@@ -40,10 +40,18 @@ def _parse_xy_token(tok: str):
     return (xv, yv) if (math.isfinite(xv) and math.isfinite(yv)) else None
 
 
+def _valid_path_header(tokens: list) -> bool:
+    try:
+        int(tokens[0])
+        return math.isfinite(float(tokens[1]))
+    except (TypeError, ValueError):
+        return False
+
+
 def parse_path_points(arg: str) -> list:
     """Parse driver `#PATH <flags> <final_yaw> <x1,y1> <x2,y2> ...` waypoints."""
     tokens = arg.split()
-    if len(tokens) < 3:
+    if len(tokens) < 3 or not _valid_path_header(tokens):
         return []
     pts = []
     for tok in tokens[2:]:
@@ -65,13 +73,18 @@ def parse_geom2_kv(arg: str, cur: dict) -> dict:
     return out
 
 
+_GEOM2_FLOAT_BOUNDS = {
+    "max_v": ("max_lin", 0.05, 1.0),
+    "clean_v": ("clean_lin", 0.04, 0.8),
+    "edge_v": ("edge_lin", 0.03, 0.5),
+    "max_w": ("max_ang", 0.20, 3.0),
+}
+
+
 def _apply_geom2_key(out: dict, key: str, raw: str) -> None:
-    if key == "max_v":
-        out["max_lin"] = clamp(safe_float(raw, out["max_lin"]), 0.05, 1.0)
-    elif key == "edge_v":
-        out["edge_lin"] = clamp(safe_float(raw, out["edge_lin"]), 0.03, 0.5)
-    elif key == "max_w":
-        out["max_ang"] = clamp(safe_float(raw, out["max_ang"]), 0.20, 3.0)
+    if (spec := _GEOM2_FLOAT_BOUNDS.get(key)) is not None:
+        attr, lo, hi = spec
+        out[attr] = clamp(safe_float(raw, out[attr]), lo, hi)
     elif key == "side_brush":
         out["side_brush_enabled"] = raw.lower() in ("1", "true", "yes", "on")
 
@@ -178,6 +191,10 @@ def clamp_dock_steer_target(backed: float, rem_m: float, init_max_m: float) -> f
     return -clamp(backed + rem_m, min(backed + 0.06, hard_cap), hard_cap)
 
 
+def dock_steer_ang_vel(hold_yaw: float, cur_yaw: float) -> float:
+    return clamp(1.8 * wrap_angle(hold_yaw - cur_yaw), -0.22, 0.22)
+
+
 def step_dock_back(session, m: dict, odom: tuple) -> list:
     if session._docked_power_active():
         session._halt_on_hazard()
@@ -185,14 +202,16 @@ def step_dock_back(session, m: dict, odom: tuple) -> list:
     travel = math.hypot(odom[0] - m["x0"], odom[1] - m["y0"])
     if travel >= abs(m["target"]):
         return session._finish_motion("#E DOCK_MISS")
-    session.adapter.set_wheel_velocity(-m["speed"], float(m.get("steer_ang", 0.0)))
+    w = dock_steer_ang_vel(float(m.get("hold_yaw", m["th0"])), odom[2])
+    session.adapter.set_wheel_velocity(-m["speed"], w)
     return []
 
 
 def _path_lin_speed(session, ang_err: float) -> float:
     if abs(ang_err) >= 0.5:
         return 0.0
-    return session.edge_lin if session.profile == "EDGE" else session.max_lin
+    speeds = {"EDGE": session.edge_lin, "CLEAN": getattr(session, "clean_lin", session.max_lin)}
+    return speeds.get(session.profile, session.max_lin)
 
 
 def step_path_follow(session, odom: tuple) -> list:

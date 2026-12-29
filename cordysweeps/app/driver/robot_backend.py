@@ -19,6 +19,8 @@ from driver.robot_backend_ros2 import (
     publish_ros2_motors_off,
     resample_laser_scan as _resample_laser_scan,
     ros2_aux_capabilities,
+    ros2_dock_timeout_s,
+    ros2_undock_timeout_s,
 )
 from launch_geom import publish_laser_tf_enabled
 
@@ -282,10 +284,10 @@ class StandardRos2Backend(CommonRobotBackend):
         return ok, msg
 
     def call_dock(self) -> tuple[bool, str]:
-        return call_ros2_trigger_service(getattr(self.driver, "cli_ros2_dock", None), "Dock")
+        return call_ros2_trigger_service(getattr(self.driver, "cli_ros2_dock", None), "Dock", timeout_s=ros2_dock_timeout_s(), cancel_ev=getattr(self.driver, "goal_cancel_ev", None))
 
     def call_undock(self) -> tuple[bool, str]:
-        return call_ros2_trigger_service(getattr(self.driver, "cli_ros2_undock", None), "Undock")
+        return call_ros2_trigger_service(getattr(self.driver, "cli_ros2_undock", None), "Undock", timeout_s=ros2_undock_timeout_s(), cancel_ev=getattr(self.driver, "goal_cancel_ev", None))
 
     def capabilities(self) -> dict:
         return {**_ROS2_CAPS, **ros2_aux_capabilities(self.driver)}

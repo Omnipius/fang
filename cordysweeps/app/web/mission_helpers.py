@@ -11,7 +11,7 @@ from web.paths import active_paths as _active_paths
 from web.config import _ha_entity_for, _ha_get_state, _ha_press_button, calibrate_battery_pct, status_hazard_active
 from web.mission_eco import ensure_clean_motors_ok, reset_stationary_pause_state, rpc_call_ok, stripe_goal_already_covered, update_eco_motors, update_stationary_pause_eco
 from web.mission_helpers_ops import (
-    close_eco_off_timer, engage_step_outcome, fuel_valid_flag, is_cleaning_active_status,
+    close_eco_off_timer, calibrate_recharge_fuel, engage_step_outcome, fuel_valid_flag, is_cleaning_active_status,
     log_motors_off_if_was_on, maybe_append_seg_motion, maybe_call_on_poll,
     maybe_cancel_nav, maybe_note_brush_on, maybe_publish_mqtt, maybe_sync_brush_zone,
     motors_low_flag, poll_recharge_reading, recharge_chg_txt, recharge_dock_blocked_msg, record_good_fuel,
@@ -340,7 +340,7 @@ class MissionHelpersMixin:
         if reading is None:
             return False
         raw_fuel, charger_ma, chg_s = reading
-        fuel = calibrate_battery_pct(raw_fuel)
+        fuel = calibrate_recharge_fuel(getattr(self, "mgr", None), raw_fuel, calibrate_battery_pct)
         self._set_msg(f"Recharging on dock ({fuel:.0f}% / {target_pct:.0f}%, raw {raw_fuel:.0f}%, {recharge_chg_txt(charger_ma, chg_s)})...")
         return self._recharge_ready(chg_s, charger_ma, fuel, target_pct, elapsed_s)
 

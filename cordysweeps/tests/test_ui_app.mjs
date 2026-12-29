@@ -5744,6 +5744,41 @@ test('robot-switch asset recovery, mapping refresh ordering, cleaned abort, and 
   assert.equal(ctx.sandbox.surfacePlanApiFeedback('api/preview_coverage', { success: false, stale: true, message: 'Stale' }), false);
   assert.equal(ctx.sandbox.surfacePlanApiFeedback('api/preview_coverage', { success: false, error: 'Planner crashed' }), true);
   assert.equal(foot.innerText, 'Planner crashed');
+  // handlePlanAbort preserves newer preview stats when superseded while still clearing startMsg on #foot
+  const pStats = ctx.getEl('preview_stats'), toast = ctx.getEl('toast_txt');
+  pStats.innerText = 'Est. 12m 30s · 24.0 m²';
+  foot.innerText = 'Computing route preview...';
+  ctx.sandbox.handlePlanAbort({ timedOut: false, startMsg: 'Computing route preview...' }, 9, vm.runInContext('pollEpoch', ctx.sandbox));
+  assert.equal(pStats.innerText, 'Est. 12m 30s · 24.0 m²');
+  assert.equal(foot.innerText, 'Path planning cancelled.');
+  // finishSavedMap surfaces dock_calibration warning without undefined numeric placeholders
+  ctx.sandbox.loadMeta = async () => false;
+  toast.innerText = '';
+  toast.textContent = '';
+  await ctx.sandbox.finishSavedMap({ message: 'Map saved', dock_calibration: { warning: 'corrupt dock_calibration.json' } }, vm.runInContext('pollEpoch', ctx.sandbox));
+  assert.match(foot.innerText, /Dock cal warning: corrupt dock_calibration\.json/);
+  assert.doesNotMatch(foot.innerText, /undefinedm/);
+  assert.match(toast.textContent || toast.innerText, /corrupt dock_calibration\.json/);
+  ctx.sandbox.loadMeta = origLoadMeta;
+  // stale-epoch errors and keepout sync warnings are suppressed after pollEpoch advances
+  const oldEp = vm.runInContext('pollEpoch', ctx.sandbox);
+  foot.innerText = 'New floor ready';
+  toast.innerText = '';
+  toast.textContent = '';
+  ctx.sandbox.loadMeta = async () => { vm.runInContext('pollEpoch++;', ctx.sandbox); throw new Error('500 old floor'); };
+  assert.equal(await ctx.sandbox.reloadMetaForSave(oldEp), false);
+  assert.equal(foot.innerText, 'New floor ready');
+  assert.equal(toast.textContent || toast.innerText, '');
+  ctx.sandbox.refreshZones = async () => { throw new Error('500 old zones'); };
+  assert.equal(await ctx.sandbox.refreshZonesSafe(oldEp), false);
+  assert.equal(foot.innerText, 'New floor ready');
+  assert.equal(toast.textContent || toast.innerText, '');
+  ctx.sandbox.refreshMetaWithNotice(oldEp);
+  await new Promise(r => setImmediate(r));
+  assert.equal(toast.textContent || toast.innerText, '');
+  ctx.sandbox.warnKeepoutSync({ keepout_sync_ok: false, keepout_sync_msg: 'old floor sync fail' }, oldEp);
+  assert.equal(toast.textContent || toast.innerText, '');
+  ctx.sandbox.loadMeta = origLoadMeta;
   // restoreDrawSavedFoot preserves server message after switching back to select mode
   const epNow = vm.runInContext('pollEpoch', ctx.sandbox), drNow = vm.runInContext('drawEpoch', ctx.sandbox);
   ctx.sandbox.restoreDrawSavedFoot(epNow, drNow, false, 'Keep-out saved (mask updated)');

@@ -98,7 +98,7 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         sensors = (root / "20_uart_and_sensors.h").read_text(encoding="utf-8")
         motion = (root / "35_motion_control.h").read_text(encoding="utf-8")
         self.assertIn('if (is_docked_power()) { emit_frame("#E BLOCKED docked\\x1A"); return; }', proto)
-        self.assertIn("if ((v != 0.0f || w != 0.0f) && is_docked_power())", proto)
+        self.assertIn("if (nz && is_docked_power())", proto)
         self.assertGreaterEqual(proto.count('if (is_docked_power()) { emit_frame("#E BLOCKED docked\\x1A"); return; }'), 3)
         self.assertIn("if (!dock_drive && (ctrl_mode != MODE_IDLE || wheels_moving))", sensors)
         self.assertIn("inline bool is_bounded_undock_move()", sensors)
@@ -106,7 +106,7 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         self.assertIn("if (is_docked_power() && !dock_drive_allowed)", motion)
         self.assertIn("(!auto_power_polled && !is_bounded_undock_move())", motion)
         self.assertIn("if ((dist_mm <= 0.0f || dist_mm > 600.0f) && is_docked_power())", proto)
-        self.assertIn("if (v == 0.0f && w == 0.0f && is_docked_power())", proto)
+        self.assertIn("if (!nz && (is_docked_power() || wheel_drops || raw_wheel_drop || cliff_hold_active(esphome::millis())))", proto)
 
     def test_undock_move_allowed_and_creep_reverse_oversized_uart_blocked_on_dock_power(self):
         from driver.dock_controller_helpers import send_and_wait_undock_move
@@ -193,6 +193,9 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         self.assertFalse(fe.vacuum_on or fe.brush_on or fe.side_brush_on)
         self.assertIn("docked", fe.last_error)
         fe._wake_motion_interlock.assert_called_once()
+        fe.wheel_drops, fe.dock_result = False, ""
+        fe._dispatch_event_frame("BLOCKED wheel_drop")
+        self.assertEqual((fe.wheel_drops, fe.dock_result), (True, "WHEEL_DROP"))
 
     def test_esp32_dock_uart_and_standalone_wheel_interlocks(self):
         root = pathlib.Path(__file__).resolve().parents[2]
@@ -211,8 +214,15 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         self.assertIn("inline bool reject_if_wheel_drop()", fw40)
         self.assertGreaterEqual(fw40.count("reject_if_wheel_drop()) return;"), 6)
         self.assertIn("&& v_cmd <= 0.005f && !(bmask & 48)", fw20)
+        self.assertIn("ctrl_mode != MODE_ROTATE || rot_rem >= -0.01f", fw20)
         fw35 = (fw_dir / "parts" / "35_motion_control.h").read_text(encoding="utf-8")
         self.assertGreaterEqual(fw35.count("last_bump_mask == 0 &&"), 3)
+        self.assertIn("if (near_edge_plane && last_bump_mask == 0)", fw35)
+        self.assertIn("if (last_bump_mask != 0 && !active_side_graze)", fw35)
+        self.assertIn("inline void halt_motion_to_idle()", fw40)
+        self.assertIn("clampf(spd_mms * 0.001f, 0.015f, 0.035f)", fw40)
+        self.assertIn("if (nz && reject_if_cliff_hold()) return;", fw40)
+        self.assertIn("if (last_bump_mask != 0) {", fw40)
         self.assertIn("} else if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) {\n        stop_wheels_only(uart);", fw40)
         tm_off = fw40[fw40.index("if (is_testmode_off_cmd(line))"):fw40.index('} else if (istarts_with_word(line, "setmotor"))')]
         self.assertNotIn("uart_recovering = false;", tm_off)
@@ -328,7 +338,10 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         with patch("web.standby_helpers._is_ros2_cmd_vel_backend", return_value=True):
             with patch("driver.robot_backend_ros2.ros2_dock_service_configured", return_value=True):
                 with patch("driver.robot_backend_ros2.ros2_undock_service_configured", return_value=True):
-                    self.assertTrue(can_mid_mission_recharge(SimpleNamespace(), True))
+                    with patch("web.mission_helpers_ops._has_sup_token", return_value=False):
+                        self.assertFalse(can_mid_mission_recharge(SimpleNamespace(), True))
+                    with patch("web.mission_helpers_ops._has_sup_token", return_value=True), patch("web.mission_helpers_ops._has_ha_fuel_target", return_value=True):
+                        self.assertTrue(can_mid_mission_recharge(SimpleNamespace(), True))
                 with patch("driver.robot_backend_ros2.ros2_undock_service_configured", return_value=False):
                     self.assertFalse(can_mid_mission_recharge(SimpleNamespace(), True))
         self.assertFalse(can_mid_mission_recharge(SimpleNamespace(), False))

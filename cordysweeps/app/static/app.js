@@ -1989,8 +1989,9 @@ async function startMapping(modeName) {
   closeMenus();
   const label = modeName === 'quiet_remap' ? 'Quiet Auto-Map' : 'Map Home';
   if (!(await uiConfirm(`Start ${label}? The robot will undock and drive to map your floor.`))) return;
+  const myEp = pollEpoch;
   const r = await callApi('api/mapping/start', { mode: modeName });
-  if (r) warnKeepoutSync(r);
+  if (r) warnKeepoutSync(r, myEp);
 }
 async function stopMapping() {
   closeMenus();
@@ -1999,31 +2000,44 @@ async function stopMapping() {
     const msg = 'Mapping run already ended.';
     setFoot(msg); showToast(msg); return;
   }
+  const myEp = pollEpoch;
   await withBusy('btn_stop_map', async () => {
     const r = await callApi('api/mapping/stop', {});
-    if (r) warnKeepoutSync(r);
+    if (r) warnKeepoutSync(r, myEp);
   });
 }
-async function loadMetaSafe() {
+function reportRefreshErr(msg, myEp) {
+  if (myEp !== pollEpoch) return;
+  setFoot(msg); showToast(msg);
+}
+async function loadMetaSafe(myEp = pollEpoch) {
   try { return await loadMeta(); }
-  catch (e) { const msg = `Map metadata refresh failed: ${e.message || e}`; setFoot(msg); showToast(msg); return false; }
+  catch (e) { reportRefreshErr(`Map metadata refresh failed: ${e.message || e}`, myEp); return false; }
 }
-async function refreshZonesSafe() {
+async function refreshZonesSafe(myEp = pollEpoch) {
   try { return await refreshZones(); }
-  catch (e) { const msg = `Zone refresh failed: ${e.message || e}`; setFoot(msg); showToast(msg); return false; }
+  catch (e) { reportRefreshErr(`Zone refresh failed: ${e.message || e}`, myEp); return false; }
 }
-async function reloadMetaForSave() {
+async function reloadMetaForSave(myEp = pollEpoch) {
   try { await loadMeta(); return true; }
-  catch (e) { const msg = `Map metadata refresh failed: ${e.message || e}`; setFoot(msg); showToast(msg); return false; }
+  catch (e) { reportRefreshErr(`Map metadata refresh failed: ${e.message || e}`, myEp); return false; }
+}
+function formatSavedDockCalMsg(baseMsg, dc) {
+  if (!dc) return '';
+  if (dc.warning) return `${baseMsg} | Dock cal warning: ${dc.warning}`;
+  if (Number.isFinite(dc.dock_wall_target_m) && Number.isFinite(dc.dock_rear_angle_deg)) {
+    return `${baseMsg} | Dock cal: wall=${dc.dock_wall_target_m}m rear=${dc.dock_rear_angle_deg}deg`;
+  }
+  return '';
 }
 async function finishSavedMap(r, myEp) {
-  warnKeepoutSync(r);
-  const metaOk = await reloadMetaForSave();
+  warnKeepoutSync(r, myEp);
+  const metaOk = await reloadMetaForSave(myEp);
   if (myEp !== pollEpoch) return;
   refreshMapImgAt(buildMapUrl('t=' + Date.now()));
-  if (metaOk && r.dock_calibration) {
-    setFoot(`${r.message} | Dock cal: wall=${r.dock_calibration.dock_wall_target_m}m rear=${r.dock_calibration.dock_rear_angle_deg}deg`);
-  }
+  if (r.dock_calibration?.warning) showToast(`Dock calibration warning: ${r.dock_calibration.warning}`);
+  const calMsg = metaOk ? formatSavedDockCalMsg(r.message, r.dock_calibration) : '';
+  if (calMsg) setFoot(calMsg);
 }
 async function saveMap() {
   closeMenus();
@@ -2038,8 +2052,9 @@ async function pauseOrResumeClean() {
   await withBusy('btn_pause_resume', () => callApi(isPaused ? 'api/resume' : 'api/pause', {}));
 }
 async function runStopCleanApi(inMap) {
+  const myEp = pollEpoch;
   const r = await callApi(inMap ? 'api/mapping/stop' : 'api/stop', {});
-  if (inMap && r) warnKeepoutSync(r);
+  if (inMap && r) warnKeepoutSync(r, myEp);
 }
 async function stopClean() {
   const inMap = isMappingStackMode(st.stack_mode);
@@ -2351,10 +2366,10 @@ async function withZoneOp(key, fn) {
 async function finishZoneMutation(myEp) {
   if (myEp !== pollEpoch) return;
   clearPlanOverlays();
-  await refreshZonesSafe();
+  await refreshZonesSafe(myEp);
 }
 async function refreshZonesIfSameFloor(myEp) {
-  if (myEp === pollEpoch) await refreshZonesSafe();
+  if (myEp === pollEpoch) await refreshZonesSafe(myEp);
 }
 function isFocusInDrawbar() {
   return !!document.getElementById('drawbar')?.contains?.(document.activeElement);
@@ -2402,7 +2417,7 @@ async function saveDrawnZone(myDrawEp, fromDrawbar) {
   const [url, payload] = buildDrawnZoneReq();
   const r = await callApi(url, payload);
   if (!r || r.success === false) return false;
-  warnKeepoutSync(r);
+  warnKeepoutSync(r, myEp);
   restoreDrawSavedFoot(myEp, myDrawEp, fromDrawbar, r.message);
   await finishZoneMutation(myEp);
   return true;
@@ -2421,7 +2436,7 @@ async function toggleKeepout(id) {
   await withZoneOp(`zone:keepout:${id}`, async () => {
     const r = await callApi(`api/zones/keepout/${encodeURIComponent(id)}/toggle`, {});
     if (!r || r.success === false) return;
-    warnKeepoutSync(r);
+    warnKeepoutSync(r, myEp);
     await finishZoneMutation(myEp);
   });
 }
@@ -2430,14 +2445,15 @@ function floorChangedAbort(myEp) {
   setFoot('Floor changed; action cancelled.');
   return true;
 }
-function warnKeepoutSync(r) {
+function warnKeepoutSync(r, myEp = pollEpoch) {
+  if (myEp !== pollEpoch) return;
   if (r && (r.keepout_sync_ok === false || r.nav2_reload_ok === false)) {
     showToast(r.keepout_sync_msg || r.message || 'Keep-out mask sync failed');
   }
 }
 async function finishZoneDel(r, myEp) {
-  if (r && r.success !== false) { warnKeepoutSync(r); await finishZoneMutation(myEp); return; }
-  if (r?.status === 404 && myEp === pollEpoch) { clearPlanOverlays(); await refreshZonesSafe(); }
+  if (r && r.success !== false) { warnKeepoutSync(r, myEp); await finishZoneMutation(myEp); return; }
+  if (r?.status === 404 && myEp === pollEpoch) { clearPlanOverlays(); await refreshZonesSafe(myEp); }
 }
 async function delKeepout(id) {
   const myEp = pollEpoch;
@@ -2598,12 +2614,15 @@ function isFootShowingStartMsg(req) {
 function canShowPlanCancel(myEp) {
   return myEp === pollEpoch && !planBusyKind && !isRobotBusyForPlan() && !activeMissionStatsShown;
 }
+function applyPlanCancel(req, isCurSeq) {
+  if (isCurSeq) clearPreviewStats();
+  if (isCurSeq || isFootShowingStartMsg(req)) setFoot('Path planning cancelled.');
+}
 function handlePlanAbort(req, mySeq, myEp) {
   if (myEp === pollEpoch && !planBusyKind) setPlanStatsLive('polite');
   if (req?.timedOut) { showPlanTimeout(mySeq, myEp); return; }
   if (!canShowPlanCancel(myEp)) return;
-  clearPreviewStats();
-  if (mySeq === planOverlaySeq || isFootShowingStartMsg(req)) setFoot('Path planning cancelled.');
+  applyPlanCancel(req, mySeq === planOverlaySeq);
 }
 function surfacePlanApiFeedback(url, res) {
   if (!res || res.stale === true) return false;
@@ -2884,7 +2903,7 @@ async function submitToggleZoneRename(kind, id, name, myEp = pollEpoch) {
   if (!cur) { setFoot('Zone no longer exists.'); return; }
   const url = kind === 'brush_off' ? 'api/zones/brush_off' : 'api/zones/keepout';
   const r = await callApi(url, { id: cur.id, name, update_only: true });
-  if (r && r.success !== false) { warnKeepoutSync(r); await refreshZonesIfSameFloor(myEp); }
+  if (r && r.success !== false) { warnKeepoutSync(r, myEp); await refreshZonesIfSameFloor(myEp); }
 }
 async function renameToggleZone(kind, item, fallbackName) {
   const myEp = pollEpoch;
@@ -4249,9 +4268,9 @@ function renderFreshCalibSave(res, okMsg, resetModel = true, editSnap = null) {
   calibBlockedHintShown = false;
   setCalibStatusText(okMsg);
 }
-function refreshMetaWithNotice() {
+function refreshMetaWithNotice(myEp = pollEpoch) {
   loadMeta().catch(() => {
-    showToast('Saved, but failed to refresh map metadata.');
+    if (myEp === pollEpoch) showToast('Saved, but failed to refresh map metadata.');
   });
 }
 function finalizeCalibSaveView(res, okMsg, reloadRobots, robotsOk, editSnap) {
