@@ -399,7 +399,8 @@ class MissionStripesMixin:
         return handle_stripe_pause_impl(self, rs, zname) if self.pause_ev.is_set() else None
 
     def _exec_stripe_rotate(self, rs: dict, ctx: dict, stripes: list, wp: dict, cur: dict, zname: str) -> bool:
-        if self._skip_orphan_stripe_rotate(stripes, ctx["idx"], cur, rs["tracker"]):
+        from web.mission_phase_helpers import should_skip_stripe_rotate
+        if should_skip_stripe_rotate(self, stripes, ctx["idx"], cur, rs["tracker"]):
             return self._advance_stripe_skip(ctx, ctx["idx"] + 1)
         rr = self.mgr.call_driver("POST", "/internal/rotate", {"yaw": wp["yaw"], "wait_scan": True}, timeout=28.0)
         live_after = self.mgr.get_live_state(force=True)

@@ -2012,9 +2012,13 @@ async function refreshZonesSafe() {
   try { return await refreshZones(); }
   catch (e) { const msg = `Zone refresh failed: ${e.message || e}`; setFoot(msg); showToast(msg); return false; }
 }
+async function reloadMetaForSave() {
+  try { await loadMeta(); return true; }
+  catch (e) { const msg = `Map metadata refresh failed: ${e.message || e}`; setFoot(msg); showToast(msg); return false; }
+}
 async function finishSavedMap(r, myEp) {
   warnKeepoutSync(r);
-  const metaOk = await loadMetaSafe();
+  const metaOk = await reloadMetaForSave();
   if (myEp !== pollEpoch) return;
   refreshMapImgAt(buildMapUrl('t=' + Date.now()));
   if (metaOk && r.dock_calibration) {
@@ -2551,6 +2555,7 @@ function startPlanWait(btnId, waitLabel, startMsg, req) {
   const orig = btn ? btn.innerText : '';
   if (btn) { btn.innerText = waitLabel; btn.setAttribute?.('aria-busy', 'true'); }
   const t0 = Date.now();
+  if (req) req.startMsg = startMsg;
   setPlanStatsMsg(startMsg, 'polite');
   setFoot(startMsg);
   if (typeof setInterval === 'function') {
@@ -2586,13 +2591,19 @@ function showPlanTimeout(mySeq, myEp) {
   setFoot(msg);
   showToast(msg);
 }
+function isFootShowingStartMsg(req) {
+  const el = document.getElementById('foot');
+  return Boolean(el && req?.startMsg && el.innerText === req.startMsg);
+}
+function canShowPlanCancel(myEp) {
+  return myEp === pollEpoch && !planBusyKind && !isRobotBusyForPlan() && !activeMissionStatsShown;
+}
 function handlePlanAbort(req, mySeq, myEp) {
   if (myEp === pollEpoch && !planBusyKind) setPlanStatsLive('polite');
   if (req?.timedOut) { showPlanTimeout(mySeq, myEp); return; }
-  const canShowCancel = myEp === pollEpoch && mySeq === planOverlaySeq && !planBusyKind && !isRobotBusyForPlan() && !activeMissionStatsShown;
-  if (!canShowCancel) return;
+  if (!canShowPlanCancel(myEp)) return;
   clearPreviewStats();
-  setFoot('Path planning cancelled.');
+  if (mySeq === planOverlaySeq || isFootShowingStartMsg(req)) setFoot('Path planning cancelled.');
 }
 function surfacePlanApiFeedback(url, res) {
   if (!res || res.stale === true) return false;

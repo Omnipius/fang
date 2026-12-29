@@ -48,8 +48,9 @@ def parse_path_points(arg: str) -> list:
     pts = []
     for tok in tokens[2:]:
         xy = _parse_xy_token(tok)
-        if xy is not None:
-            pts.append(xy)
+        if xy is None:
+            return []
+        pts.append(xy)
     return pts
 
 
@@ -188,6 +189,12 @@ def step_dock_back(session, m: dict, odom: tuple) -> list:
     return []
 
 
+def _path_lin_speed(session, ang_err: float) -> float:
+    if abs(ang_err) >= 0.5:
+        return 0.0
+    return session.edge_lin if session.profile == "EDGE" else session.max_lin
+
+
 def step_path_follow(session, odom: tuple) -> list:
     if not session._path_wps:
         return session._finish_motion("#E REACHED")
@@ -197,6 +204,6 @@ def step_path_follow(session, odom: tuple) -> list:
         session.wp_idx += 1
         return session._finish_motion("#E REACHED") if not session._path_wps else []
     ang_err = wrap_angle(math.atan2(ty - odom[1], tx - odom[0]) - odom[2])
-    lin = session.max_lin if abs(ang_err) < 0.5 else 0.0
+    lin = _path_lin_speed(session, ang_err)
     session.adapter.set_wheel_velocity(lin, clamp(ang_err * 1.5, -session.max_ang, session.max_ang))
     return []

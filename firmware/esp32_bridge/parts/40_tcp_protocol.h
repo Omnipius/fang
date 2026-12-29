@@ -10,6 +10,12 @@ inline bool reject_if_uart_fault() {
   return true;
 }
 
+inline bool reject_if_wheel_drop() {
+  if (!wheel_drops && !raw_wheel_drop) return false;
+  emit_frame("#E BLOCKED wheel_drop\x1A");
+  return true;
+}
+
 inline void stop_clean_motors_for_dock(esphome::uart::UARTComponent *uart) {
   bool any_vac = (desired_vac_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_VAC) != 0);
   bool any_brush = (desired_brush_rpm > 0) || ((raw_clean_motor_mask & RAW_CLEAN_BRUSH) != 0);
@@ -319,6 +325,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (starts_with(line, "#PATH ")) {
     if (reject_if_uart_fault()) return;
+    if (reject_if_wheel_drop()) return;
     if (reject_if_cliff_hold()) return;
     if (reject_if_analog_refresh_pending()) return;
     if (is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
@@ -384,6 +391,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (sscanf(line.c_str() + 5, "%f %f", &v, &w) == 2 &&
         std::isfinite(v) && std::isfinite(w)) {
       if ((v != 0.0f || w != 0.0f) && reject_if_uart_fault()) return;
+      if ((v != 0.0f || w != 0.0f) && reject_if_wheel_drop()) return;
       if ((v != 0.0f || w != 0.0f) && reject_if_analog_refresh_pending()) return;
       if ((v != 0.0f || w != 0.0f) && is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
       if (v == 0.0f && w == 0.0f && is_docked_power()) {
@@ -411,6 +419,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (starts_with(line, "#MOVE ")) {
     if (reject_if_uart_fault()) return;
+    if (reject_if_wheel_drop()) return;
     if (reject_if_cliff_hold()) return;
     if (reject_if_analog_refresh_pending()) return;
     float dist_mm = 0.0f, spd_mms = 140.0f;
@@ -443,6 +452,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (starts_with(line, "#ROTATE_REL ")) {
     if (reject_if_uart_fault()) return;
+    if (reject_if_wheel_drop()) return;
     if (reject_if_cliff_hold()) return;
     if (reject_if_analog_refresh_pending()) return;
     if (is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
@@ -472,6 +482,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (starts_with(line, "#ROTATE ")) {
     if (reject_if_uart_fault()) return;
+    if (reject_if_wheel_drop()) return;
     if (reject_if_cliff_hold()) return;
     if (reject_if_analog_refresh_pending()) return;
     if (is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
@@ -504,10 +515,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (reject_if_cliff_hold()) return;
     if (reject_if_analog_refresh_pending()) return;
     stop_clean_motors_for_dock(uart);
-    if (wheel_drops || raw_wheel_drop) {
-      emit_frame("#E BLOCKED wheel_drop\x1A");
-      return;
-    }
+    if (reject_if_wheel_drop()) return;
     if (is_docked_power()) {
       ctrl_mode = MODE_IDLE;
       dock_seat_stage = 0;

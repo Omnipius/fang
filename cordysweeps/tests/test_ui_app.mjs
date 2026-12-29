@@ -5728,8 +5728,18 @@ test('robot-switch asset recovery, mapping refresh ordering, cleaned abort, and 
   // handlePlanAbort skips overwriting #foot when planOverlaySeq advanced via clearPlanOverlays
   foot.innerText = 'Zone refresh failed: 500';
   vm.runInContext(`planBusyKind = ''; planOverlaySeq = 10;`, ctx.sandbox);
-  ctx.sandbox.handlePlanAbort({ timedOut: false }, 9, vm.runInContext('pollEpoch', ctx.sandbox));
+  ctx.sandbox.handlePlanAbort({ timedOut: false, startMsg: 'Computing route preview...' }, 9, vm.runInContext('pollEpoch', ctx.sandbox));
   assert.equal(foot.innerText, 'Zone refresh failed: 500');
+  // handlePlanAbort replaces startMsg with cancellation hint even after planOverlaySeq advanced
+  foot.innerText = 'Computing route preview...';
+  ctx.sandbox.handlePlanAbort({ timedOut: false, startMsg: 'Computing route preview...' }, 9, vm.runInContext('pollEpoch', ctx.sandbox));
+  assert.equal(foot.innerText, 'Path planning cancelled.');
+  // finishSavedMap preserves dock_calibration readout when loadMeta returns stale false on same pollEpoch
+  ctx.sandbox.loadMeta = async () => false;
+  foot.innerText = 'Map saved';
+  await ctx.sandbox.finishSavedMap({ message: 'Map saved', dock_calibration: { dock_wall_target_m: 0.4, dock_rear_angle_deg: 180 } }, vm.runInContext('pollEpoch', ctx.sandbox));
+  assert.match(foot.innerText, /Dock cal: wall=0\.4m/);
+  ctx.sandbox.loadMeta = origLoadMeta;
   // surfacePlanApiFeedback suppresses failure toast on stale:true and preserves error details
   assert.equal(ctx.sandbox.surfacePlanApiFeedback('api/preview_coverage', { success: false, stale: true, message: 'Stale' }), false);
   assert.equal(ctx.sandbox.surfacePlanApiFeedback('api/preview_coverage', { success: false, error: 'Planner crashed' }), true);

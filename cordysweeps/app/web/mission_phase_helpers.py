@@ -249,6 +249,15 @@ def fresh_pre_zone_err(cur: dict, still_stale: bool, zname: str) -> str:
     return "" if cur.get("engaged") else f"Stopped before {zname} (disengaged)"
 
 
+def uses_nav2_turn_primitives(mgr) -> bool:
+    from web.standby_helpers import _is_ros2_cmd_vel_backend
+    return _is_ros2_cmd_vel_backend(mgr)
+
+
+def should_skip_stripe_rotate(runner, stripes: list, idx: int, cur: dict, tracker) -> bool:
+    return uses_nav2_turn_primitives(runner.mgr) or runner._skip_orphan_stripe_rotate(stripes, idx, cur, tracker)
+
+
 def _call_get_live(fn, force: bool):
     if not force:
         return fn()

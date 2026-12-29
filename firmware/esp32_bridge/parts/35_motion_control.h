@@ -293,17 +293,17 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 w_t = 0.0f;
                 rot_rem_yaw = 0.0f;
                 horizon_s = 0.45f;
-              } else if (eval_arc_clearance(0.070f, arc_w, d_half_w - 0.008f, 0.50f) >= 0.015f) {
+              } else if (last_bump_mask == 0 && eval_arc_clearance(0.070f, arc_w, d_half_w - 0.008f, 0.50f) >= 0.015f) {
                 v_t = 0.070f;
                 w_t = arc_w;
                 rot_rem_yaw = 0.0f;
                 horizon_s = 0.45f;
-              } else if (eval_arc_clearance(0.070f, 0.0f, d_half_w - 0.008f, 0.45f) >= 0.020f) {
+              } else if (last_bump_mask == 0 && eval_arc_clearance(0.070f, 0.0f, d_half_w - 0.008f, 0.45f) >= 0.020f) {
                 v_t = 0.070f;
                 w_t = 0.0f;
                 rot_rem_yaw = 0.0f;
                 horizon_s = 0.45f;
-              } else if (fabsf(herr) > 2.2f && eval_arc_clearance(0.0f, -w_t, d_half_w, 0.50f) >= 0.025f) {
+              } else if (last_bump_mask == 0 && fabsf(herr) > 2.2f && eval_arc_clearance(0.0f, -w_t, d_half_w, 0.50f) >= 0.025f) {
                 w_t = -w_t;
               } else {
                 ctrl_mode = MODE_IDLE;

@@ -193,7 +193,7 @@ inline bool is_bumper_escape_mode(uint8_t bmask) {
   if (bmask & 48) return false;
   if (ctrl_mode == MODE_MOVE && move_dir < 0.0f) return true;
   if (ctrl_mode == MODE_VEL && vel_target_v < -0.005f && fabsf(vel_target_w) < 0.10f) return true;
-  if ((ctrl_mode == MODE_ROTATE || (ctrl_mode == MODE_PATH && rotating_in_place)) && !(bmask & 48)) {
+  if ((ctrl_mode == MODE_ROTATE || (ctrl_mode == MODE_PATH && rotating_in_place)) && v_cmd <= 0.005f && !(bmask & 48)) {
     float rot_rem = 0.0f;
     if (ctrl_mode == MODE_ROTATE) {
       float cur_th = odom_th;

@@ -379,13 +379,12 @@ def stripe_rotate_needs_fault(rr, cur_after, is_stale: bool = False) -> bool:
 
 
 def run_furn_corner_impl(runner, rs: dict, wpt: dict, w_idx: int, zname: str) -> tuple:
+    from web.mission_phase_helpers import uses_nav2_turn_primitives
+    if uses_nav2_turn_primitives(runner.mgr): return w_idx + 1, True
     rc_st = runner._run_corner_action_with_recovery(rs, wpt["action"], wpt, f"{zname} furniture", zname, profile="edge")
-    if rc_st == "paused":
-        return w_idx, True
-    if rc_st == "cancelled":
-        return w_idx + 1, runner._abort(rs, "cancelled", f"Cancelled edging furniture in {zname}")
-    if rc_st == "fault":
-        return w_idx + 1, runner._abort(rs, "fault", _furn_corner_fault_msg(runner.mgr, zname, wpt["action"]), capture_snap=True)
+    if rc_st == "paused": return w_idx, True
+    if rc_st == "cancelled": return w_idx + 1, runner._abort(rs, "cancelled", f"Cancelled edging furniture in {zname}")
+    if rc_st == "fault": return w_idx + 1, runner._abort(rs, "fault", _furn_corner_fault_msg(runner.mgr, zname, wpt["action"]), capture_snap=True)
     return w_idx + 1, True
 
 

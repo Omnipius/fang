@@ -208,7 +208,11 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         self.assertIn("stop_clean_motors_for_dock(uart);", fw40)
         self.assertGreaterEqual(fw40.count("ctrl_mode == MODE_DOCK_BACK || uart_recovering || uart_dead"), 3)
         self.assertIn("uart_recovering || uart_dead || (managed_mode && final_on_mask != 0 && ctrl_mode == MODE_DOCK_BACK)", fw40)
-        self.assertIn("if (wheel_drops || raw_wheel_drop) {\n      emit_frame(\"#E BLOCKED wheel_drop\\x1A\");", fw40)
+        self.assertIn("inline bool reject_if_wheel_drop()", fw40)
+        self.assertGreaterEqual(fw40.count("reject_if_wheel_drop()) return;"), 6)
+        self.assertIn("&& v_cmd <= 0.005f && !(bmask & 48)", fw20)
+        fw35 = (fw_dir / "parts" / "35_motion_control.h").read_text(encoding="utf-8")
+        self.assertGreaterEqual(fw35.count("last_bump_mask == 0 &&"), 3)
         self.assertIn("} else if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) {\n        stop_wheels_only(uart);", fw40)
         tm_off = fw40[fw40.index("if (is_testmode_off_cmd(line))"):fw40.index('} else if (istarts_with_word(line, "setmotor"))')]
         self.assertNotIn("uart_recovering = false;", tm_off)
@@ -408,3 +412,29 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         ad.step = lambda _dt: setattr(ad, "_healthy", False)
         ad.is_healthy = lambda: getattr(ad, "_healthy", True)
         self.assertEqual(sess.tick_motion(0.05), ["#E HW_DISCONNECTED"])
+
+    def test_ros2_skips_turn_primitives_and_rooted_bridge_path_and_edge_speed(self):
+        from web.mission_phase_helpers import uses_nav2_turn_primitives
+        from web.mission_phases import MissionPhasesMixin
+        from web.mission_stripes import MissionStripesMixin
+        from web.mission_stripes_helpers import run_furn_corner_impl
+        from firmware.rooted_vacuum_bridge import BridgeProtocolSession, LoopbackSimAdapter
+        from firmware.rooted_vacuum_bridge.motion_stepper import parse_path_points, step_path_follow
+        from unittest.mock import patch
+        ros2_mgr = SimpleNamespace(robot_backend="ros2_cmd_vel", _robot_target_synced=True, call_driver=MagicMock())
+        r = SimpleNamespace(mgr=ros2_mgr, _advance_stripe_skip=lambda ctx, ni: (ctx.__setitem__("idx", ni), True)[1])
+        with patch("robot_tuning_env.active_robot_backend_state", return_value=("ros2_cmd_vel", "")):
+            self.assertTrue(uses_nav2_turn_primitives(ros2_mgr))
+            self.assertEqual(MissionPhasesMixin._exec_quick_edge_wp(r, {"action": "rotate", "yaw": 0.5}, None, True, True), "ok")
+            self.assertEqual(MissionPhasesMixin._step_edge_corner_wp(r, {}, "rotate", {}, 0, 2, "R"), ("next", 1, None, True))
+            MissionPhasesMixin._finish_corner_after_drive(r, [{"corner": "inside"}, {"action": "reverse"}], 0, {"corner": "inside"}, "R")
+            self.assertEqual(run_furn_corner_impl(r, {}, {"action": "reverse"}, 2, "R"), (3, True))
+            self.assertTrue(MissionStripesMixin._exec_stripe_rotate(r, {"tracker": None}, {"idx": 0}, [], {"action": "rotate"}, {}, "R"))
+        ros2_mgr.call_driver.assert_not_called()
+        self.assertEqual(parse_path_points("0 0 0.5,0.0 0.5,nan 1.0,0.0"), [])
+        ad = LoopbackSimAdapter(ext_pwr=0, fuel_pct=90.0); sess = BridgeProtocolSession(ad)
+        sess.handle_line("#GEOM2 max_v=0.22 edge_v=0.09"); sess.handle_line("#PROFILE EDGE")
+        self.assertEqual(sess.handle_line("#PATH 0 0 0.5,0.0 0.5,nan 1.0,0.0"), ["#E BAD_PATH"])
+        self.assertEqual(sess.handle_line("#PATH 0 0 0.5,0.0"), ["#ACK PATH 1"])
+        step_path_follow(sess, (0.0, 0.0, 0.0, 0.0, 0.0))
+        self.assertAlmostEqual(ad.vx, 0.09, places=3)

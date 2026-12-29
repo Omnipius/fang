@@ -11,7 +11,7 @@ from web.mission_phase_helpers import (
     edge_goal_yaw, edge_replan_max_len, is_near_any as _is_near_any, is_safe_splice_anchor,
     line_start_for_wp as _line_start_for_wp, next_drive_wp, post_recover_fresh_status, recent_corner_xys as _recent_corner_xys,
     recharge_abort_info, rotate_ring_to_entry as _rotate_ring_to_entry, runner_fresh_status,
-    tail_repeats_recent_corner as _tail_repeats_recent_corner,
+    tail_repeats_recent_corner as _tail_repeats_recent_corner, uses_nav2_turn_primitives,
 )
 from web.mission_phases_helpers import (
     abort_or_pause_recovery_fail, adjust_reverse_wp, build_edge_replan_ctx, build_edge_retry_ctx, cancel_or_ok, count_step_once,
@@ -87,6 +87,7 @@ class MissionPhasesMixin:
 
     def _exec_quick_edge_wp(self, wpt: dict, tracker, vacuum: bool, brush: bool) -> str:
         act = wpt.get("action")
+        if act in ("rotate", "reverse") and uses_nav2_turn_primitives(self.mgr): return "ok"
         if act == "rotate":
             return quick_wp_live_status(self, self.mgr.call_driver("POST", "/internal/rotate", {"yaw": wpt["yaw"], "wait_scan": True}, timeout=28.0))
         if act == "reverse":
@@ -94,10 +95,8 @@ class MissionPhasesMixin:
         return self._exec_quick_edge_drive_wp(wpt, tracker, vacuum, brush)
 
     def _abort(self, rs: dict, state: str, msg: str, capture_snap: bool = False) -> bool:
-        if capture_snap:
-            rs["fault_snapshot"] = self.mgr.capture_snapshot()
-        rs["final_state"], rs["final_msg"] = state, msg
-        return False
+        if capture_snap: rs["fault_snapshot"] = self.mgr.capture_snapshot()
+        rs["final_state"], rs["final_msg"] = state, msg; return False
 
     def _resume_after_recharge(self, rs: dict, wp, zname: str, restore_profile: str) -> bool:
         if wp is None:
@@ -283,6 +282,7 @@ class MissionPhasesMixin:
         return self._finish_edge_goal_status(rs, target_wp, st, timeout_s, label, line_s, mid_goal)
 
     def _finish_corner_after_drive(self, ring: list, target_idx: int, target_wp: dict, label: str):
+        if uses_nav2_turn_primitives(self.mgr): return
         if target_wp.get("corner") == "inside" and target_idx + 1 < len(ring) and ring[target_idx + 1].get("action") == "reverse":
             cr = self.mgr.call_driver("POST", "/internal/corner_creep", {"target_gap_m": 0.012, "max_creep_m": 0.095}, timeout=8.0)
             ring[target_idx + 1] = adjust_reverse_wp(cr, ring[target_idx + 1])
@@ -403,6 +403,7 @@ class MissionPhasesMixin:
         return st, target_idx, target_wp, ok
 
     def _step_edge_corner_wp(self, rs: dict, act: str, ewp: dict, ei: int, ring_len: int, zname: str):
+        if uses_nav2_turn_primitives(self.mgr): return "next", ei + 1, None, True
         rc_st = self._run_corner_action_with_recovery(rs, act, ewp, f"Edge {ei}/{ring_len - 1}", zname, profile="edge")
         if rc_st == "paused":
             return "paused", ei, None, True
