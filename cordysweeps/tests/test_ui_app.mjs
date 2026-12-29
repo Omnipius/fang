@@ -5244,5 +5244,11 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.equal(tzRowOff.children[2].getAttribute('aria-label'), 'Enable Rug (OFF)');
   // menuModalFocusTarget skips disabled modal fallback button
   assert.equal(fdCtx.sandbox.menuModalFocusTarget(fdFb), fdFb);
+  // renderCalibData keeps btn_calib_apply disabled when engaged even with a draft
+  const apCtx = loadAppSandbox(() => Promise.resolve({ ok: true, json: async () => ({}) }));
+  apCtx.getEl('calib_modal').open = true;
+  vm.runInContext(`st = { robot_backend: 'esp32_bridge', nav_state: 'standby', status: { engaged: true } };`, apCtx.sandbox);
+  apCtx.sandbox.renderCalibData({ active: false, auto_cal_active: false, draft: { wheel_track_m: 0.25 }, saved: {}, preview: {} });
+  assert.equal(apCtx.getEl('btn_calib_apply').disabled, true);
   }
 });

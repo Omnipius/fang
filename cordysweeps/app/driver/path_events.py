@@ -218,7 +218,7 @@ class PathEventsMixin:
             self._edge_hold_next_m = 0.0
 
     def _flush_edge_hold_and_send(self, ps: dict, pts2: list, abort_check, is_ideal: bool = False):
-        if PathEventsMixin._path_send_blocked(self) or abort_check():
+        if self._path_send_blocked() or abort_check():
             return self._ev_abort_status()
         self._reset_after_replan(ps, pts2, is_ideal, False, 1.0, 8.5)
         self._send_edge_hold_if_due()
@@ -245,8 +245,7 @@ class PathEventsMixin:
         )
         if st_rec is not None:
             return st_rec
-        self._reset_after_replan(ps, pts2, pts2_ideal, False, 1.0, 8.5)
-        return self._flush_edge_hold_and_send(ps, pts2, abort_check)
+        return self._flush_edge_hold_and_send(ps, pts2, abort_check, is_ideal=pts2_ideal)
 
     def _should_spin_reloc_on_stall(self, ps: dict) -> bool:
         return ps["stall_count"] >= 2 and self.motion_profile not in ("clean", "edge")
@@ -429,20 +428,19 @@ class PathEventsMixin:
         pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_nudge)
         return pts2 if self._edge_detour_ok_or_reject(pts2, x, y, ls_xy, "Rejoin detour exceeds ideal corridor for edge wp") else None
 
-    def _apply_rejoin_if_open(self, ps: dict, pts2: list, now: float):
-        if pts2 and not self._path_send_blocked():
-            ps["pts"], ps["last_path_was_rejoin"], ps["last_replan_ts"] = pts2, False, now
-            self._send_path_ps(pts2, ps)
+    def _apply_rejoin_if_open(self, ps: dict, pts2: list, now: float, is_ideal: bool = False):
+        if pts2 and not self._path_send_blocked() and self._send_path_ps(pts2, ps):
+            ps["pts"], ps["pts_is_ideal_line"], ps["last_path_was_rejoin"], ps["last_replan_ts"] = pts2, is_ideal, False, now
 
     def _rejoin_after_off_path_drift(self, ps: dict, now: float):
         if self._path_send_blocked():
             return
         x, y, yaw, ls_xy = ps["x"], ps["y"], ps["yaw"], ps["ls_xy"]
         pts2 = self._build_stripe_line_path(ls_xy, (x, y)) if (ls_xy and ps["pts_is_ideal_line"]) else []
-        ps["pts_is_ideal_line"] = bool(pts2)
+        is_ideal = bool(pts2)
         if not pts2:
             pts2 = self._rejoin_recovery_pts(x, y, yaw, ls_xy, ps["allow_goal_nudge"])
-        self._apply_rejoin_if_open(ps, pts2, now)
+        self._apply_rejoin_if_open(ps, pts2, now, is_ideal=is_ideal)
 
     def _ideal_rejoin_kw(self) -> dict:
         return {"live_obs_clearance_m": 0.18} if self.motion_profile == "edge" else {}
@@ -452,9 +450,9 @@ class PathEventsMixin:
         if not pts2 or self._path_send_blocked():
             ps["last_evt_rejoin_guard"] = now
             return
-        self.get_logger().info("Rejoining ideal edge wall line" if self.motion_profile == "edge" else "Rejoining ideal stripe line")
-        ps["pts"], ps["pts_is_ideal_line"], ps["last_path_was_rejoin"], ps["last_replan_ts"] = pts2, True, True, now
-        self._send_path_ps(pts2, ps)
+        if self._send_path_ps(pts2, ps):
+            self.get_logger().info("Rejoining ideal edge wall line" if self.motion_profile == "edge" else "Rejoining ideal stripe line")
+            ps["pts"], ps["pts_is_ideal_line"], ps["last_path_was_rejoin"], ps["last_replan_ts"] = pts2, True, True, now
 
     def _maybe_rejoin_ideal_line(self, ps: dict, now: float):
         rx, ry = self.amcl_pose[0], self.amcl_pose[1]

@@ -367,7 +367,7 @@ class EspTransportMixin:
         return out
 
     def _uart_tier1_done(self) -> bool:
-        return bool(self.uart_recovered_ev.is_set() or self.uart_dead_ev.is_set() or self.goal_cancel_ev.is_set() or not self.sock)
+        from driver.dock_controller_helpers import tier1_wait_done; return tier1_wait_done(self)
 
     def _kick_uart_tier1(self):
         self.uart_recovered_ev.clear()
@@ -431,6 +431,10 @@ class EspTransportMixin:
         for cmd, wt in (("TestMode On", 3.0), ("SetLDSRotation On", 2.5), ("SetMotor LWheelEnable RWheelEnable", 2.5)): self._handshake_cmd(cmd, wait_s=wt)
         time.sleep(3.0); self._send_geom_config()
         self._tier2_sensors_verified = bool(self._verify_tier2_charger() and self._verify_tier2_digital())
+        self._assert_tier2_auto_on()
+    def _assert_tier2_auto_on(self):
+        from driver.dock_controller_helpers import dock_hazard_active
+        if dock_hazard_active(self): raise RuntimeError("Tier-2 handshake blocked by safety hazard")
         if "AUTO_ON" not in (ack := self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")): raise RuntimeError(f"Failed to re-enter #AUTO ON: {ack!r}")
     def _reconnect_bridge_tier2(self, saved_vac: bool, saved_brush: bool, saved_profile: str, saved_amcl: list, saved_side_brush: bool = False):
         self.auto_mode = False; self.rx_stop_ev.set(); self._close_sock_quiet()
@@ -439,7 +443,7 @@ class EspTransportMixin:
         try: self._run_tier2_handshake()
         finally: self._engage_handshake_active = False
         self._reset_odom_after_tier2()
-        self._finish_tier2_restore(saved_vac, saved_brush, saved_profile, saved_amcl, saved_side_brush)
+        return self._finish_tier2_restore(saved_vac, saved_brush, saved_profile, saved_amcl, saved_side_brush)
 
     def _restore_tier2_vac(self):
         self._send_line(f"#VAC {self._vac_cmd_pct() if hasattr(self, '_vac_cmd_pct') else 65}"); self.vacuum_on = True
@@ -462,28 +466,24 @@ class EspTransportMixin:
         if saved_brush: self._restore_tier2_brush()
         self._restore_tier2_side_brush(saved_side_brush)
 
-    def _finish_tier2_restore(self, saved_vac: bool, saved_brush: bool, saved_profile: str, saved_amcl: list, saved_side_brush: bool = False):
-        self.auto_mode = True
-        self.engaged = True
-        self.uart_fault_active = False
-        self.uart_fault_ev.clear()
-        self.uart_dead_ev.clear()
-        self.stalled_ev.clear()
-        self.uart_recoveries += 1
-        from driver.dock_controller_helpers import dock_hazard_active
-        if not dock_hazard_active(self): self.set_motion_profile(saved_profile)
+    def _finish_tier2_restore(self, saved_vac: bool, saved_brush: bool, saved_profile: str, saved_amcl: list, saved_side_brush: bool = False) -> bool:
+        from driver.dock_controller_helpers import uart_recover_aborted
+        if uart_recover_aborted(self): self.vacuum_on = self.brush_on = self.side_brush_on = False; return False
+        self.auto_mode = self.engaged = True; self.uart_fault_active = False
+        self.uart_fault_ev.clear(); self.uart_dead_ev.clear(); self.stalled_ev.clear(); self.uart_recoveries += 1
+        if not self._tier2_restore_blocked(): self.set_motion_profile(saved_profile)
         self._restore_tier2_motors(saved_vac, saved_brush, saved_side_brush)
-        self._wait_fresh_scan(timeout=4.0)
-        self.publish_initial_pose(saved_amcl[0], saved_amcl[1], saved_amcl[2])
-        self._auto_relocalize_if_drifted(force_global=False)
-        self._clear_costmaps()
+        self._wait_fresh_scan(timeout=4.0); self.publish_initial_pose(saved_amcl[0], saved_amcl[1], saved_amcl[2])
+        self._auto_relocalize_if_drifted(force_global=False); self._clear_costmaps(); return True
 
     def _recover_uart_tier2(self) -> bool:
         self.get_logger().warning("[UART_RECOVER] Tier-1 failed; starting Tier-2 bridge reconnect")
         saved = (bool(self.vacuum_on), bool(self.brush_on), str(self.motion_profile or "transit"), list(self.amcl_pose), bool(getattr(self, "side_brush_on", False)))
         with self.ctrl_lock:
             try:
-                self._reconnect_bridge_tier2(*saved); self.get_logger().info("[UART_RECOVER] Tier-2 reconnect succeeded"); return True
+                ok = bool(self._reconnect_bridge_tier2(*saved))
+                if ok: self.get_logger().info("[UART_RECOVER] Tier-2 reconnect succeeded")
+                return ok
             except Exception as exc:
                 self.last_error = f"UART link unrecoverable: {exc}"; self.get_logger().error(self.last_error); self._handle_disconnect(); return False
     def _recover_uart_link(self, request_esp: bool = False) -> bool:
@@ -491,10 +491,10 @@ class EspTransportMixin:
         from driver.dock_controller_helpers import uart_recover_aborted, uart_recover_blocked_msg
         if (blk := uart_recover_blocked_msg(self)): self.last_error = blk; self.vacuum_on = self.brush_on = self.side_brush_on = False; return False
         self.get_logger().warning("[UART_RECOVER] Starting Tier-1 in-bridge UART recovery"); self.uart_fault_active = True
-        if self._wait_uart_tier1(request_esp):
+        t1_ok = self._wait_uart_tier1(request_esp)
+        if uart_recover_aborted(self): self.vacuum_on = self.brush_on = self.side_brush_on = False; return False
+        if t1_ok:
             self.uart_fault_active = False; self.uart_fault_ev.clear(); self.stalled_ev.clear()
             self._wait_fresh_scan(timeout=4.0); self._auto_relocalize_if_drifted(force_global=False); self._clear_costmaps()
             self.get_logger().info("[UART_RECOVER] Tier-1 recovery succeeded"); return True
-        if uart_recover_aborted(self):
-            self.uart_fault_active = False; self.vacuum_on = self.brush_on = self.side_brush_on = False; self.uart_fault_ev.clear(); return False
         return self._recover_uart_tier2()

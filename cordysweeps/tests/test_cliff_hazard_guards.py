@@ -220,3 +220,104 @@ class CliffHazardGuardsTests(unittest.TestCase):
         pe._rejoin_after_off_path_drift(ps, 1.0)
         pe._apply_ideal_line_rejoin(ps, 2.0)
         self.assertEqual(ps["pts"], [(0.0, 0.0)])
+
+    def test_bumper_replan_and_rejoin_atomicity(self):
+        import driver.path_events as pe_mod
+        pe = pe_mod.PathEventsMixin()
+        pe.engaged, pe.wheel_drops, pe.cliff_active = True, False, False
+        pe.goal_cancel_ev, pe.bumper_ev, pe.snag_ev = threading.Event(), threading.Event(), threading.Event()
+        pe.motion_profile, pe._edge_hold_next_m = "clean", 0.0
+        pe.amcl_pose = [0.0, 0.0, 0.0]
+        pe.get_logger = lambda: MagicMock()
+        resets = []
+        pe._suppress_rejoin_if_needed = lambda *_a: None
+        pe._bump_event_counter = lambda *_a: None
+        pe._handle_bumper_tap = lambda *_a, **_kw: (None, [(1.0, 0.0)], True)
+        pe._reset_after_replan = lambda *a: resets.append(a[2])
+        pe._send_path_ps = lambda *_a: True
+        pe._ev_abort_status = lambda: 6
+        pe._path_send_blocked = lambda: False
+        ps = {"x": 1.0, "y": 0.0, "yaw": 0.0, "ls_xy": (0.0, 0.0), "has_yaw": False, "allow_goal_nudge": False, "recoveries": 0, "max_recoveries": 5, "last_rec_dist_goal": 2.0, "consec_collisions": 0}
+        self.assertIsNone(pe._handle_goal_bumper_ev(ps, lambda: False))
+        self.assertEqual(resets, [True])
+        ps2 = {"x": 1.0, "y": 0.0, "yaw": 0.0, "ls_xy": (0.0, 0.0), "allow_goal_nudge": False, "pts_is_ideal_line": True, "pts": [(0.0, 0.0)], "last_path_was_rejoin": False, "last_replan_ts": 0.0}
+        pe._build_stripe_line_path = lambda *_a, **_kw: [(2.0, 0.0)]
+        pe._send_path_ps = lambda *_a: False
+        pe._rejoin_after_off_path_drift(ps2, 5.0)
+        pe._apply_ideal_line_rejoin(ps2, 6.0)
+        self.assertEqual((ps2["pts"], ps2["last_replan_ts"], ps2["last_path_was_rejoin"]), ([(0.0, 0.0)], 0.0, False))
+        pe._send_path_ps = lambda *_a: True
+        pe._rejoin_after_off_path_drift(ps2, 7.0)
+        self.assertEqual((ps2["pts"], ps2["pts_is_ideal_line"], ps2["last_replan_ts"]), ([(2.0, 0.0)], True, 7.0))
+
+    def test_uart_abort_fault_state_and_tier2_profile_gate(self):
+        from driver.esp_transport import EspTransportMixin
+        drv = _cliff_driver(cliff_active=False, vext_v=19.0)
+        drv.uart_fault_ev, drv.uart_dead_ev, drv.uart_recoveries = threading.Event(), threading.Event(), 0
+        drv.uart_fault_ev.set()
+        drv._wait_fresh_scan = lambda timeout=4.0: []
+        drv.publish_initial_pose = lambda *_a: None
+        drv._auto_relocalize_if_drifted = lambda **_kw: None
+        drv._clear_costmaps = lambda: None
+        drv._restore_tier2_motors = lambda *_a: None
+        drv._tier2_restore_blocked = lambda: EspTransportMixin._tier2_restore_blocked(drv)
+        self.assertTrue(EspTransportMixin._finish_tier2_restore(drv, True, True, "clean", [0, 0, 0], False))
+        drv.set_motion_profile.assert_not_called()
+        drv_c = _cliff_driver(cliff_active=True)
+        drv_c.uart_fault_ev, drv_c.uart_dead_ev = threading.Event(), threading.Event()
+        drv_c.uart_fault_ev.set()
+        self.assertTrue(EspTransportMixin._uart_tier1_done(drv_c))
+        self.assertFalse(EspTransportMixin._finish_tier2_restore(drv_c, True, True, "clean", [0, 0, 0], False))
+        drv_h = _cliff_driver(cliff_active=False)
+        drv_h.uart_fault_ev, drv_h.uart_dead_ev = threading.Event(), threading.Event()
+        drv_h.uart_fault_ev.set()
+        drv_h._handshake_cmd = lambda *_a, **_kw: "#PONG"
+        drv_h._send_geom_config = lambda: None
+        drv_h._verify_tier2_charger = lambda: True
+        drv_h._verify_tier2_digital = lambda: (setattr(drv_h, "cliff_active", True) or True)
+        drv_h._assert_tier2_auto_on = lambda: EspTransportMixin._assert_tier2_auto_on(drv_h)
+        with self.assertRaises(RuntimeError):
+            EspTransportMixin._run_tier2_handshake(drv_h)
+        for t1_ok in (True, False):
+            drv_a = _cliff_driver(cliff_active=False, busy_maneuver=None, lds_stalled_ev=threading.Event(), get_logger=lambda: MagicMock())
+            drv_a.uart_fault_ev, drv_a.uart_dead_ev = threading.Event(), threading.Event()
+            drv_a.uart_fault_ev.set()
+            drv_a._wait_uart_tier1 = lambda _req, ok=t1_ok: (setattr(drv_a, "cliff_active", True) or ok)
+            self.assertFalse(EspTransportMixin._recover_uart_link(drv_a))
+            self.assertTrue(drv_a.uart_fault_ev.is_set())
+            self.assertTrue(drv_a.uart_fault_active)
+
+    def test_motor_services_brush_cooldown_and_hazard_abort_reasons(self):
+        from driver.driver_services import DriverServicesMixin
+        from web.brush_guard import BrushGuard
+        from web.mission_phases import MissionPhasesMixin
+        from web.mission_stripes_helpers import handle_stripe_rotate_fault_impl
+        drv_raw = _cliff_driver(cliff_active=True, bridge_caps={"side_brush": True}, side_brush_enabled=True)
+        drv = DriverServicesMixin()
+        for k, v in vars(drv_raw).items():
+            setattr(drv, k, v)
+        for fn in (DriverServicesMixin.srv_vacuum_on, DriverServicesMixin.srv_brush_on, DriverServicesMixin.srv_side_brush_on):
+            res = SimpleNamespace(success=True, message="")
+            fn(drv, None, res)
+            self.assertFalse(res.success)
+            self.assertIn("Cliff", res.message)
+        bg = BrushGuard()
+        bg.suppressed_stall, bg.stall_ts, bg.stall_xy = True, 0.0, (0.0, 0.0)
+        calls = []
+        runner = SimpleNamespace(_motors_desired_on=True, mgr=SimpleNamespace(call_driver=lambda *_a, **_kw: calls.append(_a) or {"success": False}))
+        bg.check_entanglement(runner, {"engaged": True, "cliff_active": True, "ext_pwr": 0}, (1.0, 0.0), True, True, now=20.0)
+        bg.check_entanglement(runner, {"engaged": True, "cliff_active": False, "ext_pwr": 1}, (1.0, 0.0), True, True, now=20.0)
+        self.assertTrue(bg.suppressed_stall)
+        self.assertEqual(calls, [])
+        bg.check_entanglement(runner, {"engaged": True, "cliff_active": False, "ext_pwr": 0}, (1.0, 0.0), True, True, now=20.0)
+        self.assertTrue(bg.suppressed_stall)
+        self.assertEqual(len(calls), 1)
+        aborted = []
+        m_runner = SimpleNamespace(mgr=SimpleNamespace(latest_status={"wheel_drops": True, "cliff_active": False}, capture_snapshot=lambda: {}), _abort=lambda _rs, st, msg, **_kw: (aborted.append((st, msg)), False)[1])
+        self.assertFalse(handle_stripe_rotate_fault_impl(m_runner, {}, {"rec_tries": 0}, "Hall"))
+        self.assertIn("(wheel_drop)", aborted[-1][1])
+        mp = MissionPhasesMixin.__new__(MissionPhasesMixin)
+        mp.mgr, mp._abort = m_runner.mgr, m_runner._abort
+        mp._ensure_engaged = lambda **_kw: self.fail("must not re-engage on cliff")
+        self.assertFalse(mp._ensure_pre_zone_engaged({}, {"engaged": False, "cliff_active": True}, "Den"))
+        self.assertIn("(cliff)", aborted[-1][1])

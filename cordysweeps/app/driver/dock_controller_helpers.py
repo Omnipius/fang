@@ -276,6 +276,16 @@ def uart_recover_aborted(drv) -> bool:
     return bool(drv.goal_cancel_ev.is_set() or dock_hazard_active(drv))
 
 
+def tier1_wait_done(drv) -> bool:
+    return bool(drv.uart_recovered_ev.is_set() or drv.uart_dead_ev.is_set() or uart_recover_aborted(drv) or not drv.sock)
+
+
+def clean_motor_ready_err(drv) -> str:
+    if not (getattr(drv, "engaged", False) and getattr(drv, "auto_mode", False)):
+        return "Not engaged"
+    return _dock_hazard_err(drv)
+
+
 def _dock_hazard_abort_code(owner) -> str:
     if getattr(owner, "wheel_drops", False):
         return "WHEEL_DROP"

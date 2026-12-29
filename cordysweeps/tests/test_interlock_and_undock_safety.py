@@ -338,6 +338,7 @@ class InterlockAndUndockSafetyTests(unittest.TestCase):
         drv3.motion_profile = "edge"
         drv3._edge_hold_next_m = 0.4
         drv3._ev_abort_status = lambda: "aborted"
+        drv3._path_send_blocked = lambda: PathEventsMixin._path_send_blocked(drv3)
         self.assertEqual(PathEventsMixin._flush_edge_hold_and_send(drv3, {}, [], lambda: True), "aborted")
         self.assertEqual(drv3._sent, [])
 

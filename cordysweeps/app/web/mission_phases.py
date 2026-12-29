@@ -19,7 +19,7 @@ from web.mission_phases_helpers import (
     edge_fault_reason, edge_replan_base_ok, edge_retry_status_needed, edge_timeout_s,
     end_segment_record, enter_first_candidate, entry_abort_msg, fallback_anchor,
     handle_quick_loop_result, is_edge_drive_skip, maybe_set_replan_sig, non_fault_outcome,
-    plain_edge_indices, pre_zone_replan_apply, prev_wp_allows_replan,
+    plain_edge_indices, pre_zone_hazard_reason, pre_zone_replan_apply, prev_wp_allows_replan,
     record_local_edge_patch, restore_clean_profile, reverse_payload, ring_entry_terminal,
     run_quick_edge_loop_body, run_quick_loops_iter, scaled_wp_clr, set_wp_index_msg, spliced_tail_ok,
     stamp_env_ver, stripe_entry_cands, zone_needs_replan_msg,
@@ -146,10 +146,10 @@ class MissionPhasesMixin:
     def _ensure_pre_zone_engaged(self, rs: dict, cur: dict, zname: str) -> bool:
         if cur.get("engaged"):
             return True
-        pre_snap = self.mgr.capture_snapshot()
-        if (cur.get("wheel_drops") or cur.get("cliff_active")) or not self._ensure_engaged(max_tries=2):
+        pre_snap, haz = self.mgr.capture_snapshot(), pre_zone_hazard_reason(cur)
+        if haz or not self._ensure_engaged(max_tries=2):
             rs["fault_snapshot"] = pre_snap
-            return self._abort(rs, "fault", f"Stopped before {zname} (fault)")
+            return self._abort(rs, "fault", f"Stopped before {zname} ({haz or 'fault'})")
         return True
 
     def _pre_zone_prepare(self, rs: dict, zp: dict, z_idx: int) -> tuple:

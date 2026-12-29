@@ -161,6 +161,13 @@ def _resolve_stall_rpm(stall_rpm, fallback: int) -> int:
     return prof if prof is not None else int(os.environ.get("NEATO_BRUSH_STALL_RPM", str(fallback)))
 
 
+def _status_allows_brush_rearm(s: dict) -> bool:
+    from web.config import status_hazard_active
+    if not s or not s.get("engaged"):
+        return False
+    return not status_hazard_active(s) and int(s.get("ext_pwr") or 0) == 0
+
+
 class BrushGuard:
     """Per-mission brush-off zone controller and autonomous brush entanglement guard."""
 
@@ -251,14 +258,20 @@ class BrushGuard:
             return False
         return math.hypot(float(pose[0]) - self.stall_xy[0], float(pose[1]) - self.stall_xy[1]) >= self.COOLDOWN_DIST_M
 
-    def _maybe_clear_stall_cooldown(self, runner, pose, brush_enabled: bool, now: float):
-        if not self._stall_cooldown_ready(pose, now):
+    def _rearm_brush_after_stall(self, runner, brush_enabled: bool, now: float) -> bool:
+        if self.suppressed_zone or not (getattr(runner, "_motors_desired_on", False) and brush_enabled):
+            return True
+        if not _call_brush(runner, "/internal/brush_on"):
+            return False
+        self.note_brush_on(now)
+        runner.mgr.get_logger().info("[BRUSH_STALL] Cooldown cleared — re-enabling brush")
+        return True
+
+    def _maybe_clear_stall_cooldown(self, runner, s: dict, pose, brush_enabled: bool, now: float):
+        if not self._stall_cooldown_ready(pose, now) or not _status_allows_brush_rearm(s):
             return
-        self.suppressed_stall = False
-        if not self.suppressed_zone and getattr(runner, "_motors_desired_on", False) and brush_enabled:
-            _call_brush(runner, "/internal/brush_on")
-            self.note_brush_on(now)
-            runner.mgr.get_logger().info("[BRUSH_STALL] Cooldown cleared — re-enabling brush")
+        if self._rearm_brush_after_stall(runner, brush_enabled, now):
+            self.suppressed_stall = False
 
     def _record_entanglement_state(self, pose, now: float):
         self.total_stalls += 1
@@ -324,7 +337,7 @@ class BrushGuard:
     def check_entanglement(self, runner, s: dict, pose, vacuum_enabled: bool, brush_enabled: bool, now: float = None) -> bool:
         """Detect sustained brush RPM drop while vacuum runs; stop brush, cancel nav, back off 12 cm."""
         t = time.monotonic() if now is None else float(now)
-        self._maybe_clear_stall_cooldown(runner, pose, brush_enabled, t)
+        self._maybe_clear_stall_cooldown(runner, s, pose, brush_enabled, t)
         if not self._stall_check_eligible(runner, s, brush_enabled, t):
             self.low_rpm_since = 0.0
             return False

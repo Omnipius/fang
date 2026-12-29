@@ -4909,7 +4909,6 @@ function syncAutoCalFromCalibRes(c) {
   if (c.auto_cal_active !== true) {
     autoCalActive = false;
     syncButtonStates();
-    setBtnDisabled('btn_calib_apply', calibBusyOrLoading() || !hasCalibDraft);
     scheduleCalibPoll(c.active);
     return;
   }

@@ -81,6 +81,12 @@ def edge_fault_reason(mgr) -> str:
     return "cliff" if mgr.latest_status.get("cliff_active") else "offline"
 
 
+def pre_zone_hazard_reason(cur: dict) -> str:
+    if cur.get("wheel_drops"):
+        return "wheel_drop"
+    return "cliff" if cur.get("cliff_active") else ""
+
+
 def cancel_or_ok(cancel_ev) -> str:
     return "cancelled" if cancel_ev.is_set() else "ok"
 

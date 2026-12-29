@@ -7,6 +7,7 @@ from contextlib import nullcontext
 import math
 import time
 
+from driver.dock_controller_helpers import clean_motor_ready_err
 from driver.geom_utils import calibrate_battery_pct, wrap_angle
 from driver.robot_backend import maybe_backend_trigger
 
@@ -369,9 +370,7 @@ class DriverServicesMixin:
     def srv_vacuum_on(self, req, res):
         if maybe_backend_trigger(self, "vacuum_on", res):
             return res
-        if not self.engaged or not self.auto_mode:
-            res.success, res.message = False, "Not engaged"
-            return res
+        if (err := clean_motor_ready_err(self)): res.success, res.message = False, err; return res
         pct = self._vac_cmd_pct()
         self._send_line(f"#VAC {pct}")
         self.vacuum_on = True
@@ -397,9 +396,7 @@ class DriverServicesMixin:
     def srv_brush_on(self, req, res):
         if maybe_backend_trigger(self, "brush_on", res):
             return res
-        if not self.engaged or not self.auto_mode:
-            res.success, res.message = False, "Not engaged"
-            return res
+        if (err := clean_motor_ready_err(self)): res.success, res.message = False, err; return res
         rpm = self._brush_cmd_rpm()
         self._send_line(f"#BRUSH {rpm}")
         self.brush_on = True
@@ -420,18 +417,16 @@ class DriverServicesMixin:
     def _send_side_brush_if_active(self, turn_on: bool):
         if self.sock and self.auto_mode: self._send_line("#SIDE_BRUSH 100" if turn_on else "#SIDE_BRUSH 0")
     def _side_brush_supported(self) -> bool: return bool((getattr(self, "bridge_caps", None) or {}).get("side_brush"))
-    def _side_brush_ready(self, turn_on: bool) -> bool: return (not turn_on) or bool(self.engaged and self.auto_mode)
+    def _side_brush_ready_err(self, turn_on: bool) -> str: return clean_motor_ready_err(self) if turn_on else ""
     def _side_brush_skip_msg(self, turn_on: bool) -> str:
         if not self._side_brush_supported(): return "Side brush not supported by bridge"
         return "Side brush disabled in config" if (turn_on and not getattr(self, "side_brush_enabled", False)) else ""
 
     def _set_side_brush(self, turn_on: bool) -> tuple:
         if (skip_msg := self._side_brush_skip_msg(turn_on)):
-            if not turn_on:
-                self.side_brush_on = False
+            if not turn_on: self.side_brush_on = False
             return True, skip_msg
-        if not self._side_brush_ready(turn_on):
-            return False, "Not engaged"
+        if (err := self._side_brush_ready_err(turn_on)): return False, err
         self._send_side_brush_if_active(turn_on)
         self.side_brush_on = bool(turn_on)
         return True, ("Side brush ON" if turn_on else "Side brush OFF")

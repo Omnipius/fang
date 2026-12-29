@@ -243,6 +243,8 @@ def handle_stripe_non_ok_impl(runner, rs: dict, ctx: dict, st: str, adv: int, zn
 
 
 def handle_stripe_rotate_fault_impl(runner, rs: dict, ctx: dict, zname: str) -> bool:
+    if (haz := _stripe_hazard_reason(runner.mgr.latest_status)):
+        return runner._abort(rs, "fault", f"Stopped during {zname} ({haz})", capture_snap=True)
     pre_snap = runner.mgr.capture_snapshot()
     if ctx["rec_tries"] < 2 and runner._recover_disconnect(f"aligning {zname} stripe {ctx['idx'] + 1}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="clean"):
         ctx["rec_tries"] += 1
