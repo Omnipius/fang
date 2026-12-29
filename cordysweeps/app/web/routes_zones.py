@@ -46,9 +46,15 @@ def snapshot_zones_response(mgr) -> dict:
 
 def _publish_discovery(mgr):
     bump_zones_version(mgr)
-    if mgr.mqtt_bridge:
-        mgr.mqtt_bridge.publish_discovery()
-        mgr.mqtt_bridge.publish_state()
+    bridge = getattr(mgr, "mqtt_bridge", None)
+    if not bridge:
+        return
+    try:
+        bridge.publish_discovery()
+        bridge.publish_state()
+    except Exception as exc:
+        import logging
+        logging.getLogger("web.routes_zones").warning("MQTT zone refresh failed: %s", exc)
 
 
 def _select_zones(all_z: list, zone_ids: list) -> list:
@@ -156,7 +162,7 @@ def _run_with_zones_lock(fn, *args):
     if not _MAPPING_OP_LOCK.acquire(blocking=False):
         return {"success": False, "message": "Another mapping or floor operation is in progress"}, 409
     try:
-        return fn(*args), 200
+        return _json_with_status_tuple(fn(*args))
     except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
         return {"success": False, "message": str(exc)}, _zone_exc_status(exc)
     finally:
@@ -180,11 +186,17 @@ def _brush_off_toggle_locked(mgr, zid: str, enabled):
     return {"success": True, "zone": z}
 
 
+def _json_with_status_tuple(res) -> tuple:
+    if isinstance(res, dict):
+        return res, int(res.pop("_status", 200))
+    return res, 200
+
+
 def _brush_off_del_locked(mgr, zid: str):
-    deleted = mgr.zones_mgr.delete_brush_off(zid)
-    if deleted:
-        _publish_discovery(mgr)
-    return {"success": deleted}
+    if not mgr.zones_mgr.delete_brush_off(zid):
+        return {"success": False, "message": f"Brush-off zone '{zid}' not found", "_status": 404}
+    _publish_discovery(mgr)
+    return {"success": True}
 
 
 async def _h_brush_off_upsert(mgr, request):
@@ -219,6 +231,9 @@ def _err_resp(exc: Exception):
 def _sync_keepout_and_publish(mgr) -> dict:
     try:
         return mgr.sync_keepout_mask()
+    except (OSError, RuntimeError) as exc:
+        mgr.keepout_sync_ok, mgr.keepout_sync_msg = False, str(exc)
+        return {"keepout_sync_ok": False, "keepout_sync_msg": str(exc)}
     finally:
         _publish_discovery(mgr)
 
@@ -235,7 +250,7 @@ def _keepout_toggle_locked(mgr, zid: str, enabled):
 
 def _keepout_del_locked(mgr, zid: str):
     if not mgr.zones_mgr.delete_keepout(zid):
-        return {"success": False}
+        return {"success": False, "message": f"Keep-out zone '{zid}' not found", "_status": 404}
     return {"success": True, **_sync_keepout_and_publish(mgr)}
 
 
@@ -304,9 +319,10 @@ def _dividers_add_locked(mgr, points):
 
 def _dividers_del_locked(mgr, did: str):
     deleted, zones = mgr.zones_mgr.delete_divider(did, mgr.meta, active_paths()["map_pgm"])
-    if deleted:
-        _publish_discovery(mgr)
-    return {"success": deleted, "cleaning_zones": zones}
+    if not deleted:
+        return {"success": False, "message": f"Divider '{did}' not found", "cleaning_zones": zones, "_status": 404}
+    _publish_discovery(mgr)
+    return {"success": True, "cleaning_zones": zones}
 
 
 def _room_rename_locked(mgr, rid: str, name: str, color):

@@ -238,8 +238,13 @@ def restored_mirror_files(include_raw: bool, layer_files: tuple) -> tuple:
 
 
 def notify_mqtt_discovery(mgr) -> None:
-    if getattr(mgr, "mqtt_bridge", None):
-        mgr.mqtt_bridge.publish_discovery()
+    bridge = getattr(mgr, "mqtt_bridge", None)
+    if not bridge:
+        return
+    try:
+        bridge.publish_discovery()
+    except Exception as exc:
+        logging.getLogger("web.routes_map_helpers").warning("MQTT discovery refresh failed: %s", exc)
 
 
 def refresh_patched_map_meta(mgr, ap: dict) -> None:

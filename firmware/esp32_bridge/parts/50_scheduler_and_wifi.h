@@ -196,7 +196,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     if (wait_state != WAIT_NONE) return;
   }
 
-  if (!wheel_drops && !raw_wheel_drop && ext_pwr == 0 && (now_ms - clean_motor_rearm_ms >= 500)) {
+  if (!wheel_drops && !raw_wheel_drop && !is_docked_power() && (now_ms - clean_motor_rearm_ms >= 500)) {
     if (desired_vac_pct > 0 && vac_rpm >= vac_rearm_rpm) vac_rearm_cnt = 0;
     if (desired_brush_rpm > 0 && brush_rpm >= brush_rearm_rpm) brush_rearm_cnt = 0;
     bool ma_normal = side_brush_ma_seen && side_brush_ma > 10 && side_brush_ma < SIDE_BRUSH_STALL_MA;

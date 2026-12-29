@@ -167,9 +167,9 @@ def _refresh_ha_standby_cache(mgr) -> None:
 
 
 def resolve_standby_telemetry(mgr, status: dict) -> tuple:
-    from web.standby_helpers import update_last_known_fuel
+    from web.standby_helpers import sync_docked_pose_on_ext_pwr, update_last_known_fuel
     st = status or {}
-    if st.get("engaged"):
+    if st.get("engaged") or st.get("passive_mapping"):
         mgr.standby_fuel_live = False
         ep = st.get("ext_pwr")
         if ep in (0, 1):
@@ -177,7 +177,9 @@ def resolve_standby_telemetry(mgr, status: dict) -> tuple:
         return bool(st.get("fuel_valid")), update_last_known_fuel(mgr, st), ep
     update_last_known_fuel(mgr, st)
     _refresh_ha_standby_cache(mgr)
-    return bool(st.get("fuel_valid")), getattr(mgr, "last_known_fuel_pct", None), getattr(mgr, "last_known_ext_pwr", None)
+    ep = getattr(mgr, "last_known_ext_pwr", None)
+    sync_docked_pose_on_ext_pwr(mgr, st, ep)
+    return bool(st.get("fuel_valid")), getattr(mgr, "last_known_fuel_pct", None), ep
 
 
 def _active_floor_safe() -> str:
@@ -431,13 +433,21 @@ async def h_nav(request):
     try: x, y, yaw, has_yaw = _parse_pose_req(await request.json(), True)
     except Exception as exc: return web.json_response({"error": f"Invalid navigate payload: {exc}"}, status=400)
     return await json_bg(ctx["mgr"].send_nav_goal, x, y, yaw, has_yaw)
+def _initialpose_locked(mgr, x: float, y: float, yaw: float) -> dict:
+    from web.routes_map import _MAPPING_OP_LOCK
+    if not _MAPPING_OP_LOCK.acquire(blocking=False):
+        raise RuntimeError("Another mapping or floor operation is in progress")
+    try:
+        return mgr.publish_initial_pose(x, y, yaw)
+    finally:
+        _MAPPING_OP_LOCK.release()
 async def h_initialpose(request):
     from web.routes_control import nav_busy_msg
     ctx = _ctx(request)
     if (busy := nav_busy_msg(ctx)) is not None: return web.json_response({"success": False, "message": busy}, status=409)
     try: x, y, yaw, _ = _parse_pose_req(await request.json(), False)
     except Exception as exc: return web.json_response({"error": f"Invalid initialpose payload: {exc}"}, status=400)
-    return await json_bg(ctx["mgr"].publish_initial_pose, x, y, yaw)
+    return await json_bg(_initialpose_locked, ctx["mgr"], x, y, yaw)
 
 
 async def h_relocalize(request):

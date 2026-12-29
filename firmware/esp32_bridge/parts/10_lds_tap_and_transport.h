@@ -628,7 +628,10 @@ inline void analyze_raw_clean_motor_cmd(const std::string &cmd, uint8_t &final_o
     else if (low == "brushdisable") set_raw_clean_state(RAW_CLEAN_BRUSH, false, final_on_mask, final_off_mask);
     else if (low == "sidebrushenable") set_raw_clean_state(RAW_CLEAN_SIDE, true, final_on_mask, final_off_mask);
     else if (low == "sidebrushdisable") set_raw_clean_state(RAW_CLEAN_SIDE, false, final_on_mask, final_off_mask);
-    else if (low == "sidebrushpower") {
+    else if (low == "vacuumspeed") {
+      long v = 0;
+      if (peek_int_token(cmd, pos, v)) set_raw_clean_state(RAW_CLEAN_VAC, v != 0, final_on_mask, final_off_mask);
+    } else if (low == "sidebrushpower") {
       long v = 0;
       if (peek_int_token(cmd, pos, v)) set_raw_clean_state(RAW_CLEAN_SIDE, v != 0, final_on_mask, final_off_mask);
     } else if (low == "brush" || low == "sidebrush") {
@@ -865,6 +868,7 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   clear_aux();
   rear_clear_until_ms = 0;
   retract_hold_until_ms = 0;
+  cliff_retract_hold_until_ms = 0;
   wait_interrupted_by_stop = false;
   last_reverse_ms = 0;
   move_allow_rear_touch = false;
@@ -885,6 +889,7 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   pending_stop_wheels = false;
   wait_interrupted_by_stop = false;
   retract_hold_until_ms = 0;
+  cliff_retract_hold_until_ms = 0;
   lds_axis_prev_valid = false;
   lds_room_axis_valid = false;
   lds_room_axis_world_rad = 0.0f;
@@ -892,6 +897,7 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
 
 inline void stop_wheels_only(esphome::uart::UARTComponent *uart) {
   retract_hold_until_ms = 0;
+  cliff_retract_hold_until_ms = 0;
   if (uart && wheels_moving) {
     if (!in_uart_rx_body && wait_state != WAIT_NONE && wait_state != WAIT_SETMOTOR) {
       wait_interrupted_by_stop = true;
@@ -936,7 +942,7 @@ inline void soft_stop_wheels(esphome::uart::UARTComponent *uart) {
   w_cmd = 0.0f;
 }
 
-inline void brake_and_retract(esphome::uart::UARTComponent *uart, int dL, int dR, int spd) {
+inline void brake_and_retract(esphome::uart::UARTComponent *uart, int dL, int dR, int spd, bool is_cliff_retract = false) {
   clear_aux();
   ctrl_mode = MODE_IDLE;
   last_reverse_ms = 0;
@@ -953,8 +959,10 @@ inline void brake_and_retract(esphome::uart::UARTComponent *uart, int dL, int dR
     uint32_t dur_ms = (uint32_t) (fmaxf(fabsf((float) dL), fabsf((float) dR)) * 1000.0f / (float) spd) + 150u;
     if (dur_ms > 1200u) dur_ms = 1200u;
     retract_hold_until_ms = last_motion_ms + dur_ms;
+    cliff_retract_hold_until_ms = is_cliff_retract ? retract_hold_until_ms : 0;
   } else {
     retract_hold_until_ms = 0;
+    cliff_retract_hold_until_ms = 0;
   }
   motors_active = true;
   if (uart) {
@@ -991,6 +999,7 @@ inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char
   pending_stop_wheels = false;
   wait_interrupted_by_stop = false;
   retract_hold_until_ms = 0;
+  cliff_retract_hold_until_ms = 0;
   pending_side_brush_disable = false;
   pending_clean_off_mask = 0;
   raw_clean_motor_mask = 0;
@@ -1033,6 +1042,7 @@ inline void reset_auto_state() {
   pending_stop_wheels = false;
   wait_interrupted_by_stop = false;
   retract_hold_until_ms = 0;
+  cliff_retract_hold_until_ms = 0;
   pending_side_brush_disable = false;
   pending_clean_off_mask = 0;
   raw_clean_motor_mask = 0;
@@ -1050,6 +1060,7 @@ inline void reset_auto_state() {
   auto_power_polled = false;
   wait_interrupted_by_stop = false;
   retract_hold_until_ms = 0;
+  cliff_retract_hold_until_ms = 0;
   last_uart_rx_ms = 0;
   last_telem_ms = 0;
   uart_consec_timeouts = 0;

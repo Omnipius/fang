@@ -322,3 +322,34 @@ def write_robots_and_kinematics(atomic_write_fn, save_kin_fn, robots_path: str, 
         restore_kin_files(snaps)
         raise
     return saved
+
+
+def safe_robot_port(raw, default: int = 9100) -> int:
+    """Coerce a stored robot port value safely without crashing on corrupt entries."""
+    if isinstance(raw, bool):
+        return default
+    try:
+        p = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return p if 1 <= p <= 65535 else default
+
+
+def _norm_robot_val(key: str, val):
+    if key == "port":
+        return safe_robot_port(val, -1)
+    if key == "model":
+        return str(val or "").strip().lower()
+    return str(val or "").strip()
+
+
+def _field_changed(existing: dict, body: dict, k: str) -> bool:
+    return k in body and _norm_robot_val(k, body[k]) != _norm_robot_val(k, existing.get(k))
+
+
+def robot_target_changes(existing: dict, body: dict) -> tuple:
+    """Return (any_target_or_model_changed, model_changed) comparing values to existing."""
+    if not isinstance(existing, dict) or not isinstance(body, dict):
+        return False, False
+    changed = any(_field_changed(existing, body, k) for k in ("host", "port", "bridge_switch_entity", "model"))
+    return changed, _field_changed(existing, body, "model")

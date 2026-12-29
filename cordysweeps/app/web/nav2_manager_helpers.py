@@ -255,19 +255,30 @@ def _pose_save_due(mgr, now: float, force: bool) -> bool:
     return (not is_valid_pose(prev)) or _pose_moved_enough(mgr.last_amcl, prev)
 
 
-def maybe_persist_pose(mgr, force: bool = False) -> None:
+def _pose_floor_matches(ap: dict, expected_floor_id) -> bool:
+    cur = ap.get("floor_id")
+    return not (expected_floor_id and cur and cur != expected_floor_id)
+
+
+def _write_pose_snapshot(mgr, ap: dict, now: float) -> None:
+    try:
+        save_persisted_pose(ap["last_pose_json"], mgr.last_amcl)
+        mgr._last_pose_save_ts = now
+        mgr._last_saved_pose = list(mgr.last_amcl)
+    except OSError:
+        pass
+
+
+def maybe_persist_pose(mgr, force: bool = False, expected_floor_id: str = None) -> None:
     if not (getattr(mgr, "has_known_pose", False) and is_valid_pose(getattr(mgr, "last_amcl", None))):
         return
     now = time.monotonic()
     if not _pose_save_due(mgr, now, force):
         return
     from web.paths import active_paths
-    try:
-        save_persisted_pose(active_paths()["last_pose_json"], mgr.last_amcl)
-        mgr._last_pose_save_ts = now
-        mgr._last_saved_pose = list(mgr.last_amcl)
-    except OSError:
-        pass
+    ap = active_paths()
+    if _pose_floor_matches(ap, expected_floor_id):
+        _write_pose_snapshot(mgr, ap, now)
 
 
 def _should_skip_origin_overwrite(mgr, st: dict, amcl) -> bool:

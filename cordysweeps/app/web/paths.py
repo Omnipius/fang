@@ -418,25 +418,23 @@ def _slug_set(ids) -> set:
 
 
 def _resolve_new_floor_id(clean_name: str, floor_id, existing_ids: set) -> str:
-    explicit = _clean_floor_id_str(floor_id)
-    fid = _resolve_reserved_floor_id(slugify_floor_id(explicit or clean_name, "floor"), explicit)
+    explicit = _clean_floor_id_str(floor_id); fid = _resolve_reserved_floor_id(slugify_floor_id(explicit or clean_name, "floor"), explicit)
     return fid if explicit else _dedupe_floor_id(fid, _slug_set(existing_ids))
-
-
+def _save_floor_or_cleanup(idx: dict, dd: str, fp: dict, existed: bool) -> None:
+    try: save_floors_index(idx, dd)
+    except Exception:
+        if not existed: shutil.rmtree(fp["floor_dir"], ignore_errors=True)
+        raise
 def create_floor(name: str, floor_id: str = "", data_dir: str = None) -> dict:
-    clean_name = _require_nonempty_floor_name(name)
-    dd = data_dir or get_data_dir()
-    idx = ensure_floors_migrated(dd)
-    existing = _floor_ids_set(idx)
+    clean_name = _require_nonempty_floor_name(name); dd = data_dir or get_data_dir()
+    idx = ensure_floors_migrated(dd); existing = _floor_ids_set(idx)
     fid = _resolve_new_floor_id(clean_name, floor_id, existing)
-    existing_slugs = {slugify_floor_id(x, "") for x in existing}
-    if fid in existing or slugify_floor_id(fid, "") in existing_slugs:
-        raise ValueError(f"Floor '{fid}' already exists")
+    if fid in existing or slugify_floor_id(fid, "") in _slug_set(existing): raise ValueError(f"Floor '{fid}' already exists")
     _check_unique_floor_name(idx, clean_name)
     entry = {"id": fid, "name": clean_name, "created_at": _utc_now()}
-    _seed_new_floor(floor_paths(fid, dd))
-    idx["floors"].append(entry)
-    save_floors_index(idx, dd)
+    fp = floor_paths(fid, dd); existed = os.path.isdir(fp["floor_dir"])
+    _seed_new_floor(fp); idx["floors"].append(entry)
+    _save_floor_or_cleanup(idx, dd, fp, existed)
     return entry
 
 

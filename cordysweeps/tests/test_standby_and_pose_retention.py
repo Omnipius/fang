@@ -138,6 +138,51 @@ class PoseRetentionTests(unittest.TestCase):
         ds.DriverServicesMixin._set_undocked_seed_pose(drv, [0.25, 0.15, 0.3])
         self.assertEqual(calls, [(0.25, 0.15, 0.3)])
 
+    def test_external_power_snaps_standby_pose_to_dock_and_persists(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch.dict(os.environ, {"NEATO_DATA_DIR": td}):
+                mgr = _make_pose_mgr()
+                mgr.meta = {"has_real_map": True, "resolution": 0.05, "origin": [-5.0, -5.0, 0.0], "width": 200, "height": 200}
+                mgr.last_amcl, mgr.has_known_pose = [2.4, -1.3, 1.1], True
+                mgr.last_known_ext_pwr, mgr._ha_standby_ts = 1, 1e9
+                st = {"engaged": False, "fuel_valid": False, "amcl": [2.4, -1.3, 1.1]}
+                with patch("map_polish.compute_dock_meta", return_value={"x": 0.2, "y": -0.1, "yaw": 0.5}):
+                    rch.resolve_standby_telemetry(mgr, st)
+                self.assertEqual(mgr.last_amcl, [0.2, -0.1, 0.5])
+                self.assertEqual(st["amcl"], [0.2, -0.1, 0.5])
+                p = os.path.join(td, "maps", "last_pose.json")
+                self.assertEqual(nmh.load_persisted_pose(p), ([0.2, -0.1, 0.5], True))
+
+    def test_external_power_skips_dock_snap_without_dock_or_in_mapping(self):
+        mgr = _make_pose_mgr()
+        mgr.meta = {"has_real_map": True}
+        mgr.last_amcl, mgr.has_known_pose = [2.4, -1.3, 1.1], True
+        mgr.last_known_ext_pwr, mgr._ha_standby_ts = 1, 1e9
+        with patch("map_polish.compute_dock_meta", return_value=None):
+            rch.resolve_standby_telemetry(mgr, {"engaged": False, "fuel_valid": False, "amcl": [2.4, -1.3, 1.1]})
+        self.assertEqual(mgr.last_amcl, [2.4, -1.3, 1.1])
+        mgr.stack_mode = "mapping"
+        with patch("map_polish.compute_dock_meta", return_value={"x": 0.0, "y": 0.0, "yaw": 0.0}):
+            rch.resolve_standby_telemetry(mgr, {"engaged": False, "fuel_valid": False, "amcl": [2.4, -1.3, 1.1]})
+        self.assertEqual(mgr.last_amcl, [2.4, -1.3, 1.1])
+        mgr.stack_mode, mgr.last_known_ext_pwr = "standby", 0
+        with patch("map_polish.compute_dock_meta", return_value={"x": 0.0, "y": 0.0, "yaw": 0.0}):
+            rch.resolve_standby_telemetry(mgr, {"engaged": False, "fuel_valid": False, "amcl": [2.4, -1.3, 1.1]})
+        self.assertEqual(mgr.last_amcl, [2.4, -1.3, 1.1])
+
+    def test_driver_ext_pwr_edge_snaps_idle_pose_to_dock_only(self):
+        from driver.dock_controller_helpers import maybe_snap_docked_pose_on_ext_pwr
+        snaps = []
+        node = SimpleNamespace(engaged=True, mode="auto", parallel_slam=False, busy=None, _set_docked_seed_pose=lambda: snaps.append(1))
+        maybe_snap_docked_pose_on_ext_pwr(node, 0, 1)
+        self.assertEqual(snaps, [1])
+        maybe_snap_docked_pose_on_ext_pwr(node, 1, 1)
+        node.busy = "dock"
+        maybe_snap_docked_pose_on_ext_pwr(node, 0, 1)
+        node.busy, node.mode = None, "mapping"
+        maybe_snap_docked_pose_on_ext_pwr(node, 0, 1)
+        self.assertEqual(snaps, [1])
+
 
 if __name__ == "__main__":
     unittest.main()

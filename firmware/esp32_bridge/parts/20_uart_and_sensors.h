@@ -596,12 +596,12 @@ inline void maybe_stop_clean_motors_on_pwr() {
 inline bool handle_cliff_sensor(esphome::uart::UARTComponent *uart, char side_ch, float dm, uint32_t now_ms) {
   bool active_drive = (ctrl_mode != MODE_IDLE) || wheels_moving || (rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms));
   if (!auto_mode || ctrl_mode == MODE_DOCK_BACK || !active_drive || dm <= cliff_thresh_mm) return false;
-  if (retract_hold_until_ms != 0 && ms_before(now_ms, retract_hold_until_ms)) return false;
+  if (ctrl_mode == MODE_IDLE && cliff_retract_hold_until_ms != 0 && ms_before(now_ms, cliff_retract_hold_until_ms)) return false;
   uint32_t lds_age_lim = lds_fresh_window_ms();
   bool lds_fresh = (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_age_lim));
   bool can_retract = (v_cmd > 0.01f && lds_fresh && lds_rear_retract_clear(0.10f));
   if (can_retract) {
-    brake_and_retract(uart, -35, -35, 60);
+    brake_and_retract(uart, -35, -35, 60, true);
   } else {
     brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0);
   }

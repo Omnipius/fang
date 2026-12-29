@@ -139,9 +139,21 @@ def _tcp_standby_enabled(mgr) -> bool:
     return not (SUPERVISOR_TOKEN and _has_ha_standby_target(sw, sw_overridden=ov))
 
 
+def _calibrator_or_handshake_busy(mgr) -> bool:
+    cal_active = getattr(getattr(mgr, "calibrator", None), "active", False) is True
+    return bool(getattr(mgr, "_engage_handshake_active", False) or getattr(mgr, "calib_active", False) or cal_active)
+
+
+def _tcp_session_busy(mgr) -> bool:
+    if _calibrator_or_handshake_busy(mgr) or getattr(mgr, "stack_mode", "") in ("mapping", "remap"):
+        return True
+    fn = getattr(mgr, "is_running", None)
+    return bool(callable(fn) and fn())
+
+
 def _tcp_standby_poll_due(mgr, now: float) -> bool:
     host, _p, _sw = _effective_standby_target(mgr)
-    if not host or not _tcp_standby_enabled(mgr):
+    if not host or not _tcp_standby_enabled(mgr) or _tcp_session_busy(mgr):
         return False
     prev = getattr(mgr, "_tcp_standby_ts", None)
     return prev is None or (now - float(prev)) >= 120.0
@@ -179,6 +191,62 @@ def update_last_known_fuel(mgr, status: dict):
         mgr.last_known_fuel_pct = round(fuel, 1)
         mgr.last_known_raw_fuel_pct = _resolve_raw_fuel(st, mgr.last_known_fuel_pct)
     return getattr(mgr, "last_known_fuel_pct", None)
+
+
+def _dock_meta_ready(mgr) -> bool:
+    meta = getattr(mgr, "meta", None)
+    return isinstance(meta, dict) and meta.get("has_real_map") is not False
+
+
+def _dock_pose_eligible(mgr, status: dict, ext_pwr) -> bool:
+    if ext_pwr != 1 or status.get("engaged") or getattr(mgr, "docking_active", False):
+        return False
+    return getattr(mgr, "stack_mode", "") not in ("mapping", "remap") and _dock_meta_ready(mgr)
+
+
+def _dock_pose_needs_update(mgr, target: list) -> bool:
+    from web.nav2_manager_helpers import _pose_moved_enough, is_valid_pose
+    cur = getattr(mgr, "last_amcl", None)
+    return (not getattr(mgr, "has_known_pose", False)) or (not is_valid_pose(cur)) or _pose_moved_enough(cur, target)
+
+
+def _apply_dock_pose_to_mgr(mgr, target: list) -> None:
+    from web.nav2_manager_helpers import maybe_persist_pose
+    from web.paths import active_paths
+    mgr.last_amcl = list(target)
+    mgr.has_known_pose = True
+    if isinstance(getattr(mgr, "latest_status", None), dict):
+        mgr.latest_status["amcl"] = list(target)
+    maybe_persist_pose(mgr, force=True, expected_floor_id=active_paths().get("floor_id"))
+
+
+def _commit_dock_pose_locked(mgr, target: list) -> None:
+    from web.routes_map import _MAPPING_OP_LOCK
+    if not _MAPPING_OP_LOCK.acquire(blocking=False):
+        return
+    try:
+        lock = getattr(mgr, "sync_lock", None)
+        if lock is not None:
+            with lock:
+                _apply_dock_pose_to_mgr(mgr, target)
+        else:
+            _apply_dock_pose_to_mgr(mgr, target)
+    finally:
+        _MAPPING_OP_LOCK.release()
+
+
+def sync_docked_pose_on_ext_pwr(mgr, status: dict, ext_pwr) -> None:
+    """When external power is present in standby, reflect the calibrated dock pose."""
+    if not _dock_pose_eligible(mgr, status, ext_pwr):
+        return
+    from map_polish import compute_dock_meta
+    dock = compute_dock_meta(mgr.meta)
+    if dock is None:
+        return
+    target = [float(dock["x"]), float(dock["y"]), float(dock["yaw"])]
+    status["amcl"] = list(target)
+    if _dock_pose_needs_update(mgr, target):
+        _commit_dock_pose_locked(mgr, target)
 
 
 def refresh_standby_cache(mgr) -> None:

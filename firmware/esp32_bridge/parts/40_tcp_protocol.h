@@ -309,6 +309,8 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       move_allow_rear_touch = false;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
+      retract_hold_until_ms = 0;
+      cliff_retract_hold_until_ms = 0;
       clear_aux_wheel_cmds();
       last_motion_ms = esphome::millis();
       motors_active = true;
@@ -333,6 +335,8 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       move_allow_rear_touch = false;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
+      retract_hold_until_ms = 0;
+      cliff_retract_hold_until_ms = 0;
       clear_aux_wheel_cmds();
       if (fabsf(v) > 0.005f || fabsf(w) > 0.02f) motors_active = true;
     }
@@ -357,6 +361,8 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       ctrl_mode = MODE_MOVE;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
+      retract_hold_until_ms = 0;
+      cliff_retract_hold_until_ms = 0;
       clear_aux_wheel_cmds();
       last_motion_ms = now;
       motors_active = true;
@@ -379,6 +385,8 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       move_allow_rear_touch = false;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
+      retract_hold_until_ms = 0;
+      cliff_retract_hold_until_ms = 0;
       clear_aux_wheel_cmds();
       last_motion_ms = now;
       motors_active = true;
@@ -401,6 +409,8 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       move_allow_rear_touch = false;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
+      retract_hold_until_ms = 0;
+      cliff_retract_hold_until_ms = 0;
       clear_aux_wheel_cmds();
       last_motion_ms = now;
       motors_active = true;
@@ -436,6 +446,8 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       move_allow_rear_touch = false;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
+      retract_hold_until_ms = 0;
+      cliff_retract_hold_until_ms = 0;
       clear_aux_wheel_cmds();
       last_analog_ms = 0;
       fast_cycles_since_analog = 0;
@@ -682,7 +694,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     bool wheel_nz = is_nonzero_wheel_cmd(line);
     uint8_t final_on_mask = 0, final_off_mask = 0;
     analyze_raw_clean_motor_cmd(line, final_on_mask, final_off_mask);
-    bool activates = wheel_nz || (final_on_mask != 0);
+    bool activates = wheel_nz || aux_has_wheel_activate(line) || (final_on_mask != 0);
     if (final_off_mask & RAW_CLEAN_VAC) { desired_vac_pct = 0; vac_rearm_cnt = 0; clear_aux_matching("Vacuum"); }
     if (final_off_mask & RAW_CLEAN_BRUSH) { desired_brush_rpm = 0; brush_rearm_cnt = 0; clear_aux_matching("Brush", "SideBrush"); }
     if (final_off_mask & RAW_CLEAN_SIDE) { desired_side_brush_pct = 0; side_brush_rearm_cnt = 0; clear_aux_matching("SideBrush"); }
@@ -720,6 +732,8 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       }
       if (has_wheel_cmd) {
         rear_clear_until_ms = 0;
+        retract_hold_until_ms = 0;
+        cliff_retract_hold_until_ms = 0;
         clear_aux_wheel_cmds();
         if (auto_mode) reset_auto_motion_for_raw_wheels();
       }
@@ -750,6 +764,8 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     }
     if (has_wheel_cmd) {
       rear_clear_until_ms = 0;
+      retract_hold_until_ms = 0;
+      cliff_retract_hold_until_ms = 0;
       clear_aux_wheel_cmds();
     }
     if (final_on_mask != 0) {

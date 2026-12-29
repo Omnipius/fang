@@ -97,8 +97,8 @@ def _refresh_after_map_change(mgr):
     mgr.meta = load_map_meta()
     safe_recompute_rooms(mgr, ap["map_pgm"])
     bump_zones_version(mgr)
-    if mgr.mqtt_bridge:
-        mgr.mqtt_bridge.publish_discovery()
+    from web.routes_map_helpers import notify_mqtt_discovery
+    notify_mqtt_discovery(mgr)
     if mgr.is_running() and not mgr.get_live_state(force=True)["status"].get("engaged"):
         mgr.stop_stack()
 
@@ -254,7 +254,8 @@ def _delete_sensor_feature_impl(mgr, fid: str) -> dict:
     new_feats = [f for f in existing if f.get("id") != fid]
     if len(new_feats) == len(existing):
         return {"success": False, "error": f"Feature '{fid}' not found", "_status": 404}
-    save_sensor_features(new_feats, ap["sensor_features_json"])
+    if not save_sensor_features(new_feats, ap["sensor_features_json"]):
+        return {"success": False, "error": "Failed to save sensor_features.json", "_status": 500}
     _mirror_to_ha(ap["sensor_features_json"], ap["maps_dir"])
     _rebuild_ir_if_present(mgr, ap, new_feats, ap["maps_dir"])
     return {"success": True, "remaining": len(new_feats)}

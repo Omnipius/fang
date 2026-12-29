@@ -478,20 +478,17 @@ def _rewrite_deleted_floor_entries(robots: list, deleted_fid: str, fallback_fid:
     return changed
 def _load_robots_readonly(path: str):
     try:
-        with open(path, "r", encoding="utf-8") as fp:
-            data = json.load(fp)
-    except (OSError, ValueError):
-        return None
+        with open(path, "r", encoding="utf-8") as fp: data = json.load(fp)
+    except (OSError, ValueError): return None
     return data if isinstance(data, dict) and isinstance(data.get("robots"), list) else None
 def clear_deleted_floor_refs(deleted_fid: str, fallback_fid: str, data_dir: str = None) -> int:
     """Re-point any robot profiles whose default_floor references a deleted floor."""
     if not has_robots_file(data_dir): return 0
     with _ROBOTS_LOCK:
-        p = _robots_path(data_dir)
-        data = _load_robots_readonly(p)
+        p = _robots_path(data_dir); data = _load_robots_readonly(p)
         if data is None:
-            import logging
-            logging.getLogger("robot_profiles").warning("Skipping deleted-floor ref cleanup: %s is corrupt or unreadable", p)
-            return 0
+            import logging; logging.getLogger("robot_profiles").warning("Skipping deleted-floor ref cleanup: %s is corrupt or unreadable", p); return 0
         if not _rewrite_deleted_floor_entries(data["robots"], deleted_fid, fallback_fid): return 0
-        _atomic_write(p, data); return 1
+        try: _atomic_write(p, data); return 1
+        except OSError as exc:
+            import logging; logging.getLogger("robot_profiles").warning("Failed updating %s after deleting floor %s: %s", p, deleted_fid, exc); return 0

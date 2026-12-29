@@ -3367,6 +3367,7 @@ test('AutoCal polling/cancel, switchRobot reload check, tuning pin/disable, pose
   assert.match(getEl('foot').innerText, /Pose updated to \(1\.25, 2\.50/);
 
   // U10: res.error fallback in silentToast modal handlers
+  getEl('robot_dlg').open = true;
   vm.runInContext(`robotModalEpoch = 3;`, sandbox);
   sandbox.applyRobotSaveRes({ success: false, error: 'Bad host' }, 'r2', 3);
   assert.equal(getEl('robot_dlg_status').innerText, 'Bad host');
@@ -4065,4 +4066,77 @@ test('Overlay staleness, toast focus order, preset epoch guard, and delete locki
   assert.equal(vm.runInContext('calibModelDirty', sandbox), true);
   sandbox.clearCalibDirtyOnSave({ saved: true }, 'Reset', null, '', 3, true);
   assert.equal(vm.runInContext('calibModelDirty', sandbox), false);
+});
+
+test('Auto-cal stays enabled when idle awake, robot edit sends diff only, zone 404 refreshes, closed modal toasts errors', async () => {
+  const fetches = [];
+  const toasts = [];
+  const ctx = loadAppSandbox(async (url, opts) => {
+    fetches.push({ url, method: opts?.method || 'GET', body: opts?.body ? JSON.parse(opts.body) : null });
+    if (url.startsWith('api/zones/keepout/') && opts?.method === 'DELETE') {
+      return { ok: false, status: 404, json: async () => ({ success: false, message: 'Keep-out not found' }) };
+    }
+    if (url === 'api/zones') return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [] }) };
+    if (url === 'api/robots/r1' && opts?.method === 'PATCH') {
+      return { ok: true, status: 200, json: async () => ({ success: true, active_robot: 'r1', robots: [{ id: 'r1', name: 'Renamed', model: 'neato_d3_d7', host: '10.0.0.1', port: 9100, bridge_switch_entity: '', default_floor: 'main' }] }) };
+    }
+    if (url === 'api/calibration/manual') return { ok: false, status: 500, json: async () => ({ success: false, message: 'Save boom' }) };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl } = ctx;
+  const origToast = sandbox.showToast;
+  sandbox.showToast = (m, d) => { toasts.push(String(m)); return origToast(m, d); };
+
+  // 1. Auto-Calibrate All enabled when Nav2 is awake in idle (no job); manual steps locked with sleep hint
+  getEl('calib_modal').open = true;
+  vm.runInContext('st = { nav_state: "idle", stack_mode: "ready", status: { engaged: false }, mission: { state: "idle" } }; calibLoading = false; activeCalibFlag = false; calibPreserveErr = false; calibPollErrShown = false; calibPreserveStatus = false;', sandbox);
+  sandbox.syncCalibButtons(false);
+  assert.equal(getEl('btn_cal_auto_all').disabled, false);
+  assert.equal(getEl('btn_cal_fw').disabled, true);
+  assert.match(getEl('calib_status').innerText, /Sleep bridge/);
+
+  // 2. Editing only robot Name sends { name } only and keeps plan overlays; unchanged edit skips API
+  vm.runInContext('robotsData = { active_robot: "r1", robots: [{ id: "r1", name: "Old", model: "neato_d3_d7", host: "10.0.0.1", port: 9100, bridge_switch_entity: "", default_floor: "main" }] }; robotEditId = "r1"; preview = { segments: [[[0,0],[1,0]]] };', sandbox);
+  getEl('rd_name').value = 'Old';
+  getEl('rd_model').value = 'neato_d3_d7';
+  getEl('rd_host').value = '10.0.0.1';
+  getEl('rd_port').value = '9100';
+  getEl('rd_switch').value = '';
+  getEl('rd_floor').value = 'main';
+  await sandbox.saveRobotModal();
+  assert.equal(fetches.filter((f) => f.url === 'api/robots/r1').length, 0);
+  vm.runInContext('robotEditId = "r1";', sandbox);
+  getEl('rd_name').value = 'Renamed';
+  await sandbox.saveRobotModal();
+  const patch = fetches.find((f) => f.url === 'api/robots/r1');
+  assert.deepEqual(patch.body, { name: 'Renamed' });
+  assert.ok(vm.runInContext('preview', sandbox));
+
+  // 3. Delete 404 refreshes zones
+  vm.runInContext('globalThis.uiConfirm = async () => true;', sandbox);
+  await sandbox.delKeepout('ko_gone');
+  assert.equal(fetches.some((f) => f.url === 'api/zones'), true);
+
+  // 4. Closed modal error toasts user instead of silently dropping feedback
+  getEl('calib_modal').open = false;
+  getEl('robot_dlg').open = false;
+  await sandbox.finishCalibSaveRes({ success: false, message: 'Save boom' }, 'ok', 'fail', 0, 0, false);
+  sandbox.handleRobotSaveErr({ success: false, message: 'Robot boom' }, vm.runInContext('robotModalEpoch', sandbox));
+  await sandbox.finishTuningFullRes({ success: false, message: 'Tune boom' }, -1, 'ok', 'fail');
+  assert.equal(toasts.includes('Save boom'), true);
+  assert.equal(toasts.includes('Robot boom'), true);
+  assert.equal(toasts.includes('Tune boom'), true);
+
+  // 5. External power reflects as Docked in header status and disables Dock button
+  vm.runInContext('st = { stack_mode: "standby", nav_state: "standby", last_known_ext_pwr: 1, status: { engaged: false, ext_pwr: 0 }, mission: { state: "idle" } }; floorReloadDirty = false; floorSwitchInFlight = false; calibLoading = false; activeCalibFlag = false;', sandbox);
+  assert.deepEqual(Array.from(sandbox.formatHeaderStatus({ engaged: false, ext_pwr: 0 }, null)), ['Docked', 'ok']);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_dock').disabled, true);
+  assert.deepEqual(Array.from(sandbox.formatHeaderStatus({ engaged: true, ext_pwr: 1 }, null)), ['Docked', 'ok']);
+  vm.runInContext('st.stack_mode = "mapping";', sandbox);
+  assert.deepEqual(Array.from(sandbox.formatHeaderStatus({ engaged: true, ext_pwr: 1 }, null)), ['Mapping', 'ok']);
+  vm.runInContext('st = { stack_mode: "standby", nav_state: "standby", last_known_ext_pwr: 0, status: { engaged: false, ext_pwr: 0 }, mission: { state: "idle" } };', sandbox);
+  assert.deepEqual(Array.from(sandbox.formatHeaderStatus({ engaged: false, ext_pwr: 0 }, null)), ['Standby', '']);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_dock').disabled, false);
 });

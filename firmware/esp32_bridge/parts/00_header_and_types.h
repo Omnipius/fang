@@ -8,6 +8,7 @@
 #include <cmath>
 #include <stdio.h>
 #include <stdlib.h>
+#include <climits>
 #include <string.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -194,6 +195,7 @@ inline bool auto_power_polled = false;
 inline bool wait_interrupted_by_stop = false;
 inline bool in_uart_rx_body = false;
 inline uint32_t retract_hold_until_ms = 0;
+inline uint32_t cliff_retract_hold_until_ms = 0;
 inline uint32_t last_uart_rx_ms = 0;
 inline uint32_t last_telem_ms = 0;
 inline int uart_consec_timeouts = 0;

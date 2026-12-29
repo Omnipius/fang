@@ -169,3 +169,26 @@ def dock_abort_if_unengaged(owner, res) -> bool:
         return False
     res.success, res.message = False, "Engage robot first"
     return True
+
+
+def _dock_snap_mode_ok(node) -> bool:
+    return getattr(node, "mode", "") not in ("mapping", "remap") and not getattr(node, "parallel_slam", False) and getattr(node, "busy", None) != "dock"
+
+
+def _dock_snap_eligible(node, prev_ep: int, new_ep: int) -> bool:
+    return prev_ep == 0 and new_ep == 1 and bool(getattr(node, "engaged", False)) and _dock_snap_mode_ok(node)
+
+
+def maybe_snap_docked_pose_on_ext_pwr(node, prev_ep: int, new_ep: int) -> None:
+    """Snap live map pose to the dock when an engaged idle robot gains external power."""
+    if not _dock_snap_eligible(node, prev_ep, new_ep):
+        return
+    snap_fn = getattr(node, "_set_docked_seed_pose", None)
+    if callable(snap_fn):
+        snap_fn()
+
+
+def apply_telem_power_and_drops(node, wd: bool, ep: int) -> None:
+    prev_ep = int(getattr(node, "ext_pwr", 0) or 0)
+    node.wheel_drops, node.ext_pwr = wd, ep
+    maybe_snap_docked_pose_on_ext_pwr(node, prev_ep, ep)

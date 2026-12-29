@@ -12,11 +12,10 @@ from robot_profiles import (
     reset_robot_tuning, robot_exists, sync_active_robot_kinematics,
     update_robot, update_robot_tuning,
 )
+from robot_profiles_helpers import robot_target_changes, safe_robot_port
 from web.routes_control import run_bg
 from web.routes_floors import _floor_switch_busy
 from web.routes_zones import _read_json_obj_strict
-
-_TARGET_OR_MODEL_KEYS = frozenset({"host", "port", "bridge_switch_entity", "model"})
 
 
 def _err_resp(exc: Exception):
@@ -28,7 +27,7 @@ def _err_resp(exc: Exception):
 
 def _apply_cal_target_fields(calibrator, robot: dict, clear_draft: bool = False) -> None:
     calibrator.robot_host = robot.get("host", calibrator.robot_host)
-    calibrator.robot_port = int(robot.get("port", calibrator.robot_port))
+    calibrator.robot_port = safe_robot_port(robot.get("port"), safe_robot_port(calibrator.robot_port))
     calibrator.bridge_switch_entity = str(robot.get("bridge_switch_entity") or "").strip()
     gen = 2 if str(robot.get("model") or "").strip().lower() == "neato_xv" else 3
     calibrator.bridge_gen = gen
@@ -93,7 +92,7 @@ def _sync_active_mgr_fields(mgr, calibrator, robot: dict, clear_draft: bool = Fa
     _sync_calibrator_target(calibrator, robot, clear_draft=clear_draft)
     if not isinstance(robot, dict):
         return
-    host, port, sw = robot.get("host", getattr(mgr, "robot_host", "")), int(robot.get("port", getattr(mgr, "robot_port", 9100))), str(robot.get("bridge_switch_entity") or "").strip()
+    host, port, sw = robot.get("host", getattr(mgr, "robot_host", "")), safe_robot_port(robot.get("port"), safe_robot_port(getattr(mgr, "robot_port", 9100))), str(robot.get("bridge_switch_entity") or "").strip()
     if _target_changed(mgr, host, port, sw):
         _reset_standby_cache(mgr)
     mgr.robot_host, mgr.robot_port, mgr.bridge_switch_entity, mgr._robot_target_synced = host, port, sw, True
@@ -201,33 +200,23 @@ async def _h_robots_create(_mgr, request):
         return _err_resp(exc)
 
 
-def _needs_update_busy_guard(rid: str, body: dict) -> bool:
-    return bool(is_active_robot_id(rid) and (_TARGET_OR_MODEL_KEYS & set(body.keys())))
-
-
-def _sync_updated_robot(mgr, calibrator, rid: str, robot: dict, body: dict, listing: dict) -> None:
-    if listing.get("active_robot") != rid:
-        return
-    _sync_active_mgr_fields(mgr, calibrator, robot, clear_draft=("model" in body))
-    if "model" in body:
-        _invalidate_preview(mgr)
-
-
+def _existing_active_robot(rid: str):
+    return _find_robot_entry(list_robots().get("robots") or [], rid) if is_active_robot_id(rid) else None
+def _sync_updated_robot(mgr, calibrator, rid: str, robot: dict, model_chg: bool, listing: dict) -> None:
+    if listing.get("active_robot") != rid: return
+    _sync_active_mgr_fields(mgr, calibrator, robot, clear_draft=model_chg)
+    if model_chg: _invalidate_preview(mgr)
 def _update_robot_locked(mgr, mission, calibrator, rid: str, body: dict) -> tuple:
     from web.routes_map import _MAPPING_OP_LOCK
-    if not _MAPPING_OP_LOCK.acquire(blocking=False):
-        raise RuntimeError("Another mapping or robot operation is in progress")
+    if not _MAPPING_OP_LOCK.acquire(blocking=False): raise RuntimeError("Another mapping or robot operation is in progress")
     try:
-        if _needs_update_busy_guard(rid, body):
-            busy = _calib_write_busy_msg(mgr, mission, calibrator)
-            if busy:
-                raise RuntimeError(busy)
+        chg, model_chg = robot_target_changes(_existing_active_robot(rid), body)
+        if chg and (busy := _calib_write_busy_msg(mgr, mission, calibrator)): raise RuntimeError(busy)
         robot = update_robot(rid, body)
         listing = list_robots()
-        _sync_updated_robot(mgr, calibrator, rid, robot, body, listing)
+        _sync_updated_robot(mgr, calibrator, rid, robot, model_chg, listing)
         return robot, listing
-    finally:
-        _MAPPING_OP_LOCK.release()
+    finally: _MAPPING_OP_LOCK.release()
 
 
 async def _h_robots_update(mgr, mission, calibrator, request):
@@ -320,6 +309,9 @@ def _target_robot_floor(rid: str) -> str:
     return str(_find_robot_entry(list_robots().get("robots") or [], rid).get("default_floor") or "").strip()
 def _precheck_target_floor(rid: str, switch_floor: bool) -> None:
     if switch_floor: _needs_floor_switch(_target_robot_floor(rid))
+def _sync_activated_robot(mgr, calibrator, prev: dict, robot: dict) -> None:
+    try: _sync_active_mgr_fields(mgr, calibrator, robot, clear_draft=False); _invalidate_preview(mgr)
+    except Exception: _rollback_robot(mgr, calibrator, prev); raise
 def _activate_robot_locked(mgr, mission, calibrator, rid: str, switch_floor: bool) -> dict:
     from web.routes_map import _MAPPING_OP_LOCK
     if not _MAPPING_OP_LOCK.acquire(blocking=False): raise RuntimeError("Another mapping or robot operation is in progress")
@@ -327,10 +319,8 @@ def _activate_robot_locked(mgr, mission, calibrator, rid: str, switch_floor: boo
         if (busy := _activate_busy_msg(mgr, mission, calibrator)): raise RuntimeError(busy)
         if not robot_exists(rid): raise KeyError(f"Robot '{rid}' not found")
         _precheck_target_floor(rid, switch_floor)
-        prev = get_active_robot()
-        _stop_stack_if_running(mgr)
-        robot = activate_robot(rid)
-        _sync_active_mgr_fields(mgr, calibrator, robot, clear_draft=False); _invalidate_preview(mgr)
+        prev = get_active_robot(); _stop_stack_if_running(mgr); robot = activate_robot(rid)
+        _sync_activated_robot(mgr, calibrator, prev, robot)
         if switch_floor: _switch_floor_or_rollback(mgr, mission, calibrator, prev, robot)
         _sync_calibrator_target(calibrator, robot, clear_draft=True)
         return robot

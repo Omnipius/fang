@@ -382,7 +382,8 @@ class Nav2Manager(MappingManagerMixin):
         return bool(self.call_driver("POST", "/internal/clear_error", {}, timeout=5.0).get("robot_cleared"))
 
     def _clear_via_tcp_standby(self, sw) -> bool:
-        if sw:
+        from web.standby_helpers import _tcp_session_busy
+        if sw or _tcp_session_busy(self):
             return False
         from web.mission_helpers_ops import _robot_host_port, send_clear_err_via_tcp
         host, port = _robot_host_port(self)
@@ -408,16 +409,29 @@ class Nav2Manager(MappingManagerMixin):
         if self.mqtt_bridge: self.mqtt_bridge.publish_state()
         return {"success": True, "robot_cleared": robot_cleared, "robot_clear_via": via, "message": "Error state and robot error cleared" if robot_cleared else "Error state cleared"}
 
+    def _apply_initial_pose_sync(self, fx: float, fy: float, fyaw: float) -> None:
+        lock = getattr(self, "sync_lock", None)
+        if lock is not None:
+            with lock:
+                self._commit_initial_pose(fx, fy, fyaw)
+            return
+        self._commit_initial_pose(fx, fy, fyaw)
+
     def publish_initial_pose(self, x: float, y: float, yaw: float) -> dict:
         fx, fy, fyaw = float(x), float(y), float(yaw)
         if not (math.isfinite(fx) and math.isfinite(fy) and math.isfinite(fyaw)):
             return {"success": False, "message": "Invalid non-finite pose"}
-        self.last_amcl, self.has_known_pose = [fx, fy, fyaw], True
-        self.latest_status["amcl"] = list(self.last_amcl)
-        maybe_persist_pose(self, force=True)
+        self._apply_initial_pose_sync(fx, fy, fyaw)
         if not self.is_running():
             return {"success": True, "message": f"Pose noted for next wake ({fx:.2f}, {fy:.2f}, {fyaw:.2f})"}
         return self.call_driver("POST", "/internal/initialpose", {"x": fx, "y": fy, "yaw": fyaw}, timeout=5.0)
+
+    def _commit_initial_pose(self, fx: float, fy: float, fyaw: float) -> None:
+        self.last_amcl, self.has_known_pose = [fx, fy, fyaw], True
+        self.latest_status["amcl"] = list(self.last_amcl)
+        from web.paths import active_paths
+        fid = active_paths().get("floor_id")
+        maybe_persist_pose(self, force=True, expected_floor_id=fid)
 
     def send_nav_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None, line_start: tuple = None, via_points: list = None, mid_goal: bool = False) -> dict:
         if not self.is_running():

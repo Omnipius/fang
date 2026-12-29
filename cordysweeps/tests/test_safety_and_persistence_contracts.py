@@ -50,7 +50,7 @@ class SafetyAndPersistenceContractTests(unittest.TestCase):
         self.assertIn("inline bool istarts_with_word(const std::string &cmd, const char *verb_lower);", t10)
         self.assertIn("inline void emit_frame(const std::string &msg);", t10)
         self.assertIn("if (seen_drop_key && !raw_drop)", t20)
-        self.assertIn("if (retract_hold_until_ms != 0 && ms_before(now_ms, retract_hold_until_ms)) return false;", t20)
+        self.assertIn("if (ctrl_mode == MODE_IDLE && cliff_retract_hold_until_ms != 0 && ms_before(now_ms, cliff_retract_hold_until_ms)) return false;", t20)
         self.assertIn("if (bmask & 48) return false;", t20)
         self.assertIn("parse_passive_digital_sensors", t20)
         self.assertIn("if (raw_vext >= 0.0f || raw_ext >= 0) auto_power_polled = true;", t20)
@@ -325,6 +325,133 @@ class SafetyAndPersistenceContractTests(unittest.TestCase):
             cz = await routes_zones._run_clean_bg(_boom, RuntimeError("floors corrupt"))
             self.assertEqual(cz.status, 409)
         asyncio.run(_run())
+
+    def test_firmware_cliff_hold_and_raw_motor_interlock_contracts(self):
+        from pathlib import Path
+        parts = Path(__file__).resolve().parents[2] / "firmware" / "esp32_bridge" / "parts"
+        hdr = (parts / "00_header_and_types.h").read_text(encoding="utf-8")
+        lds = (parts / "10_lds_tap_and_transport.h").read_text(encoding="utf-8")
+        uart = (parts / "20_uart_and_sensors.h").read_text(encoding="utf-8")
+        tcp = (parts / "40_tcp_protocol.h").read_text(encoding="utf-8")
+        sched = (parts / "50_scheduler_and_wifi.h").read_text(encoding="utf-8")
+        self.assertIn("#include <climits>", hdr)
+        self.assertIn("cliff_retract_hold_until_ms", hdr)
+        self.assertIn('low == "vacuumspeed"', lds)
+        self.assertIn("bool is_cliff_retract = false", lds)
+        self.assertIn("ctrl_mode == MODE_IDLE && cliff_retract_hold_until_ms != 0", uart)
+        self.assertIn("brake_and_retract(uart, -35, -35, 60, true);", uart)
+        self.assertIn("wheel_nz || aux_has_wheel_activate(line) || (final_on_mask != 0)", tcp)
+        self.assertGreaterEqual(tcp.count("cliff_retract_hold_until_ms = 0;"), 7)
+        self.assertIn("!is_docked_power()", sched)
+
+    def test_standalone_yaml_guards_duplicate_wifi_roam_script(self):
+        from pathlib import Path
+        yp = Path(r"\\homeassistant.local\config\esphome\slugo-standalone.yaml")
+        if not yp.exists():
+            self.skipTest("HA ESPHome share unavailable")
+        self.assertIn("#if !NAV2_WIFI_ROAM_ENABLED", yp.read_text(encoding="utf-8"))
+
+    def test_floor_mqtt_quiet_duplicate_rename_and_oserror_guards(self):
+        mgr = types.SimpleNamespace(meta={}, zones_mgr=MagicMock(), last_amcl=[0.0, 0.0, 0.0], has_known_pose=False, last_preview=None, _last_pose_save_ts=0.0, _last_saved_pose=None, zones_version=0, error_state=None, keepout_sync_ok=True, keepout_sync_msg="", latest_status={}, mqtt_bridge=MagicMock(), get_logger=lambda: MagicMock(), sync_lock=threading.Lock())
+        mgr.mqtt_bridge.publish_discovery.side_effect = RuntimeError("mqtt down")
+        with patch.object(routes_floors, "_load_floor_meta", return_value=({"resolution": 0.05}, False)), \
+             patch.object(routes_floors, "ZonesManager", return_value=MagicMock()), \
+             patch.object(routes_floors, "_maybe_recompute_floor_rooms"), \
+             patch.object(routes_floors, "_commit_reloaded_floor"):
+            meta = routes_floors._reload_mgr_for_floor(mgr, {"zones_json": "z", "last_pose_json": "p"}, floor_id="f1")
+        self.assertEqual(meta["resolution"], 0.05)
+        with patch.object(routes_floors, "_floor_exists", side_effect=OSError("io")):
+            _prev, err = routes_floors._resolve_floor_switch_prev("f1")
+        self.assertEqual(err[1], 500)
+        with patch.object(routes_floors, "rename_floor", side_effect=ValueError("Floor name 'X' already exists")):
+            _res, code = routes_floors._rename_floor_locked(mgr, "f1", "X")
+        self.assertEqual(code, 409)
+
+    def test_sensor_feature_write_fail_and_zone_delete_not_found_and_keepout_sync_err(self):
+        from web import routes_map
+        ap = {"sensor_features_json": "sf.json", "maps_dir": "md", "map_pgm": "m.pgm"}
+        with patch.object(routes_map, "_active_map_paths", return_value=ap), \
+             patch.object(routes_map, "load_sensor_features", return_value=[{"id": "f1"}]), \
+             patch.object(routes_map, "save_sensor_features", return_value=False), \
+             patch.object(routes_map, "_mirror_to_ha") as mirror_spy:
+            res = routes_map._delete_sensor_feature_impl(MagicMock(), "f1")
+        self.assertEqual(res.get("_status"), 500)
+        mirror_spy.assert_not_called()
+        zm = MagicMock()
+        zm.delete_brush_off.return_value = False
+        zm.delete_keepout.return_value = False
+        zm.delete_divider.return_value = (False, [])
+        mgr = types.SimpleNamespace(zones_mgr=zm, meta={}, zones_version=0, mqtt_bridge=MagicMock(), keepout_sync_ok=True, keepout_sync_msg="")
+        mgr.mqtt_bridge.publish_discovery.side_effect = RuntimeError("mqtt down")
+        mgr.sync_keepout_mask = MagicMock(side_effect=OSError("disk full"))
+        self.assertEqual(routes_zones._run_with_zones_lock(routes_zones._brush_off_del_locked, mgr, "b1")[1], 404)
+        self.assertEqual(routes_zones._run_with_zones_lock(routes_zones._keepout_del_locked, mgr, "k1")[1], 404)
+        self.assertEqual(routes_zones._run_with_zones_lock(routes_zones._dividers_del_locked, mgr, "d1")[1], 404)
+        ko = routes_zones._sync_keepout_and_publish(mgr)
+        self.assertFalse(ko["keepout_sync_ok"])
+        self.assertFalse(mgr.keepout_sync_ok)
+
+    def test_tcp_session_busy_skips_standby_poll_and_clear_err(self):
+        from web import standby_helpers
+        from web.nav2_manager import Nav2Manager
+        mgr = types.SimpleNamespace(_engage_handshake_active=False, calib_active=False, calibrator=types.SimpleNamespace(active=True), stack_mode="standby", is_running=lambda: False, robot_host="10.0.0.5", robot_port=9100, bridge_switch_entity="")
+        self.assertTrue(standby_helpers._tcp_session_busy(mgr))
+        self.assertFalse(standby_helpers._tcp_standby_poll_due(mgr, 999.0))
+        mgr.calibrator.active = False
+        mgr.stack_mode = "mapping"
+        self.assertTrue(standby_helpers._tcp_session_busy(mgr))
+        nm = types.SimpleNamespace(_engage_handshake_active=True, calib_active=False, calibrator=None, stack_mode="standby", is_running=lambda: False)
+        self.assertFalse(Nav2Manager._clear_via_tcp_standby(nm, ""))
+
+    def test_robot_target_value_diff_safe_port_and_activate_rollback(self):
+        from robot_profiles_helpers import robot_target_changes, safe_robot_port
+        self.assertEqual(safe_robot_port(None), 9100)
+        self.assertEqual(safe_robot_port("bad"), 9100)
+        self.assertEqual(safe_robot_port(True), 9100)
+        self.assertEqual(safe_robot_port("9101"), 9101)
+        ex = {"host": "10.0.0.1", "port": 9100, "bridge_switch_entity": "", "model": "neato_d3_d7"}
+        self.assertEqual(robot_target_changes(ex, {"name": "New", "model": "neato_d3_d7", "port": "9100"}), (False, False))
+        self.assertEqual(robot_target_changes(ex, {"model": "neato_xv"}), (True, True))
+        mgr = types.SimpleNamespace(docking_active=False, stack_mode="standby", is_running=lambda: False)
+        with patch.object(routes_robots, "robot_exists", return_value=True), \
+             patch.object(routes_robots, "get_active_robot", return_value={"id": "default"}), \
+             patch.object(routes_robots, "activate_robot", return_value={"id": "r2"}), \
+             patch.object(routes_robots, "_sync_active_mgr_fields", side_effect=RuntimeError("boom")), \
+             patch.object(routes_robots, "_rollback_robot") as rb_spy:
+            with self.assertRaises(RuntimeError):
+                routes_robots._activate_robot_locked(mgr, None, None, "r2", False)
+        rb_spy.assert_called_once()
+
+    def test_floor_create_cleanup_clear_refs_oserror_and_initialpose_lock(self):
+        from web import paths
+        import robot_profiles
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(paths, "save_floors_index", side_effect=OSError("ro")):
+                with self.assertRaises(OSError):
+                    paths.create_floor("Attic", data_dir=td)
+            self.assertFalse(os.path.exists(os.path.join(td, "floors", "attic")))
+            rp = os.path.join(td, "robots.json")
+            with open(rp, "w", encoding="utf-8") as fp:
+                fp.write('{"robots": [{"id": "r1", "default_floor": "up"}]}')
+            with patch.object(robot_profiles, "_atomic_write", side_effect=OSError("ro")):
+                self.assertEqual(robot_profiles.clear_deleted_floor_refs("up", "main_floor", td), 0)
+        from web import routes_map
+        mgr = MagicMock()
+        routes_map._MAPPING_OP_LOCK.acquire()
+        try:
+            with self.assertRaises(RuntimeError):
+                routes_control_helpers._initialpose_locked(mgr, 1.0, 2.0, 0.0)
+        finally:
+            routes_map._MAPPING_OP_LOCK.release()
+        mgr.publish_initial_pose.assert_not_called()
+
+    def test_maybe_persist_pose_skips_mismatched_floor(self):
+        from web import nav2_manager_helpers
+        mgr = types.SimpleNamespace(has_known_pose=True, last_amcl=[1.0, 2.0, 0.5], _last_pose_save_ts=0.0, _last_saved_pose=None)
+        with patch("web.paths.active_paths", return_value={"floor_id": "floor_b", "last_pose_json": "p"}), \
+             patch.object(nav2_manager_helpers, "save_persisted_pose") as save_spy:
+            nav2_manager_helpers.maybe_persist_pose(mgr, force=True, expected_floor_id="floor_a")
+        save_spy.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -106,15 +106,8 @@ def _reload_mgr_for_floor(mgr, fp: dict, mission=None, floor_id: str = "") -> di
             _commit_reloaded_floor(mgr, new_zm, fp, meta, mission=mission)
     else:
         _commit_reloaded_floor(mgr, new_zm, fp, meta, mission=mission)
-    _refresh_mqtt(mgr)
+    _refresh_mqtt_quiet(mgr)
     return meta
-
-
-def _refresh_mqtt(mgr) -> None:
-    if getattr(mgr, "mqtt_bridge", None):
-        mgr.mqtt_bridge.zones_mgr = mgr.zones_mgr
-        mgr.mqtt_bridge.publish_discovery()
-        mgr.mqtt_bridge.publish_state()
 
 
 def _status_is_auto_cal(st) -> bool:
@@ -201,7 +194,10 @@ def _create_floor_locked(mgr, name: str, floor_id: str) -> tuple:
 def _rename_floor_locked(mgr, floor_id: str, name: str) -> tuple:
     try:
         entry = rename_floor(floor_id, name)
-    except (KeyError, ValueError, RuntimeError, OSError) as exc:
+    except ValueError as exc:
+        msg = str(exc)
+        return {"error": msg}, (409 if "exists" in msg.lower() else 400)
+    except (KeyError, RuntimeError, OSError) as exc:
         return {"error": str(exc)}, _floor_err_status(exc)
     _refresh_mqtt_quiet(mgr)
     return {"success": True, "floor": entry}, 200
@@ -304,8 +300,8 @@ def _resolve_floor_switch_prev(floor_id: str) -> tuple:
         if not _floor_exists(floor_id):
             return None, ({"error": f"Floor '{floor_id}' not found"}, 404)
         return get_active_floor_id(), None
-    except RuntimeError as exc:
-        return None, ({"error": str(exc)}, 409)
+    except (RuntimeError, OSError) as exc:
+        return None, ({"error": str(exc)}, _floor_err_status(exc))
 
 
 def _activate_floor_locked(mgr, mission, floor_id: str) -> tuple:
