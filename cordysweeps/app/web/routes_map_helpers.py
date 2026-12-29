@@ -367,15 +367,31 @@ def set_keepout_sync_state(mgr, ok: bool, msg: str, local_err: bool) -> None:
         _write_keepout_sync_fields(mgr, ok, msg, local_err)
 
 
+def _keepout_reload_failed(sync_res) -> bool:
+    return isinstance(sync_res, dict) and sync_res.get("nav2_reload_ok") is False
+
+
+def _nav_stack_exited(mgr) -> bool:
+    fn = getattr(mgr, "is_running", None)
+    return bool(callable(fn) and not fn())
+
+
+def _nav_start_fail_msg(sync_res, exited: bool) -> str:
+    if _keepout_reload_failed(sync_res):
+        return sync_res.get("message") or "Keepout mask sync failed"
+    return "Nav2 stack exited before keepout mask sync" if exited else "Keepout mask sync failed"
+
+
 def finish_nav_ensure_started(mgr, keep_stack_on_fail: bool) -> dict:
-    """Sync keepout mask after Nav2 wakes; fail closed when reload fails."""
+    """Sync keepout mask after Nav2 wakes; fail closed when stack died or reload fails."""
     import time
     from web.nav2_manager_helpers import mark_nav_idle
     sync_res = mgr.sync_keepout_mask()
-    if isinstance(sync_res, dict) and sync_res.get("nav2_reload_ok") is False:
+    exited = _nav_stack_exited(mgr)
+    if _keepout_reload_failed(sync_res) or exited:
         if not keep_stack_on_fail:
             mgr.stop_stack()
-        return {"success": False, "keepout_sync_ok": False, "nav2_reload_ok": False, "message": sync_res.get("message") or "Keepout mask sync failed"}
+        return {"success": False, "keepout_sync_ok": False, "nav2_reload_ok": False, "message": _nav_start_fail_msg(sync_res, exited)}
     mark_nav_idle(mgr, time.monotonic())
     return {"success": True, "message": "Nav2 stack active"}
 

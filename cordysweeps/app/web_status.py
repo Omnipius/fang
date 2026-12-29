@@ -184,6 +184,7 @@ def create_app():
         on_suction_preset=lambda preset: _set_suction_preset_mqtt(mgr, preset),
         on_select_floor=lambda choice: _select_floor_mqtt(mgr, mission, choice),
         get_floors_fn=lambda: _list_floors_safe(mgr.get_logger()),
+        robot_name=getattr(mgr, "robot_name", None),
     )
     start_idle_watchdog(mgr, mission)
 

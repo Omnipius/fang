@@ -439,7 +439,7 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
         ):
             self.assertIn(needle, bundle)
         p_sched = bundle[bundle.index("inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {"):]
-        self.assertLess(p_sched.index("if (pending_stop_wheels)"), p_sched.index("pending_clean_off_mask & RAW_CLEAN_VAC"))
+        self.assertLess(p_sched.index("if (pending_stop_wheels && !cliff_retracting_now(now_ms))"), p_sched.index("pending_clean_off_mask & RAW_CLEAN_VAC"))
         tm_off = bundle[bundle.index('if (is_testmode_off_cmd(line))'):bundle.index('} else if (istarts_with_word(line, "setmotor"))')]
         self.assertIn("clear_aux();", tm_off)
         self.assertIn("write_uart_line(uart, line);", tm_off)

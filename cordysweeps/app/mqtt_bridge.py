@@ -46,6 +46,7 @@ class MqttBridge:
         on_select_floor=None,
         get_floors_fn=None,
         discovery_store_path: str = None,
+        robot_name: str = None,
     ):
         self.zones_mgr = zones_mgr
         self.on_clean_all = on_clean_all
@@ -66,7 +67,7 @@ class MqttBridge:
         self.on_clear_error = on_clear_error
 
         self.prefix = os.environ.get("NEATO_MQTT_PREFIX", "neato_nav2").strip() or "neato_nav2"
-        self.robot_name = os.environ.get("NEATO_ROBOT_NAME", "CordySweeps").strip() or "CordySweeps"
+        self.robot_name = self._resolve_robot_name(robot_name)
         self.sup_token = os.environ.get("SUPERVISOR_TOKEN", "")
         self.client = None
         self.connected = False
@@ -80,6 +81,10 @@ class MqttBridge:
 
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
+
+    @staticmethod
+    def _resolve_robot_name(robot_name) -> str:
+        return str(robot_name or "").strip() or os.environ.get("NEATO_ROBOT_NAME", "CordySweeps").strip() or "CordySweeps"
 
     def _log(self, level: str, msg: str):
         if self.logger is not None:

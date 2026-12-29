@@ -204,10 +204,15 @@ def _check_nav_idle_timeout(mgr, mission):
 
 
 def _check_mapping_idle_done(mgr):
+    from web.routes_map import _MAPPING_OP_LOCK
     done, state = _mapping_explore_done(mgr)
-    if done:
+    if not done or not _MAPPING_OP_LOCK.acquire(blocking=False):
+        return
+    try:
         mgr.get_logger().info(f"Frontier exploration ended ({state}); refreshing map & returning to standby")
         mgr.stop_mapping()
+    finally:
+        _MAPPING_OP_LOCK.release()
 
 
 def _idle_watchdog_tick(mgr, mission):

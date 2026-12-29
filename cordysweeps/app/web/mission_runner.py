@@ -228,8 +228,24 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
             self._strip_furniture_from_plan(plan, zone_plans)
         return plan, zone_plans
 
+    @staticmethod
+    def _keepout_start_err(sync_info):
+        if isinstance(sync_info, dict) and sync_info.get("nav2_reload_ok") is False:
+            msg = sync_info.get("message") or "Keepout mask sync failed"
+            return {"success": False, "keepout_sync_ok": False, "nav2_reload_ok": False, "keepout_sync_msg": msg, "message": msg, "keepout_sync": sync_info}
+        return None
+
+    def _clear_err_and_publish(self) -> None:
+        if self.mgr.error_state:
+            self.mgr.clear_error()
+        if self.mgr.mqtt_bridge:
+            self.mgr.mqtt_bridge.publish_state()
+
     def _start_locked(self, zone_ids, vacuum: bool, brush: bool, dock_after: bool, lane_spacing_m=None, remap_mode: bool = False, remap_auto_save: bool = False, skip_furniture_loops: bool = False) -> dict:
         sync_info = self.mgr.sync_keepout_mask()
+        ko_err = self._keepout_start_err(sync_info)
+        if ko_err is not None:
+            return ko_err
         all_zones, selected = self._select_zones(zone_ids)
         if not selected:
             return {"success": False, "message": "No matching cleaning zones selected"}
@@ -238,11 +254,8 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         total_wps = self._count_plan_wps(zone_plans)
         if total_wps == 0:
             return {"success": False, "message": "No reachable cleanable cells in selected zones"}
-        if self.mgr.error_state:
-            self.mgr.clear_error()
         self._launch_mission_thread(zone_plans, total_wps, vacuum, brush, dock_after, remap_mode=remap_mode, remap_auto_save=remap_auto_save, skip_furniture_loops=skip_furniture_loops)
-        if self.mgr.mqtt_bridge:
-            self.mgr.mqtt_bridge.publish_state()
+        self._clear_err_and_publish()
         return {"success": True, "message": self.message, "stats": plan["stats"], "keepout_sync": sync_info}
 
     def _start_conflict_err(self, remap_mode: bool):

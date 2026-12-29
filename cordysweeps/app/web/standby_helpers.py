@@ -118,6 +118,11 @@ def _fetch_ha_standby_vals(mgr) -> tuple:
     return raw_fuel, bool(pwr_ent), pwr_val, bool(chg_ent), chg_val
 
 
+def _apply_ha_charging(mgr, has_chg: bool, chg_val) -> None:
+    eff_ep = getattr(mgr, "last_known_ext_pwr", None)
+    mgr.last_known_charging = 0 if eff_ep == 0 else (chg_val if has_chg else None)
+
+
 def _refresh_ha_locked(mgr, now: float) -> None:
     from web.config import calibrate_battery_pct
     gen, target = int(getattr(mgr, "_standby_gen", 0) or 0), _effective_standby_target(mgr)
@@ -128,7 +133,7 @@ def _refresh_ha_locked(mgr, now: float) -> None:
     _apply_standby_fuel(mgr, raw_fuel, calibrate_battery_pct)
     if has_pwr:
         _apply_ha_opt(mgr, "last_known_ext_pwr", pwr_val)
-    mgr.last_known_charging = chg_val if has_chg else None
+    _apply_ha_charging(mgr, has_chg, chg_val)
 
 
 def _tcp_standby_enabled(mgr) -> bool:
@@ -166,6 +171,11 @@ def _apply_tcp_flag(mgr, kv: dict, key: str, attr: str) -> None:
         setattr(mgr, attr, 1 if str(kv.get(key)).strip() in ("1", "true", "on") else 0)
 
 
+def _clear_charging_if_unpowered(mgr) -> None:
+    if getattr(mgr, "last_known_ext_pwr", None) == 0:
+        mgr.last_known_charging = 0
+
+
 def _refresh_tcp_standby(mgr, now: float) -> None:
     from web.config import calibrate_battery_pct
     from web.mission_helpers_ops import poll_charger_via_tcp
@@ -178,6 +188,7 @@ def _refresh_tcp_standby(mgr, now: float) -> None:
     _apply_standby_fuel(mgr, parse_ha_float(kv.get("FuelPercent")), calibrate_battery_pct)
     _apply_tcp_flag(mgr, kv, "ExtPwrPresent", "last_known_ext_pwr")
     _apply_tcp_flag(mgr, kv, "ChargingActive", "last_known_charging")
+    _clear_charging_if_unpowered(mgr)
 
 
 def _resolve_raw_fuel(st: dict, fallback: float) -> float:

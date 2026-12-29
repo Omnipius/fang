@@ -895,8 +895,17 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   lds_room_axis_world_rad = 0.0f;
 }
 
+inline uint32_t nonzero_deadline(uint32_t now_ms, uint32_t dur_ms) {
+  uint32_t d = now_ms + dur_ms;
+  return (d == 0) ? 1u : d;
+}
+
 inline bool cliff_hold_active(uint32_t now_ms) {
   return cliff_retract_hold_until_ms != 0 && ms_before(now_ms, cliff_retract_hold_until_ms);
+}
+
+inline bool cliff_retracting_now(uint32_t now_ms) {
+  return cliff_hold_active(now_ms) && retract_hold_until_ms != 0 && ms_before(now_ms, retract_hold_until_ms);
 }
 
 inline void stop_wheels_only(esphome::uart::UARTComponent *uart) {
@@ -954,6 +963,7 @@ inline void brake_and_retract(esphome::uart::UARTComponent *uart, int dL, int dR
   edge_hold_rem_m = 0.0f;
   rotating_in_place = false;
   pending_motor_update = false;
+  pending_stop_wheels = false;
   bool is_stop_brake = (dL == 0 && dR == 0) || (dL == stop_dist_mm && dR == stop_dist_mm);
   wheels_moving = !is_stop_brake;
   v_cmd = 0.0f;
@@ -962,13 +972,13 @@ inline void brake_and_retract(esphome::uart::UARTComponent *uart, int dL, int dR
   if (!is_stop_brake && spd > 0) {
     uint32_t dur_ms = (uint32_t) (fmaxf(fabsf((float) dL), fabsf((float) dR)) * 1000.0f / (float) spd) + 150u;
     if (dur_ms > 1200u) dur_ms = 1200u;
-    retract_hold_until_ms = last_motion_ms + dur_ms;
+    retract_hold_until_ms = nonzero_deadline(last_motion_ms, dur_ms);
     if (is_cliff_retract) cliff_retract_hold_until_ms = retract_hold_until_ms;
     else if (!cliff_hold_active(last_motion_ms)) cliff_retract_hold_until_ms = 0;
   } else {
     retract_hold_until_ms = 0;
     if (is_cliff_retract) {
-      cliff_retract_hold_until_ms = last_motion_ms + 700u;
+      cliff_retract_hold_until_ms = nonzero_deadline(last_motion_ms, 700u);
     } else if (!cliff_hold_active(last_motion_ms)) {
       cliff_retract_hold_until_ms = 0;
     }

@@ -350,7 +350,7 @@ class SafetyAndPersistenceContractTests(unittest.TestCase):
         self.assertLess(tcp.index("raw_clean_motor_mask &= (uint8_t) ~final_off_mask;"), tcp.index("if (activates && reject_if_cliff_hold())"))
         self.assertIn("if (!cliff_hold_active(esphome::millis())) cliff_retract_hold_until_ms = 0;", lds)
         self.assertIn("else if (!cliff_hold_active(last_motion_ms)) cliff_retract_hold_until_ms = 0;", lds)
-        self.assertEqual(tcp.count("if (!cliff_hold_active(esphome::millis())) cliff_retract_hold_until_ms = 0;"), 2)
+        self.assertEqual(tcp.count("if (!cliff_hold_active(now_sm)) cliff_retract_hold_until_ms = 0;"), 2)
         sb = tcp[tcp.index('if (starts_with(line, "#SIDE_BRUSH "))'):]
         self.assertIn('emit_frame("#E MOTOR_INTERLOCK side_brush\\x1A");\n      return;', sb)
 

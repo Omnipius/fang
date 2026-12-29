@@ -4192,14 +4192,18 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.equal(sandbox.canSleepIdleBridge(true, false, { active: false, stopping: false, docking: true, calibOn: false }), false);
   assert.equal(sandbox.canSleepIdleBridge(true, false, { active: false, stopping: false, docking: false, calibOn: true }), false);
   assert.equal(sandbox.canSleepIdleBridge(true, false, { active: false, stopping: false, docking: false, calibOn: false }), true);
-  // saveMap and stopMapping surface keepout_sync_ok: false warnings
+  // startMapping, saveMap, and stopMapping surface keepout_sync_ok: false warnings
   sandbox.loadMetaSafe = async () => true;
   sandbox.refreshMapImg = () => {};
   vm.runInContext('globalThis.uiConfirm = async () => true; st.stack_mode = "mapping";', sandbox);
+  await sandbox.startMapping('quiet_remap');
   await sandbox.saveMap();
   await sandbox.stopMapping();
   await sandbox.runStopCleanApi(true);
+  assert.equal(toasts.includes('warn:api/mapping/start'), true);
   assert.equal(toasts.includes('warn:api/mapping/save'), true);
   assert.equal(toasts.includes('warn:api/mapping/stop'), true);
+  vm.runInContext('st = { stack_mode: "mapping", nav_state: "mapping", mission: { state: "idle" }, status: { engaged: true } };', sandbox);
+  sandbox.syncButtonStates();
   assert.equal(getEl('btn_save_map').disabled, false);
 });

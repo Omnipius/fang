@@ -317,6 +317,7 @@ class PoseRetentionTests(unittest.TestCase):
             _default_status_fn=lambda: {}, error_state=None, last_amcl=[0.0, 0.0, 0.0], has_known_pose=False,
         )
         mm.stop_stack = lambda: nmh.apply_idle_mode(mm, 0)
+        mm._refresh_after_map_save_unlocked = lambda: MappingManagerMixin._refresh_after_map_save_unlocked(mm)
         mm._refresh_after_map_save = lambda: MappingManagerMixin._refresh_after_map_save(mm)
         mm._record_post_save_refresh_error = lambda lbl, exc: MappingManagerMixin._record_post_save_refresh_error(mm, lbl, exc)
         with patch("web.mapping_mixin.load_map_meta", return_value={}), patch("web.routes_zones.bump_zones_version"):
@@ -334,9 +335,9 @@ class PoseRetentionTests(unittest.TestCase):
     def test_firmware_cliff_retract_and_standalone_interlock_contracts(self):
         parts = os.path.abspath(os.path.join(APP_DIR, "..", "..", "firmware", "esp32_bridge", "parts"))
         checks = {
-            "10_lds_tap_and_transport.h": ["cliff_retract_hold_until_ms = last_motion_ms + 700u;"],
-            "20_uart_and_sensors.h": ["!cliff_hold_active(now_ms)", "brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0, true);", "sniff_standalone_interlocks(payload);"],
-            "40_tcp_protocol.h": ["bool cliff_retracting = cliff_hold_active(last_motion_ms)", "if (!cliff_retracting)"],
+            "10_lds_tap_and_transport.h": ["cliff_retract_hold_until_ms = nonzero_deadline(last_motion_ms, 700u);"],
+            "20_uart_and_sensors.h": ["!cliff_hold_active(now_ms)", "brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0, true);", "sniff_standalone_interlocks(uart, payload);"],
+            "40_tcp_protocol.h": ["if (!cliff_retracting_now(last_motion_ms))"],
             "50_scheduler_and_wifi.h": ["if (cliff_hold_active(now_ms)) return;"],
         }
         for name, needles in checks.items():
@@ -423,6 +424,7 @@ class PoseRetentionTests(unittest.TestCase):
             _in_mapping_or_remap=lambda: True, call_driver=lambda *_a, **_kw: {"success": True, "message": "saved"},
             _finalize_saved_mapping=lambda: setattr(mm, "keepout_sync_ok", False) or setattr(mm, "keepout_sync_msg", "refresh failed"),
             _with_keepout_sync_fields=lambda r: MappingManagerMixin._with_keepout_sync_fields(mm, r),
+            _refresh_after_map_save_unlocked=lambda: MappingManagerMixin._refresh_after_map_save_unlocked(mm),
         )
         with patch("web.mapping_mixin.load_map_meta", return_value={}), patch("web.routes_zones.bump_zones_version") as bz:
             MappingManagerMixin._refresh_after_map_save(mm)

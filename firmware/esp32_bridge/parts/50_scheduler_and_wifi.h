@@ -155,7 +155,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     }
   }
 
-  if (pending_stop_wheels) {
+  if (pending_stop_wheels && !cliff_retracting_now(now_ms)) {
     pending_stop_wheels = false;
     write_wheel_stop(uart);
     clear_wheels_after_stop();
@@ -396,7 +396,7 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
     }
   }
 
-  if (pending_stop_wheels) {
+  if (pending_stop_wheels && !cliff_retracting_now(now_ms)) {
     pending_stop_wheels = false;
     write_wheel_stop(uart);
     clear_wheels_after_stop();
@@ -533,6 +533,7 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
     if ((int32_t) (now_ms - wifi_roam_exec_ms) < 0) {
       return;
     }
+    if (cliff_hold_active(now_ms)) return;
     wifi_roam_pending = false;
     if (client_fd >= 0) {
       close_client(uart);

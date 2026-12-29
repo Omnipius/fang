@@ -1626,7 +1626,8 @@ async function startMapping(modeName) {
   closeMenus();
   const label = modeName === 'quiet_remap' ? 'Quiet Auto-Map' : 'Map Home';
   if (!(await uiConfirm(`Start ${label}? The robot will undock and drive to map your floor.`))) return;
-  await callApi('api/mapping/start', { mode: modeName });
+  const r = await callApi('api/mapping/start', { mode: modeName });
+  if (r) warnKeepoutSync(r);
 }
 async function stopMapping() {
   closeMenus();

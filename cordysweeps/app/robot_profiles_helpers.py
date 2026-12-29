@@ -355,10 +355,16 @@ def _publish_discovery_quiet(bridge) -> None:
             pass
 
 
+def _store_mgr_robot_name(mgr, clean: str) -> None:
+    if clean and mgr is not None:
+        mgr.robot_name = clean
+
+
 def sync_mqtt_robot_name(mgr, name: str) -> None:
     """Keep MQTT discovery device name aligned with the active robot profile."""
-    bridge = getattr(mgr, "mqtt_bridge", None)
     clean = str(name or "").strip()
+    _store_mgr_robot_name(mgr, clean)
+    bridge = getattr(mgr, "mqtt_bridge", None)
     if not (bridge and clean and getattr(bridge, "robot_name", "") != clean):
         return
     bridge.robot_name = clean

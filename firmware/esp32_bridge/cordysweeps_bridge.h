@@ -1405,8 +1405,17 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   lds_room_axis_world_rad = 0.0f;
 }
 
+inline uint32_t nonzero_deadline(uint32_t now_ms, uint32_t dur_ms) {
+  uint32_t d = now_ms + dur_ms;
+  return (d == 0) ? 1u : d;
+}
+
 inline bool cliff_hold_active(uint32_t now_ms) {
   return cliff_retract_hold_until_ms != 0 && ms_before(now_ms, cliff_retract_hold_until_ms);
+}
+
+inline bool cliff_retracting_now(uint32_t now_ms) {
+  return cliff_hold_active(now_ms) && retract_hold_until_ms != 0 && ms_before(now_ms, retract_hold_until_ms);
 }
 
 inline void stop_wheels_only(esphome::uart::UARTComponent *uart) {
@@ -1464,6 +1473,7 @@ inline void brake_and_retract(esphome::uart::UARTComponent *uart, int dL, int dR
   edge_hold_rem_m = 0.0f;
   rotating_in_place = false;
   pending_motor_update = false;
+  pending_stop_wheels = false;
   bool is_stop_brake = (dL == 0 && dR == 0) || (dL == stop_dist_mm && dR == stop_dist_mm);
   wheels_moving = !is_stop_brake;
   v_cmd = 0.0f;
@@ -1472,13 +1482,13 @@ inline void brake_and_retract(esphome::uart::UARTComponent *uart, int dL, int dR
   if (!is_stop_brake && spd > 0) {
     uint32_t dur_ms = (uint32_t) (fmaxf(fabsf((float) dL), fabsf((float) dR)) * 1000.0f / (float) spd) + 150u;
     if (dur_ms > 1200u) dur_ms = 1200u;
-    retract_hold_until_ms = last_motion_ms + dur_ms;
+    retract_hold_until_ms = nonzero_deadline(last_motion_ms, dur_ms);
     if (is_cliff_retract) cliff_retract_hold_until_ms = retract_hold_until_ms;
     else if (!cliff_hold_active(last_motion_ms)) cliff_retract_hold_until_ms = 0;
   } else {
     retract_hold_until_ms = 0;
     if (is_cliff_retract) {
-      cliff_retract_hold_until_ms = last_motion_ms + 700u;
+      cliff_retract_hold_until_ms = nonzero_deadline(last_motion_ms, 700u);
     } else if (!cliff_hold_active(last_motion_ms)) {
       cliff_retract_hold_until_ms = 0;
     }
@@ -2183,7 +2193,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
     clear_activating_aux();
     bool single_drop = (left_drop != right_drop);
     bool dock_seated_drop = wheel_drop_ctx_dock_back && (ext_pwr == 1 || vext_v >= 10.0f || dock_seat_stage == 2);
-    if (wheel_drop_streak == 2 && wheel_drop_settle_tries < 2) {
+    if (wheel_drop_streak == 2 && wheel_drop_settle_tries < 2 && !cliff_hold_active(now_ms)) {
       if (single_drop && wheel_drop_ctx_backing && !dock_seated_drop) {
         if (move_allow_rear_touch) {
           wheel_drop_streak = 0;
@@ -2537,6 +2547,7 @@ inline void parse_charger(esphome::uart::UARTComponent *uart, const std::string 
       }
     } else if (raw_ext >= 0) {
       ext_pwr = (raw_ext == 1) ? 1 : 0;
+      if (ext_pwr == 0) vext_v = 0.0f;
     }
   }
   maybe_stop_clean_motors_on_pwr();
@@ -3050,8 +3061,8 @@ struct UartRxBodyGuard {
   ~UartRxBodyGuard() { in_uart_rx_body = false; }
 };
 
-inline void sniff_standalone_interlocks(const std::string &payload) {
-  bool seen_drop = false, drop_val = false;
+inline void sniff_standalone_interlocks(esphome::uart::UARTComponent *uart, const std::string &payload) {
+  bool seen_left = false, seen_right = false, left_drop = false, right_drop = false;
   int raw_ext = -1;
   float raw_vext = -1.0f;
   const char *p = payload.c_str();
@@ -3061,29 +3072,37 @@ inline void sniff_standalone_interlocks(const std::string &payload) {
     const char *lp = p;
     size_t ll = llen;
     while (ll > 0 && (*lp == '\r' || *lp == ' ')) { lp++; ll--; }
-    if (ll > 25 && strncmp(lp, "SNSR_LEFT_WHEEL_EXTENDED,", 25) == 0) {
-      int iv = 0; seen_drop = true;
-      if (parse_strict_int(lp + 25, iv) && iv == 1) drop_val = true;
-    } else if (ll > 26 && strncmp(lp, "SNSR_RIGHT_WHEEL_EXTENDED,", 26) == 0) {
-      int iv = 0; seen_drop = true;
-      if (parse_strict_int(lp + 26, iv) && iv == 1) drop_val = true;
-    } else if (ll > 14 && strncmp(lp, "ExtPwrPresent,", 14) == 0) {
+    char lbuf[96];
+    size_t cpy = (ll < sizeof(lbuf) - 1) ? ll : (sizeof(lbuf) - 1);
+    memcpy(lbuf, lp, cpy);
+    lbuf[cpy] = '\0';
+    if (cpy > 25 && strncmp(lbuf, "SNSR_LEFT_WHEEL_EXTENDED,", 25) == 0) {
       int iv = -1;
-      if (parse_strict_int(lp + 14, iv)) raw_ext = iv;
-    } else if (ll > 6 && strncmp(lp, "VExtV,", 6) == 0) {
+      if (parse_strict_int(lbuf + 25, iv) && (iv == 0 || iv == 1)) { seen_left = true; left_drop = (iv == 1); }
+    } else if (cpy > 26 && strncmp(lbuf, "SNSR_RIGHT_WHEEL_EXTENDED,", 26) == 0) {
+      int iv = -1;
+      if (parse_strict_int(lbuf + 26, iv) && (iv == 0 || iv == 1)) { seen_right = true; right_drop = (iv == 1); }
+    } else if (cpy > 14 && strncmp(lbuf, "ExtPwrPresent,", 14) == 0) {
+      int iv = -1;
+      if (parse_strict_int(lbuf + 14, iv)) raw_ext = iv;
+    } else if (cpy > 6 && strncmp(lbuf, "VExtV,", 6) == 0) {
       float v = 0.0f;
-      if (parse_finite_float(lp + 6, v)) raw_vext = v;
-    } else if (ll > 19 && strncmp(lp, "ExternalVoltage,mV,", 19) == 0) {
+      if (parse_finite_float(lbuf + 6, v)) raw_vext = v;
+    } else if (cpy > 19 && strncmp(lbuf, "ExternalVoltage,mV,", 19) == 0) {
       float mv = 0.0f;
-      if (parse_finite_float(lp + 19, mv)) { raw_vext = mv * 0.001f; }
-    } else if (ll > 20 && strncmp(lp, "ExternalVoltageInmV,", 20) == 0) {
+      if (parse_finite_float(lbuf + 19, mv)) { raw_vext = mv * 0.001f; }
+    } else if (cpy > 20 && strncmp(lbuf, "ExternalVoltageInmV,", 20) == 0) {
       float mv = 0.0f;
-      if (parse_finite_float(lp + 20, mv)) { raw_vext = mv * 0.001f; }
+      if (parse_finite_float(lbuf + 20, mv)) { raw_vext = mv * 0.001f; }
     }
     if (!nl) break;
     p = nl + 1;
   }
-  if (seen_drop) { raw_wheel_drop = drop_val; wheel_drops = drop_val; }
+  if (left_drop || right_drop) {
+    raw_wheel_drop = true; wheel_drops = true;
+  } else if (seen_left && seen_right) {
+    raw_wheel_drop = false; wheel_drops = false;
+  }
   if (raw_vext >= 0.0f) {
     vext_v = raw_vext;
     if (raw_vext >= 10.0f) ext_pwr = 1;
@@ -3091,6 +3110,17 @@ inline void sniff_standalone_interlocks(const std::string &payload) {
     else if (raw_ext >= 0) ext_pwr = (raw_ext == 1) ? 1 : 0;
   } else if (raw_ext >= 0) {
     ext_pwr = (raw_ext == 1) ? 1 : 0;
+    if (ext_pwr == 0) vext_v = 0.0f;
+  }
+  if (uart && (raw_wheel_drop || wheel_drops || is_docked_power())) {
+    if ((raw_wheel_drop || wheel_drops) && wheels_moving) stop_wheels_only(uart);
+    if (raw_clean_motor_mask != 0) {
+      if (raw_clean_motor_mask & RAW_CLEAN_VAC) write_uart_line(uart, "SetMotor VacuumOff");
+      if (raw_clean_motor_mask & RAW_CLEAN_BRUSH) write_uart_line(uart, "SetMotor BrushDisable");
+      if (raw_clean_motor_mask & RAW_CLEAN_SIDE) write_uart_line(uart, "SetMotor SideBrushDisable");
+      raw_clean_motor_mask = 0;
+      if (!wheels_moving) motors_active = false;
+    }
   }
 }
 
@@ -3098,7 +3128,7 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
   UartRxBodyGuard _rx_guard;
   if (client_fd < 0 || payload.empty()) return;
   if (!auto_mode && !passive_mode) {
-    sniff_standalone_interlocks(payload);
+    sniff_standalone_interlocks(uart, payload);
     emit_frame(payload);
     return;
   }
@@ -4416,10 +4446,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (line == "#STOP_WHEELS") {
     last_motion_ms = esphome::millis();
-    bool cliff_retracting = cliff_hold_active(last_motion_ms) &&
-                            retract_hold_until_ms != 0 &&
-                            ms_before(last_motion_ms, retract_hold_until_ms);
-    if (!cliff_retracting) {
+    if (!cliff_retracting_now(last_motion_ms)) {
       stop_wheels_only(uart);
     }
     ctrl_mode = MODE_IDLE;
@@ -4902,8 +4929,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       pending_clean_off_mask |= final_off_mask;
     }
     bool managed_wheel_stop = managed_mode && has_wheel_cmd && !wheel_nz;
+    uint32_t now_sm = esphome::millis();
+    bool cliff_retr = cliff_retracting_now(now_sm);
     if (activates && reject_if_cliff_hold()) {
-      if (managed_wheel_stop) {
+      if (managed_wheel_stop && !cliff_retr) {
         rear_clear_until_ms = 0;
         clear_aux_wheel_cmds();
         if (auto_mode) reset_auto_motion_for_raw_wheels();
@@ -4912,7 +4941,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       return;
     }
     if (managed_mode && ((final_on_mask & RAW_CLEAN_SIDE) != 0) && !cap_side_brush) {
-      if (managed_wheel_stop) {
+      if (managed_wheel_stop && !cliff_retr) {
         rear_clear_until_ms = 0;
         clear_aux_wheel_cmds();
         if (auto_mode) reset_auto_motion_for_raw_wheels();
@@ -4922,7 +4951,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       return;
     }
     if (activates && (wheel_drops || raw_wheel_drop || is_docked_power())) {
-      if (managed_wheel_stop) {
+      if (managed_wheel_stop && !cliff_retr) {
         rear_clear_until_ms = 0;
         clear_aux_wheel_cmds();
         if (auto_mode) reset_auto_motion_for_raw_wheels();
@@ -4938,10 +4967,16 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
         emit_frame("#E AUX_FULL\x1A");
         return;
       }
+      if (is_wheel_stop && cliff_retr) {
+        rear_clear_until_ms = 0;
+        clear_aux_wheel_cmds();
+        if (auto_mode) reset_auto_motion_for_raw_wheels();
+        return;
+      }
       if (has_wheel_cmd) {
         rear_clear_until_ms = 0;
         retract_hold_until_ms = 0;
-        if (!cliff_hold_active(esphome::millis())) cliff_retract_hold_until_ms = 0;
+        if (!cliff_hold_active(now_sm)) cliff_retract_hold_until_ms = 0;
         clear_aux_wheel_cmds();
         if (auto_mode) reset_auto_motion_for_raw_wheels();
       }
@@ -4970,10 +5005,15 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       }
       return;
     }
+    if (is_wheel_stop && cliff_retr) {
+      rear_clear_until_ms = 0;
+      clear_aux_wheel_cmds();
+      return;
+    }
     if (has_wheel_cmd) {
       rear_clear_until_ms = 0;
       retract_hold_until_ms = 0;
-      if (!cliff_hold_active(esphome::millis())) cliff_retract_hold_until_ms = 0;
+      if (!cliff_hold_active(now_sm)) cliff_retract_hold_until_ms = 0;
       clear_aux_wheel_cmds();
     }
     if (final_on_mask != 0) {
@@ -5160,7 +5200,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     }
   }
 
-  if (pending_stop_wheels) {
+  if (pending_stop_wheels && !cliff_retracting_now(now_ms)) {
     pending_stop_wheels = false;
     write_wheel_stop(uart);
     clear_wheels_after_stop();
@@ -5401,7 +5441,7 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
     }
   }
 
-  if (pending_stop_wheels) {
+  if (pending_stop_wheels && !cliff_retracting_now(now_ms)) {
     pending_stop_wheels = false;
     write_wheel_stop(uart);
     clear_wheels_after_stop();
@@ -5538,6 +5578,7 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
     if ((int32_t) (now_ms - wifi_roam_exec_ms) < 0) {
       return;
     }
+    if (cliff_hold_active(now_ms)) return;
     wifi_roam_pending = false;
     if (client_fd >= 0) {
       close_client(uart);

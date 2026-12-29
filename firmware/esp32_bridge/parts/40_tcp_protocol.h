@@ -238,10 +238,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (line == "#STOP_WHEELS") {
     last_motion_ms = esphome::millis();
-    bool cliff_retracting = cliff_hold_active(last_motion_ms) &&
-                            retract_hold_until_ms != 0 &&
-                            ms_before(last_motion_ms, retract_hold_until_ms);
-    if (!cliff_retracting) {
+    if (!cliff_retracting_now(last_motion_ms)) {
       stop_wheels_only(uart);
     }
     ctrl_mode = MODE_IDLE;
@@ -724,8 +721,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       pending_clean_off_mask |= final_off_mask;
     }
     bool managed_wheel_stop = managed_mode && has_wheel_cmd && !wheel_nz;
+    uint32_t now_sm = esphome::millis();
+    bool cliff_retr = cliff_retracting_now(now_sm);
     if (activates && reject_if_cliff_hold()) {
-      if (managed_wheel_stop) {
+      if (managed_wheel_stop && !cliff_retr) {
         rear_clear_until_ms = 0;
         clear_aux_wheel_cmds();
         if (auto_mode) reset_auto_motion_for_raw_wheels();
@@ -734,7 +733,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       return;
     }
     if (managed_mode && ((final_on_mask & RAW_CLEAN_SIDE) != 0) && !cap_side_brush) {
-      if (managed_wheel_stop) {
+      if (managed_wheel_stop && !cliff_retr) {
         rear_clear_until_ms = 0;
         clear_aux_wheel_cmds();
         if (auto_mode) reset_auto_motion_for_raw_wheels();
@@ -744,7 +743,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       return;
     }
     if (activates && (wheel_drops || raw_wheel_drop || is_docked_power())) {
-      if (managed_wheel_stop) {
+      if (managed_wheel_stop && !cliff_retr) {
         rear_clear_until_ms = 0;
         clear_aux_wheel_cmds();
         if (auto_mode) reset_auto_motion_for_raw_wheels();
@@ -760,10 +759,16 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
         emit_frame("#E AUX_FULL\x1A");
         return;
       }
+      if (is_wheel_stop && cliff_retr) {
+        rear_clear_until_ms = 0;
+        clear_aux_wheel_cmds();
+        if (auto_mode) reset_auto_motion_for_raw_wheels();
+        return;
+      }
       if (has_wheel_cmd) {
         rear_clear_until_ms = 0;
         retract_hold_until_ms = 0;
-        if (!cliff_hold_active(esphome::millis())) cliff_retract_hold_until_ms = 0;
+        if (!cliff_hold_active(now_sm)) cliff_retract_hold_until_ms = 0;
         clear_aux_wheel_cmds();
         if (auto_mode) reset_auto_motion_for_raw_wheels();
       }
@@ -792,10 +797,15 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       }
       return;
     }
+    if (is_wheel_stop && cliff_retr) {
+      rear_clear_until_ms = 0;
+      clear_aux_wheel_cmds();
+      return;
+    }
     if (has_wheel_cmd) {
       rear_clear_until_ms = 0;
       retract_hold_until_ms = 0;
-      if (!cliff_hold_active(esphome::millis())) cliff_retract_hold_until_ms = 0;
+      if (!cliff_hold_active(now_sm)) cliff_retract_hold_until_ms = 0;
       clear_aux_wheel_cmds();
     }
     if (final_on_mask != 0) {
