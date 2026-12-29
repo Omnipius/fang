@@ -4330,4 +4330,25 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   vm.runInContext('activeFloorId = "floor1"; lastActiveFloor = "old"; floorReloadDirty = false; reloadActiveFloorFromPoll = async () => pollEpoch;', sandbox);
   await sandbox.commitReloadedFloor('floor2');
   assert.equal(vm.runInContext('lastActiveFloor', sandbox), 'floor1');
+  // applySyncedState aborts before finishSyncedState when floorReloadDirty stays true
+  let finishedSynced = false;
+  vm.runInContext('floorReloadDirty = true; st.active_floor = "floor2"; syncActiveFloorFromPoll = async () => null; finishSyncedState = async () => { finishedSynced = true; };', sandbox);
+  sandbox.finishSyncedState = async () => { finishedSynced = true; };
+  await sandbox.applySyncedState(vm.runInContext('pollEpoch', sandbox));
+  assert.equal(finishedSynced, false);
+  // finishSwitchRobotOk resets floorsLoaded=false
+  vm.runInContext('floorsLoaded = true; loadMetaSafe = async () => false; loadFloors = async () => false; refreshZonesSafe = async () => false; loadRobots = async () => {}; renderRobotControls = () => {};', sandbox);
+  await sandbox.finishSwitchRobotOk({ robots: [] }, 'r2');
+  assert.equal(vm.runInContext('floorsLoaded', sandbox), false);
+  // Retry Switch Off label + header/diag warning badges when bridge_switch_dirty in standby
+  vm.runInContext('floorReloadDirty = false; st = { version: "1", stack_mode: "standby", nav_state: "standby", bridge_switch_dirty: true, keepout_sync: { ok: true }, mission: { state: "idle" }, status: { engaged: false, fuel_valid: true, fuel_pct: 90, ext_pwr: 1 } };', sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_disengage').innerText, 'Retry Switch Off');
+  sandbox.renderHeaderBadges(vm.runInContext('st.status', sandbox), null);
+  assert.ok(getEl('badges').children.some((n) => n.textContent === 'Switch Still On' && n.className === 'badge warn'));
+  sandbox.renderDiagnosticBadges(vm.runInContext('st.status', sandbox), null);
+  assert.ok(getEl('diag_badges').children.some((n) => n.textContent === 'Bridge: Switch Still On' && n.className === 'badge warn'));
+  vm.runInContext('st.bridge_switch_dirty = false;', sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_disengage').innerText, 'Sleep Bridge');
 });

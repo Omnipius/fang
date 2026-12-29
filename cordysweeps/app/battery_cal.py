@@ -180,3 +180,20 @@ def parse_ext_pwr_flag(raw):
     if low in _EXT_PWR_TRUE:
         return 1
     return 0 if low in _EXT_PWR_FALSE else None
+
+
+def has_valid_power_kv(kv) -> bool:
+    """Return True when kv contains a valid ExtPwrPresent flag or VExtV voltage."""
+    if not isinstance(kv, dict):
+        return False
+    return parse_ext_pwr_flag(kv.get("ExtPwrPresent")) is not None or parse_vext_volts(kv.get("VExtV")) is not None
+
+
+def has_valid_charger_kv(kv) -> bool:
+    """Return True when kv contains valid power telemetry or a finite FuelPercent in [0, 100]."""
+    if not isinstance(kv, dict):
+        return False
+    if has_valid_power_kv(kv):
+        return True
+    fuel = parse_finite_float(kv.get("FuelPercent"))
+    return fuel is not None and 0.0 <= fuel <= 100.0

@@ -79,21 +79,24 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         t.start()
         with rc._DOCK_LOCK:
             prev_st = list(rc._DOCK_STATE)
-            rc._DOCK_STATE[:] = [t, holder, threading.Event(), prev_st[3]]
+            rc._DOCK_STATE[:] = [t, holder, threading.Event(), prev_st[3], False]
         try:
             mgr = SimpleNamespace(_nav_starting_cnt=0, _undock_cnt=0, docking_active=True, calibrator=None, stack_mode="nav", nav_state="idle", _dock_cnt=0, is_running=lambda: True)
             mission = SimpleNamespace(_starting=False, cancel=MagicMock(), get_status=lambda: {"state": "idle"})
-            stop_driver = MagicMock()
+            stop_driver = MagicMock(return_value={"success": True, "message": "stopped"})
             self.assertTrue(rch._stop_with_failsafe(mgr, mission, MagicMock(), True)["docking"])
             stop_driver.assert_not_called()
             with rc._DOCK_LOCK:
                 cancel_ev = threading.Event()
                 cancel_ev.set()
-                rc._DOCK_STATE[:] = [t, holder, cancel_ev, prev_st[3]]
+                rc._DOCK_STATE[:] = [t, holder, cancel_ev, prev_st[3], False]
             self.assertEqual(bog.reserve_dock_slot(mgr, mission)[2]["_status"], 409)
-            self.assertFalse(bog.stop_with_failsafe_core(mgr, mission, MagicMock(), True, stop_driver)["docking"])
+            canc_res = bog.stop_with_failsafe_core(mgr, mission, lambda *_a, **_kw: {"success": False, "message": "Previous dock is cancelling; retry in a moment"}, True, stop_driver)
+            self.assertFalse(canc_res["docking"])
+            mission.cancel.assert_called_once()
+            stop_driver.assert_called_once_with(mgr)
             with rc._DOCK_LOCK:
-                rc._DOCK_STATE[:] = [t, holder, threading.Event(), prev_st[3]]
+                rc._DOCK_STATE[:] = [t, holder, threading.Event(), prev_st[3], False]
             timer = threading.Timer(0.05, gate.set)
             timer.start()
             res = rc._start_dock_job(mgr, mission, "test", blocking=True)
@@ -104,6 +107,19 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
             t.join(timeout=2.0)
             with rc._DOCK_LOCK:
                 rc._DOCK_STATE[:] = prev_st
+        # Pending reservation blocks duplicate stop-dock and returns idempotent in-progress
+        mgr_pend = SimpleNamespace(_nav_starting_cnt=0, _undock_cnt=0, docking_active=False, _dock_cnt=0, calibrator=None, stack_mode="nav", nav_state="idle", is_running=lambda: True)
+        with rc._DOCK_LOCK:
+            saved_pend = list(rc._DOCK_STATE)
+            rc._DOCK_STATE[:] = [None, None, None, saved_pend[3], True]
+        try:
+            self.assertEqual(bog.reserve_dock_slot(mgr_pend, SimpleNamespace(_starting=False))[:2], (False, "pending"))
+            self.assertTrue(bog._active_dock_stop_result()["docking"])
+            sd_res = rc._start_dock_job(mgr_pend, SimpleNamespace(_starting=False), "test", blocking=False)
+            self.assertEqual((sd_res["success"], sd_res["docking"], sd_res["message"]), (True, True, "Dock already in progress"))
+        finally:
+            with rc._DOCK_LOCK:
+                rc._DOCK_STATE[:] = saved_pend
         # Reservation-to-spawn cancel generation aborts thread spawn cleanly and releases _dock_cnt
         mgr_gen = SimpleNamespace(_nav_starting_cnt=0, _undock_cnt=0, docking_active=False, _dock_cnt=0, calibrator=None, stack_mode="nav", nav_state="idle")
         with rc._DOCK_LOCK:
@@ -173,6 +189,36 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         self.assertAlmostEqual(sh._parse_raw_vext("4.97"), 4.97, places=4)
         self.assertIsNone(sh._parse_raw_vext("bad"))
         self.assertIsNone(sh._parse_raw_vext("-1.0"))
+
+    def test_charger_validity_and_kin_override_sanitization(self):
+        import battery_cal as bc_mod
+        from kinematics_calibrator import _normalize_kinematics
+        from robot_profiles import normalize_kin_updates
+        self.assertFalse(bc_mod.has_valid_power_kv(None))
+        self.assertFalse(bc_mod.has_valid_power_kv({"ExtPwrPresent": "bad", "VExtV": "-5"}))
+        self.assertTrue(bc_mod.has_valid_power_kv({"ExtPwrPresent": "1"}))
+        self.assertTrue(bc_mod.has_valid_power_kv({"VExtV": "18.2"}))
+        self.assertFalse(bc_mod.has_valid_charger_kv({"FuelPercent": "150"}))
+        self.assertTrue(bc_mod.has_valid_charger_kv({"FuelPercent": "82.5"}))
+        self.assertFalse(bc_mod.has_valid_charger_kv("not-a-dict"))
+        dm = SimpleNamespace(last_known_ext_pwr=None, last_known_charging=1)
+        sh._clear_charging_if_unpowered(dm, {"ChargingActive": "0"})
+        self.assertEqual(dm.last_known_charging, 1)
+        norm = _normalize_kinematics({"chassis_shape": "bogus", "d_half_w": "bad", "chassis_radius_m": "bad"})
+        self.assertEqual(norm["chassis_shape"], "d_shape")
+        self.assertAlmostEqual(norm["d_half_w"], 0.168, places=3)
+        upd = normalize_kin_updates({"chassis_shape": "round", "chassis_radius_m": 0.18, "d_half_w": 0.18, "d_front_x": 0.18, "d_rear_r": 0.18, "corner_r": 0.18, "lds_lat_offset_m": 0.0, "blind_sectors_deg": []}, {"d_half_w": "bad", "lds_lat_offset_m": "bad", "blind_sectors_deg": "bad"})
+        self.assertEqual((upd["chassis_radius_m"], upd["lds_lat_offset_m"], upd["blind_sectors_deg"]), (0.18, 0.0, []))
+        fw_p = os.path.join(os.path.dirname(__file__), "..", "..", "firmware", "esp32_bridge", "parts")
+        with open(os.path.join(fw_p, "20_uart_and_sensors.h"), encoding="utf-8") as f:
+            fw20 = f.read()
+        self.assertIn("p[0] == '0' && (p[1] == 'x' || p[1] == 'X')", fw20)
+        self.assertIn("chassis_is_round ? (eff_hw - 0.005f) : (eff_hw - 0.022f)", fw20)
+        self.assertIn("chassis_eff_front_x() + 0.25f", fw20)
+        with open(os.path.join(fw_p, "30_path_and_clearance.h"), encoding="utf-8") as f:
+            self.assertIn("chassis_eff_half_w() + fmaxf(0.0f, half_w - d_half_w)", f.read())
+        with open(os.path.join(fw_p, "35_motion_control.h"), encoding="utf-8") as f:
+            self.assertIn("chassis_eff_half_w() + 0.072f", f.read())
 
 
 if __name__ == "__main__":

@@ -364,7 +364,7 @@ def _restore_dshape_laser_offsets(out: dict, raw) -> None:
 
 
 def _round_radius_from_raw(out: dict, raw) -> float:
-    if isinstance(raw, dict) and raw.get("chassis_radius_m") is None and raw.get("d_half_w") is not None:
+    if isinstance(raw, dict) and coerce_float(raw.get("chassis_radius_m"), None) is None and coerce_float(raw.get("d_half_w"), None) is not None:
         return float(out["d_half_w"])
     return float(out["chassis_radius_m"])
 

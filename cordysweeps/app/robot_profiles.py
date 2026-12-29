@@ -138,11 +138,11 @@ def _copy_base_kin(base_kin: dict) -> dict:
 
 
 def normalize_kin_updates(base_kin: dict, updates: dict) -> dict:
+    from robot_profiles_helpers import apply_valid_kin_update
     out = _copy_base_kin(base_kin)
     prev_shape = normalize_chassis_shape(out)
     for k, dv in DEFAULT_KINEMATICS.items():
-        if k in updates and updates[k] is not None:
-            out[k] = coerce_kin_field(k, updates[k], dv)
+        if k in updates: apply_valid_kin_update(out, k, updates[k], dv)
     out["chassis_shape"] = normalize_chassis_shape(out)
     out["wall_sensor"] = normalize_wall_sensor(out)
     raw_for_offsets = prepare_kin_shape_transition(out, prev_shape, updates)

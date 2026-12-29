@@ -46,8 +46,9 @@ class DriverServicesMixin:
         self._apply_live_preset(vac_pct, brush_rpm)
         return {"success": True, "preset": key, "vac_pct": vac_pct, "brush_rpm": brush_rpm}
     def _try_read_charger_once(self):
+        from battery_cal import has_valid_charger_kv
         kv = self._parse_kv(self._handshake_cmd("GetCharger", wait_s=2.0, expect="FuelPercent"))
-        if not any(k in kv for k in ("ExtPwrPresent", "FuelPercent", "VExtV")): time.sleep(0.25); return None
+        if not has_valid_charger_kv(kv): time.sleep(0.25); return None
         self._apply_charger_kv(kv); return kv
     def _read_charger_kv(self):
         for _ in range(3):

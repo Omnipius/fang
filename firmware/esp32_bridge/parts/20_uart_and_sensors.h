@@ -1,7 +1,14 @@
 inline bool parse_finite_float(const char *s, float &out) {
+  if (!s) return false;
+  const char *p = s;
+  while (*p == ' ' || *p == '\r' || *p == '\t') p++;
+  if (*p == '+' || *p == '-') p++;
+  if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) return false;
   char *end = nullptr;
   float v = strtof(s, &end);
   if (end == s || !std::isfinite(v)) return false;
+  while (*end == ' ' || *end == '\r' || *end == '\t') end++;
+  if (*end != '\0' && *end != '\n' && *end != ',') return false;
   out = v;
   return true;
 }
@@ -666,10 +673,10 @@ inline void parse_charger(esphome::uart::UARTComponent *uart, const std::string 
       if (parse_strict_int(lp + 14, iv) && (iv == 0 || iv == 1)) raw_ext = iv;
     } else if (ll > 6 && strncmp(lp, "VExtV,", 6) == 0) {
       float v = 0.0f;
-      if (parse_finite_float(lp + 6, v)) raw_vext = v;
+      if (parse_finite_float(lp + 6, v) && v >= 0.0f && v <= 100.0f) raw_vext = v;
     } else if (ll > 12 && strncmp(lp, "FuelPercent,", 12) == 0) {
       float v = 0.0f;
-      if (parse_finite_float(lp + 12, v)) fuel_pct = v;
+      if (parse_finite_float(lp + 12, v) && v >= 0.0f && v <= 100.0f) fuel_pct = v;
     }
     if (!nl) break;
     p = nl + 1;
@@ -928,7 +935,7 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
       lds_scan_front_box_sym = eff_px;
     }
     float ry_pt = -side_s * (py + laser_y_offset);
-    float fb_wall_max = eff_hw - 0.022f;
+    float fb_wall_max = chassis_is_round ? (eff_hw - 0.005f) : (eff_hw - 0.022f);
     if (eff_fwd && ry_pt <= fb_wall_max && ry_pt >= -(eff_hw + 0.010f)) {
       if (eff_px < lds_scan_front_box_nofit) lds_scan_front_box_nofit = eff_px;
     }
@@ -981,7 +988,7 @@ inline void ingest_lds_scan_360(
   bool first = true;
   float mf = 9.9f, ml = 9.9f, mr = 9.9f, mrear = 9.9f;
   float ml_lat = 9.9f, mr_lat = 9.9f;
-  const float lat_x_max = d_front_x + 0.25f;
+  const float lat_x_max = chassis_eff_front_x() + 0.25f;
   for (int i = 0; i < 72; ++i) lds_ring[i] = 9.9f;
   for (int deg = 0; deg < 360; ++deg) {
     if (is_pillar_blind_deg(deg)) { lds_dist_mm[deg] = 0; continue; }
@@ -1246,13 +1253,13 @@ inline void sniff_standalone_interlocks(esphome::uart::UARTComponent *uart, cons
       if (parse_strict_int(lbuf + 14, iv) && (iv == 0 || iv == 1)) raw_ext = iv;
     } else if (cpy > 6 && strncmp(lbuf, "VExtV,", 6) == 0) {
       float v = 0.0f;
-      if (parse_finite_float(lbuf + 6, v)) raw_vext = v;
+      if (parse_finite_float(lbuf + 6, v) && v >= 0.0f && v <= 100.0f) raw_vext = v;
     } else if (cpy > 19 && strncmp(lbuf, "ExternalVoltage,mV,", 19) == 0) {
       float mv = 0.0f;
-      if (parse_finite_float(lbuf + 19, mv)) { raw_vext = mv * 0.001f; }
+      if (parse_finite_float(lbuf + 19, mv) && mv >= 0.0f && mv <= 100000.0f) raw_vext = mv * 0.001f;
     } else if (cpy > 20 && strncmp(lbuf, "ExternalVoltageInmV,", 20) == 0) {
       float mv = 0.0f;
-      if (parse_finite_float(lbuf + 20, mv)) { raw_vext = mv * 0.001f; }
+      if (parse_finite_float(lbuf + 20, mv) && mv >= 0.0f && mv <= 100000.0f) raw_vext = mv * 0.001f;
     }
     if (!nl) break;
     p = nl + 1;

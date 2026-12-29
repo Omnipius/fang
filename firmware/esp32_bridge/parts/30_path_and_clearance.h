@@ -162,7 +162,7 @@ inline float eval_arc_clearance(
   float max_reach = fabsf(v) * look_s + fmaxf(0.42f, body_r + 0.15f);
   float max_reach2 = max_reach * max_reach;
   float rev_hw = chassis_is_round
-      ? fmaxf(0.05f, fmaxf(d_front_x, fmaxf(d_half_w, d_rear_r)) + (half_w - d_half_w))
+      ? fmaxf(0.05f, chassis_eff_half_w() + fmaxf(0.0f, half_w - d_half_w))
       : half_w;
   for (int b = 0; b < 72; ++b) {
     float r = lds_ring[b];

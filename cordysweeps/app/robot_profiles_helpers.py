@@ -247,11 +247,36 @@ def _restore_dshape_blind_sectors(out: dict, raw: dict) -> None:
         out["blind_sectors_deg"] = [[248, 258], [294, 302]]
 
 
+VALID_CHASSIS_SHAPES = frozenset(("d_shape", "round", "rect", "square", "rectangle"))
+
+
+def _is_valid_enum_kin_val(k: str, val) -> bool:
+    if k == "chassis_shape":
+        return isinstance(val, str) and val.strip().lower() in VALID_CHASSIS_SHAPES
+    return k != "wall_sensor" or (isinstance(val, str) and val.strip().lower() in ("right", "left", "none"))
+
+
+def is_valid_kin_update_val(k: str, val, default_val) -> bool:
+    from kinematics_calibrator_helpers import coerce_float
+    if val is None or not _is_valid_enum_kin_val(k, val):
+        return False
+    if isinstance(default_val, float):
+        return coerce_float(val, None) is not None
+    return isinstance(val, list) if isinstance(default_val, list) else True
+
+
+def apply_valid_kin_update(out: dict, k: str, val, default_val) -> None:
+    from kinematics_calibrator_helpers import coerce_kin_field
+    if is_valid_kin_update_val(k, val, default_val):
+        out[k] = coerce_kin_field(k, val, default_val)
+
+
 def sync_unset_shape_lat_offset(out: dict, raw) -> None:
     """Default omitted lds_lat_offset_m and d_shape blind sectors instead of leaking env overrides."""
+    from kinematics_calibrator_helpers import coerce_float
     if not isinstance(raw, dict):
         return
-    if raw.get("lds_lat_offset_m") is None:
+    if coerce_float(raw.get("lds_lat_offset_m"), None) is None:
         val = _shape_lat_default(out.get("chassis_shape"), raw)
         if val is not None:
             out["lds_lat_offset_m"] = val
@@ -265,24 +290,27 @@ def _transition_blind_sectors(out: dict, prev_shape: str, new_shape: str):
 
 
 def _reset_transition_lat_and_blind(out: dict, prev_shape: str, new_shape: str, updates: dict) -> None:
-    if updates.get("lds_lat_offset_m") is None:
+    from kinematics_calibrator_helpers import coerce_float
+    if coerce_float(updates.get("lds_lat_offset_m"), None) is None:
         out["lds_lat_offset_m"] = 0.0135 if new_shape == "d_shape" else 0.0
-    if updates.get("blind_sectors_deg") is None:
+    if not isinstance(updates.get("blind_sectors_deg"), list):
         out["blind_sectors_deg"] = _transition_blind_sectors(out, prev_shape, new_shape)
 
 
 def _sync_same_shape_round_radius(out: dict, shape: str, updates: dict) -> None:
-    if shape == "round" and updates.get("d_half_w") is not None and updates.get("chassis_radius_m") is None:
+    from kinematics_calibrator_helpers import coerce_float
+    if shape == "round" and coerce_float(updates.get("d_half_w"), None) is not None and coerce_float(updates.get("chassis_radius_m"), None) is None:
         out["chassis_radius_m"] = out["d_half_w"]
 
 
 def prepare_kin_shape_transition(out: dict, prev_shape: str, updates: dict) -> dict:
     """Clear stale shape-specific dimensions and Neato offsets when changing chassis shape."""
+    from kinematics_calibrator_helpers import coerce_float
     new_shape = out["chassis_shape"]
     if new_shape == prev_shape:
         _sync_same_shape_round_radius(out, new_shape, updates)
         return out
-    if prev_shape == "round" and updates.get("corner_r") is None:
+    if prev_shape == "round" and coerce_float(updates.get("corner_r"), None) is None:
         out["corner_r"] = 0.025 if new_shape == "rect" else 0.018
     _reset_transition_lat_and_blind(out, prev_shape, new_shape, updates)
     return updates

@@ -152,7 +152,7 @@ HEADER_CONTRACTS = {
         'ry_w = -side_s * (py_w + laser_y_offset);',
         'ry_pt = -side_s * (py + laser_y_offset);',
         'lds_edge_fit_ry_zero + lds_edge_fit_slope * px',
-        'float fb_wall_max = eff_hw - 0.022f;',
+        'float fb_wall_max = chassis_is_round ? (eff_hw - 0.005f) : (eff_hw - 0.022f);',
         'if (wall_sensor_side != 0) cap_wall_sensor = true;',
         'if (is_pillar_blind_deg(deg)) { lds_dist_mm[deg] = 0; continue; }',
     ),
@@ -166,7 +166,7 @@ HEADER_CONTRACTS = {
         'if (chassis_is_round)',
     ),
     '35_motion_control.h': (
-        'd_half_w + 0.072f',
+        'chassis_eff_half_w() + 0.072f',
         't_front + 0.295f',
         'lds_left_lat_m < nudge_near',
         'if (v_t > stale_cap) v_t = stale_cap;',

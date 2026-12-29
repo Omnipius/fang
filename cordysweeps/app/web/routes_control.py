@@ -64,30 +64,30 @@ def build_mqtt_state(mgr, mission) -> dict:
 
 
 _DOCK_LOCK = threading.Lock()
-_DOCK_STATE = [None, None, None, 0]
+_DOCK_STATE = [None, None, None, 0, False]
 _INDEX_HTML_CACHE = [None]
 
 
 def current_dock_job() -> tuple:
-    """Return (thread, result_holder, cancel_ev) for the active dock thread, or (None, None, None)."""
     with _DOCK_LOCK:
-        cur_t, cur_h, cur_ev, _gen = _DOCK_STATE
+        cur_t, cur_h, cur_ev, _gen, _pend = _DOCK_STATE
         return (cur_t, cur_h, cur_ev) if (cur_t is not None and cur_t.is_alive()) else (None, None, None)
 
 
 def current_dock_cancel_gen() -> int:
     with _DOCK_LOCK: return _DOCK_STATE[3]
-
-
-def is_dock_job_running() -> bool:
-    """Return True when a background dock thread is currently alive."""
-    return current_dock_job()[0] is not None
+def dock_reservation_pending() -> bool:
+    with _DOCK_LOCK: return bool(_DOCK_STATE[4])
+def begin_dock_pending() -> int:
+    with _DOCK_LOCK: _DOCK_STATE[4] = True; return _DOCK_STATE[3]
+def clear_dock_pending() -> None:
+    with _DOCK_LOCK: _DOCK_STATE[4] = False
+def is_dock_job_running() -> bool: return current_dock_job()[0] is not None
 
 
 def cancel_dock_job() -> bool:
-    """Bump cancel generation, signal any live dock job's cancel event, and return whether it was alive."""
     with _DOCK_LOCK:
-        cur_t, _cur_h, cur_ev, gen = _DOCK_STATE
+        cur_t, _cur_h, cur_ev, gen, _pend = _DOCK_STATE
         _DOCK_STATE[3] = gen + 1
         alive = cur_t is not None and cur_t.is_alive()
         if alive and cur_ev is not None: cur_ev.set()
@@ -233,12 +233,12 @@ def _run_dock_job(mgr, mission, context: str, result_holder: list = None, cancel
 
 def _acquire_dock_thread(mgr, mission, context: str, expected_gen=None):
     with _DOCK_LOCK:
-        cur_t, cur_h, _cur_ev, cur_gen = _DOCK_STATE
-        if expected_gen is not None and cur_gen != expected_gen: return None, None, False
-        if cur_t is not None and cur_t.is_alive(): return cur_t, cur_h, True
+        cur_t, cur_h, _cur_ev, cur_gen, _pend = _DOCK_STATE
+        if expected_gen is not None and cur_gen != expected_gen: _DOCK_STATE[4] = False; return None, None, False
+        if cur_t is not None and cur_t.is_alive(): _DOCK_STATE[4] = False; return cur_t, cur_h, True
         holder, job_ev = [], threading.Event()
         wait_t = threading.Thread(target=_run_dock_job, args=(mgr, mission, context, holder, job_ev), daemon=True)
-        _DOCK_STATE[:3] = [wait_t, holder, job_ev]
+        _DOCK_STATE[:3], _DOCK_STATE[4] = [wait_t, holder, job_ev], False
         wait_t.start()
         return wait_t, holder, False
 
@@ -253,8 +253,7 @@ def _dock_or_mission_busy(ctx: dict, mgr) -> bool:
 
 
 def _release_dock_slot_if(mgr, cond: bool) -> None:
-    if cond:
-        _end_dock_flag(mgr)
+    if cond: clear_dock_pending(); _end_dock_flag(mgr)
 
 
 def _cancel_and_acquire_dock(mgr, mission, context: str, reserved: bool, expected_gen=None):
@@ -278,7 +277,7 @@ def _await_dock_result(wait_t, holder, existed: bool, blocking: bool) -> dict:
 def _start_dock_job(mgr, mission, context: str, blocking: bool = False):
     reserved, existing, err = _reserve_dock_slot(mgr, mission)
     if err is not None: return err
-    if not reserved: return _await_dock_result(existing[0], existing[1], True, blocking)
+    if not reserved: return _async_dock_msg(True) if existing == "pending" else _await_dock_result(existing[0], existing[1], True, blocking)
     wait_t, holder, existed = _cancel_and_acquire_dock(mgr, mission, context, reserved, expected_gen=existing)
     return {"success": False, "message": "Dock cancelled", "docking": False} if wait_t is None else _await_dock_result(wait_t, holder, existed, blocking)
 

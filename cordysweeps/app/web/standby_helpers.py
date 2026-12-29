@@ -210,11 +210,13 @@ def _has_tcp_power_key(kv: dict) -> bool:
 
 
 def _clear_charging_if_unpowered(mgr, kv: dict) -> None:
+    from battery_cal import parse_ext_pwr_flag
     has_pwr = _has_tcp_power_key(kv)
     if has_pwr and getattr(mgr, "last_known_ext_pwr", None) == 0:
         mgr.last_known_charging = 0
     else:
-        _clear_stale_unpowered_if_charging(mgr, (not has_pwr) and "ChargingActive" in kv and getattr(mgr, "last_known_charging", None) == 1)
+        chg_on = parse_ext_pwr_flag(kv.get("ChargingActive")) == 1
+        _clear_stale_unpowered_if_charging(mgr, (not has_pwr) and chg_on and getattr(mgr, "last_known_charging", None) == 1)
 
 
 def _apply_tcp_vext(mgr, kv: dict) -> None:

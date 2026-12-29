@@ -164,14 +164,13 @@ def stop_result_blocks_dock(res) -> bool:
 
 
 def _active_dock_stop_result():
-    from web.routes_control import current_dock_job
+    from web.routes_control import current_dock_job, dock_reservation_pending
     cur_t, _cur_h, cur_ev = current_dock_job()
-    if cur_t is None:
-        return None
-    if cur_ev is not None and cur_ev.is_set():
-        msg = "Previous dock is cancelling; retry in a moment"
-        return {"success": False, "message": msg, "docking": False, "dock_error": msg}
-    return {"success": True, "message": "Dock already in progress", "docking": True}
+    if cur_t is not None:
+        if cur_ev is not None and cur_ev.is_set():
+            return None
+        return {"success": True, "message": "Dock already in progress", "docking": True}
+    return {"success": True, "message": "Dock already in progress", "docking": True} if dock_reservation_pending() else None
 
 
 def _stop_running_res(start_dock_fn, mgr, mission, res, dock_after: bool) -> dict:
@@ -274,20 +273,27 @@ def _existing_dock_outcome(cur_t, cur_h, cur_ev) -> tuple:
     return False, (cur_t, cur_h), None
 
 
+def _dock_slot_taken_outcome(mgr):
+    from web.routes_control import current_dock_job, dock_reservation_pending
+    cur_t, cur_h, cur_ev = current_dock_job()
+    if cur_t is not None:
+        return _existing_dock_outcome(cur_t, cur_h, cur_ev)
+    if dock_reservation_pending():
+        return False, "pending", None
+    return (False, None, {"success": False, "message": "Dock already in progress", "_status": 409}) if getattr(mgr, "docking_active", False) is True else None
+
+
 def reserve_dock_slot(mgr, mission) -> tuple:
     """Atomically validate dock conflicts and reserve mgr.docking_active under BRIDGE_OP_LOCK."""
-    from web.routes_control import current_dock_cancel_gen, current_dock_job
+    from web.routes_control import begin_dock_pending
     with BRIDGE_OP_LOCK:
         if (busy := _dock_map_or_cal_busy(mgr, mission)) is not None:
             return False, None, {"success": False, "message": busy, "_status": 409}
         if getattr(mission, "_starting", False) is True:
             return False, None, {"success": False, "message": "Wait for cleaning mission startup to finish before docking", "_status": 409}
-        cur_t, cur_h, cur_ev = current_dock_job()
-        if cur_t is not None:
-            return _existing_dock_outcome(cur_t, cur_h, cur_ev)
-        if getattr(mgr, "docking_active", False) is True:
-            return False, None, {"success": False, "message": "Dock already in progress", "_status": 409}
-        cancel_gen = current_dock_cancel_gen()
+        if (taken := _dock_slot_taken_outcome(mgr)) is not None:
+            return taken
+        cancel_gen = begin_dock_pending()
         bump_bridge_cnt(mgr, "_dock_cnt", 1)
         mgr.docking_active = True
         return True, cancel_gen, None

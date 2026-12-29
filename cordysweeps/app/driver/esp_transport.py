@@ -408,9 +408,8 @@ class EspTransportMixin:
         self.rx_thread.start()
 
     def _verify_tier2_charger(self) -> bool:
-        if not hasattr(self, "_read_charger_kv"): return False
-        kv = self._read_charger_kv()
-        return any(k in kv for k in ("ExtPwrPresent", "VExtV")) if isinstance(kv, dict) else bool(kv)
+        from battery_cal import has_valid_power_kv
+        return has_valid_power_kv(self._read_charger_kv()) if hasattr(self, "_read_charger_kv") else False
     def _verify_tier2_digital(self) -> bool:
         raw = self._handshake_cmd("GetDigitalSensors", wait_s=2.0, expect="SNSR_LEFT_WHEEL_EXTENDED")
         if "SNSR_LEFT_WHEEL_EXTENDED" not in raw and "SNSR_RIGHT_WHEEL_EXTENDED" not in raw: return False
