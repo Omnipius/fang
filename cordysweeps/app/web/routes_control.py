@@ -50,7 +50,7 @@ def build_mqtt_state(mgr, mission) -> dict:
         "state": derive_top_state(mgr, live, ms, eff_ext_pwr=ext_pwr, eff_chg=eff_chg), "version": ADDON_VERSION,
         "engaged": s.get("engaged", False), "fuel_pct": s.get("fuel_pct") if fuel_valid else None,
         "fuel_valid": fuel_valid, "last_known_fuel_pct": last_fuel,
-        "raw_fuel_pct": s.get("raw_fuel_pct", 0), "ext_pwr": ext_pwr,
+        "raw_fuel_pct": s.get("raw_fuel_pct", 0), "ext_pwr": ext_pwr, "charging_active": eff_chg,
         "suction_preset": getattr(mgr, "suction_preset", "normal"),
         "active_floor": af_id, "active_floor_name": af_name,
         "amcl": s.get("amcl", [0, 0, 0]), "mission_state": ms["state"],

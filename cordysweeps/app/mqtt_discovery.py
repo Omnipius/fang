@@ -73,7 +73,7 @@ def _add_binary_sensors(desired: dict, prefix: str, avail: list, device: dict):
     docked.update({
         "device_class": "plug",
         "state_topic": f"{prefix}/state",
-        "value_template": "{% if value_json.ext_pwr is not none %}{{ 'ON' if value_json.ext_pwr == 1 else 'OFF' }}{% else %}{{ none }}{% endif %}",
+        "value_template": "{% if value_json.ext_pwr is not none %}{{ 'ON' if value_json.ext_pwr == 1 else 'OFF' }}{% elif value_json.charging_active in [1, true] %}ON{% else %}{{ none }}{% endif %}",
         "payload_on": "ON",
         "payload_off": "OFF",
     })

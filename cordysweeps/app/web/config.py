@@ -60,17 +60,18 @@ def _resolved_bridge_target(mgr=None) -> tuple:
     return (ov_h or ROBOT_HOST), (BRIDGE_SWITCH if ov_sw is None else ov_sw)
 
 
-def _turn_bridge_switch_off(logger, mgr=None):
+def _turn_bridge_switch_off(logger, mgr=None) -> bool:
     """Fail-safe turn off the ESPHome bridge switch if disengage RPC timed out."""
     host, sw = _resolved_bridge_target(mgr)
     if not sw or not SUPERVISOR_TOKEN:
         from kinematics_calibrator_helpers import esphome_http_switch
-        esphome_http_switch(host, "turn_off")
-        return
+        return bool(esphome_http_switch(host, "turn_off"))
     try:
         supervisor_request("POST", "/core/api/services/switch/turn_off", SUPERVISOR_TOKEN, {"entity_id": sw}, timeout=5.0)
+        return True
     except Exception as exc:
         logger.warning(f"Fail-safe bridge switch off error: {exc}")
+        return False
 
 
 def _ha_get_state(entity_id: str) -> str:

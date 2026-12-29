@@ -159,7 +159,7 @@ def sleep_stack(mgr) -> dict:
     if not mgr.is_running():
         return {"success": True, "message": "Already in standby"}
     if mgr.get_live_state(force=True)["status"].get("engaged"):
-        return {"success": False, "message": "Disengage robot first"}
+        return {"success": False, "message": "Sleep bridge before putting stack to standby"}
     return mgr.stop_stack()
 
 
@@ -225,12 +225,13 @@ def _parse_since_path_idx(query):
 
 
 def build_state_payload(mgr, mission, since_path_idx: int = None) -> dict:
+    from web.routes_floors import _nav_starting_active
     live, ms = mgr.get_live_state(), mission.get_status()
     show_prev = ms["state"] in ("running", "recharging", "stopping", "paused") or bool(ms.get("actual_path"))
     _fuel_valid, last_fuel, _ep = resolve_standby_telemetry(mgr, live["status"])
     return {
         "version": ADDON_VERSION, "status": live["status"], "scan": live["scan"],
-        "nav_state": live["nav_state"], "stack_mode": mgr.stack_mode,
+        "nav_state": live["nav_state"], "stack_mode": mgr.stack_mode, "nav_starting": _nav_starting_active(mgr),
         "docking_active": bool(getattr(mgr, "docking_active", False)),
         "calib_active": bool(getattr(getattr(mgr, "calibrator", None), "active", False)),
         "zones_version": int(getattr(mgr, "zones_version", 0)),
@@ -331,7 +332,7 @@ def _ctx(request) -> dict:
 
 
 def _try_start_calib_unlocked(mgr, mission, calibrator, step_name: str) -> tuple:
-    if calib_busy(mgr, mission, check_lock=False): return None, "Disengage / stop Nav2 & cleaning mission before running hardware calibration.", 409
+    if calib_busy(mgr, mission, check_lock=False): return None, "Sleep bridge / stop Nav2 & cleaning mission before running hardware calibration.", 409
     try: calibrator.start_step(step_name)
     except ValueError as exc: return None, str(exc), 400
     except RuntimeError as exc: return None, str(exc), 409
@@ -474,27 +475,19 @@ async def h_relocalize(request):
 
 
 async def h_engage(request):
-    return await json_bg(_ctx(request)["mgr"].engage)
-
-
+    from web.routes_control import nav_busy_msg; ctx = _ctx(request)
+    if (busy := nav_busy_msg(ctx)) is not None: return web.json_response({"success": False, "message": busy}, status=409)
+    return await json_bg(ctx["mgr"].engage)
 async def h_undock(request):
-    return await json_bg(_ctx(request)["mgr"].call_driver, "POST", "/internal/undock", None, 35.0)
+    from web.routes_control import nav_busy_msg; ctx = _ctx(request)
+    if (busy := nav_busy_msg(ctx)) is not None: return web.json_response({"success": False, "message": busy}, status=409)
+    return await json_bg(ctx["mgr"].call_driver, "POST", "/internal/undock", None, 35.0)
 
 
-async def h_uart_recover(request):
-    return await json_bg(_ctx(request)["mgr"].call_driver, "POST", "/internal/uart_recover", {}, 35.0)
-
-
-async def h_error_clear(request):
-    c = _ctx(request)
-    return await json_bg(c["clear_errors"], c["mgr"], c["mission"])
-
-
+async def h_uart_recover(request): return await json_bg(_ctx(request)["mgr"].call_driver, "POST", "/internal/uart_recover", {}, 35.0)
+async def h_error_clear(request): c = _ctx(request); return await json_bg(c["clear_errors"], c["mgr"], c["mission"])
 async def h_calibration(request):
     from web.routes_robots import calibration_status_with_auto; c = _ctx(request); return await json_bg(calibration_status_with_auto, c["mgr"], c["calibrator"])
-
-
 def make_driver_post_handler(path: str):
-    async def _handler(request):
-        return await json_bg(_ctx(request)["mgr"].call_driver, "POST", f"/internal/{path}", None, 10.0)
+    async def _handler(request): return await json_bg(_ctx(request)["mgr"].call_driver, "POST", f"/internal/{path}", None, 10.0)
     return _handler

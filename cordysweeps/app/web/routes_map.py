@@ -324,11 +324,14 @@ def _launch_quiet_remap_mission(mgr, mission, opts: dict) -> dict:
 
 def _calibrator_active(mgr) -> bool:
     return getattr(getattr(mgr, "calibrator", None), "active", False) is True
-
-
+def _map_start_precheck_err(mgr):
+    from web.routes_floors import _nav_starting_active
+    if _calibrator_active(mgr): return {"success": False, "message": "Stop hardware calibration before starting mapping", "_status": 409}
+    if _nav_starting_active(mgr): return {"success": False, "message": "Wait for bridge startup to finish before starting mapping", "_status": 409}
+    return None
 def _start_quiet_remap_locked(mgr, mission, data: dict) -> dict:
-    if _calibrator_active(mgr):
-        return {"success": False, "message": "Stop hardware calibration before starting mapping", "_status": 409}
+    pre = _map_start_precheck_err(mgr)
+    if pre is not None: return pre
     opts, err, err_code = _validate_quiet_remap_req_status(mission, data)
     if err is not None:
         return {"success": False, "message": err, "_status": err_code}
@@ -346,8 +349,8 @@ def _start_quiet_remap_sync(mgr, mission, data: dict) -> dict:
 
 
 def _start_standard_mapping_locked(mgr, mission, data: dict, mode: str) -> dict:
-    if _calibrator_active(mgr):
-        return {"success": False, "message": "Stop hardware calibration before starting mapping", "_status": 409}
+    pre = _map_start_precheck_err(mgr)
+    if pre is not None: return pre
     if mission_is_busy(mission):
         return {"success": False, "message": "Stop active cleaning mission before starting mapping", "_status": 409}
     flags, ferr = _parse_bool_fields(data, (("dry_run", False), ("auto_save", True), ("auto_calibrate", False)))

@@ -318,9 +318,17 @@ def _resolve_floor_switch_prev(floor_id: str) -> tuple:
         return None, ({"error": str(exc)}, _floor_err_status(exc))
 
 
-def _activate_floor_locked(mgr, mission, floor_id: str) -> tuple:
+def _floor_switch_busy_msg(mgr, mission):
+    if _nav_starting_active(mgr):
+        return "Wait for bridge startup to finish before switching floors"
     if _floor_switch_busy(mgr, mission):
-        return {"error": "Stop active cleaning, pause, or mapping before switching floors"}, 409
+        return "Stop active cleaning, pause, or mapping before switching floors"
+    return None
+
+
+def _activate_floor_locked(mgr, mission, floor_id: str) -> tuple:
+    if (busy_msg := _floor_switch_busy_msg(mgr, mission)) is not None:
+        return {"error": busy_msg}, 409
     prev_floor, err_resp = _resolve_floor_switch_prev(floor_id)
     if err_resp is not None:
         return err_resp

@@ -421,10 +421,17 @@ def _is_expected_proc(mgr, expected_proc) -> bool:
     plock = getattr(mgr, "_proc_lock", None)
     if plock is None: return getattr(mgr, "proc", None) is expected_proc
     with plock: return getattr(mgr, "proc", None) is expected_proc
+def _stop_proc_atomic(mgr, expected_proc) -> None:
+    if expected_proc is None: mgr.stop_stack(); return
+    same_fn = getattr(mgr, "stop_proc_if_same", None)
+    if callable(same_fn): same_fn(expected_proc)
+    elif _is_expected_proc(mgr, expected_proc): mgr.stop_stack()
 def _stop_if_matching_live_proc(mgr, keep_stack_on_fail: bool, expected_proc) -> None:
     if expected_proc is not None: _stop_stack_unless_kept(mgr, keep_stack_on_fail, expected_proc=expected_proc)
 def _eval_standby_or_exit(mgr, stack_label: str, keep_stack_on_fail: bool, expected_proc=None) -> dict:
     if not _nav_stack_exited(mgr):
+        if expected_proc is not None and not _is_expected_proc(mgr, expected_proc):
+            return {"success": False, "message": f"{stack_label} was replaced before keepout mask sync"}
         msg = f"{stack_label} missed keepout mask sync"
         set_keepout_sync_state(mgr, False, msg, True)
         _stop_if_matching_live_proc(mgr, keep_stack_on_fail, expected_proc)
@@ -432,8 +439,8 @@ def _eval_standby_or_exit(mgr, stack_label: str, keep_stack_on_fail: bool, expec
     _stop_stack_unless_kept(mgr, keep_stack_on_fail, expected_proc=expected_proc)
     return {"success": False, "message": f"{stack_label} exited before keepout mask sync"}
 def _stop_stack_unless_kept(mgr, keep_stack_on_fail: bool, expected_proc=None) -> None:
-    if not keep_stack_on_fail and _is_expected_proc(mgr, expected_proc):
-        mgr.stop_stack()
+    if not keep_stack_on_fail:
+        _stop_proc_atomic(mgr, expected_proc)
 def eval_live_keepout_sync(mgr, sync_res, stack_label: str, keep_stack_on_fail: bool = False, expected_proc=None):
     """Validate that a keepout sync actually reloaded a live stack; return error dict or None."""
     if _keepout_reload_failed(sync_res):
@@ -447,8 +454,9 @@ def finish_nav_ensure_started(mgr, keep_stack_on_fail: bool, expected_proc=None)
     import time
     from web.nav2_manager_helpers import mark_nav_idle
     err = eval_live_keepout_sync(mgr, mgr.sync_keepout_mask(), "Nav2 stack", keep_stack_on_fail, expected_proc=expected_proc)
-    if err is not None:
-        return err
+    if err is not None: return err
+    if expected_proc is not None and not _is_expected_proc(mgr, expected_proc):
+        return {"success": False, "message": "Nav2 stack was replaced during startup"}
     mark_nav_idle(mgr, time.monotonic())
     return {"success": True, "message": "Nav2 stack active"}
 

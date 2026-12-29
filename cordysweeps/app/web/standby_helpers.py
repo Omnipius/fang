@@ -186,6 +186,15 @@ def _clear_charging_if_unpowered(mgr, kv: dict) -> None:
         _clear_stale_unpowered_if_charging(mgr, "ExtPwrPresent" not in kv and "ChargingActive" in kv and getattr(mgr, "last_known_charging", None) == 1)
 
 
+def _apply_tcp_power_flags(mgr, kv: dict) -> None:
+    _apply_tcp_flag(mgr, kv, "ExtPwrPresent", "last_known_ext_pwr")
+    vext = parse_ha_float(kv.get("VExtV"))
+    if vext is not None and vext >= 10.0:
+        mgr.last_known_ext_pwr = 1
+    _apply_tcp_flag(mgr, kv, "ChargingActive", "last_known_charging")
+    _clear_charging_if_unpowered(mgr, kv)
+
+
 def _refresh_tcp_standby(mgr, now: float) -> None:
     from web.config import calibrate_battery_pct
     from web.mission_helpers_ops import poll_charger_via_tcp
@@ -196,9 +205,7 @@ def _refresh_tcp_standby(mgr, now: float) -> None:
         return
     mgr._tcp_standby_ts = now
     _apply_standby_fuel(mgr, parse_ha_float(kv.get("FuelPercent")), calibrate_battery_pct)
-    _apply_tcp_flag(mgr, kv, "ExtPwrPresent", "last_known_ext_pwr")
-    _apply_tcp_flag(mgr, kv, "ChargingActive", "last_known_charging")
-    _clear_charging_if_unpowered(mgr, kv)
+    _apply_tcp_power_flags(mgr, kv)
 
 
 def _resolve_raw_fuel(st: dict, fallback: float) -> float:

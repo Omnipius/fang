@@ -66,7 +66,7 @@ const BOT_HULL_PTS = [
 ];
 const BOT_BRUSH_PTS = [[0.085, 0.135], [0.135, 0.135], [0.135, -0.135], [0.085, -0.135]];
 const FAULT_HINTS = [
-  ['LOCALIZATION', 'Move the robot to a recognizable wall or dock and press Clear Error, then re-engage.'],
+  ['LOCALIZATION', 'Move the robot to a recognizable wall or dock and press Clear Error, then reconnect the bridge.'],
   ['UART', 'Wait a moment for serial recovery or power-cycle the vacuum if the fault repeats.'],
   ['CLIFF', 'Check for dark rugs or drop-offs; add a Keep-Out zone around problem ledges before resuming.'],
   ['WHEEL', 'Place the robot flat on the floor so both wheels touch, then clear the fault.'],
@@ -708,7 +708,7 @@ function isCalibBlocked(engaged) {
 }
 function calibBlockedHint(engaged) {
   if (isCalibJobBlocked()) return 'Stop active job before calibrating.';
-  if (engaged) return 'Robot engaged — disengage for manual steps, or run Auto-Calibrate All.';
+  if (engaged) return 'Bridge connected — sleep bridge for manual steps, or run Auto-Calibrate All.';
   return isCalibStackAwake() ? 'Sleep bridge for manual steps, or run Auto-Calibrate All.' : '';
 }
 function syncCalibBlockedHint(engaged) {
@@ -760,9 +760,11 @@ function syncCalibButtons(engaged) {
   syncCalibBlockedHint(engaged);
 }
 function syncMapStopButtons(inMap) {
-  setBtnDisabled('btn_save_map', !inMap);
-  setBtnDisabled('btn_stop_map', !inMap || busyIds.has('btn_stop_clean'));
-  if (inMap && busyIds.has('btn_stop_map')) setBtnDisabled('btn_stop_clean', true);
+  const stopBusy = busyIds.has('btn_stop_map') || busyIds.has('btn_stop_clean');
+  const saveBusy = busyIds.has('btn_save_map');
+  setBtnDisabled('btn_save_map', !inMap || stopBusy);
+  setBtnDisabled('btn_stop_map', !inMap || saveBusy || busyIds.has('btn_stop_clean'));
+  if (inMap && (saveBusy || busyIds.has('btn_stop_map'))) setBtnDisabled('btn_stop_clean', true);
 }
 function setRobotBtnState(id, disabled, title) {
   const btn = document.getElementById(id);
@@ -788,7 +790,7 @@ function syncRobotActionButtons() {
   ['btn_calib', 'btn_tuning', 'btn_onboard_calib', 'btn_robot_add'].forEach((id) => setBtnDisabled(id, floorSwitchInFlight || deleteOpInFlight));
 }
 function syncFloorSelectLock(flags) {
-  const busy = floorSwitchInFlight || deleteOpInFlight || flags.active || flags.stopping || flags.inMap || flags.docking || flags.calibOn;
+  const busy = floorSwitchInFlight || deleteOpInFlight || flags.active || flags.stopping || flags.inMap || flags.docking || flags.calibOn || !!st.nav_starting || busyIds.has('btn_engage');
   robotActionsBusy = busy;
   setFloorSelectDisabled(busy);
   const rSel = document.getElementById('robot_select');
@@ -817,9 +819,9 @@ function syncButtonStates() {
   syncMissionButtons(m.state || 'idle');
   syncMapStopButtons(inMap);
   syncDeleteOpLock();
-  setBtnDisabled('btn_undock', !engaged || !s.ext_pwr);
+  setBtnDisabled('btn_undock', !engaged || !s.ext_pwr || sleepBridgeBlocked(inMap, flags));
   setBtnDisabled('btn_disengage', !canSleepIdleBridge(engaged, inMap, flags));
-  setBtnDisabled('btn_engage', engaged || inMap || flags.calibOn || floorSwitchInFlight || deleteOpInFlight || floorReloadDirty);
+  setBtnDisabled('btn_engage', engaged || !!st.nav_starting || sleepBridgeBlocked(inMap, flags));
   syncFloorSelectLock(flags);
   syncCalibButtons(engaged);
   syncFloorDeleteButton();
@@ -2607,7 +2609,8 @@ function isLiveStatus(s) {
   return !!(s?.engaged || s?.passive_mapping);
 }
 function isRobotDocked(s) {
-  return !!(s?.ext_pwr || (!isLiveStatus(s) && st.last_known_ext_pwr === 1) || isRobotCharging(s));
+  if (isLiveStatus(s)) return Boolean(s?.ext_pwr || isRobotCharging(s));
+  return st.last_known_ext_pwr === 1 || isRobotCharging(s);
 }
 function formatHeaderStatus(s, err) {
   const ms = st.mission?.state;
@@ -2620,8 +2623,8 @@ function formatHeaderStatus(s, err) {
   return s.engaged ? ['Ready', 'ok'] : ['Standby', ''];
 }
 function isRobotCharging(s) {
-  if (s.charging_active && s.ext_pwr !== 0) return true;
-  return !isLiveStatus(s) && st.last_known_charging === 1 && st.last_known_ext_pwr !== 0;
+  if (isLiveStatus(s)) return Boolean(s.charging_active && s.ext_pwr !== 0);
+  return st.last_known_charging === 1 && st.last_known_ext_pwr !== 0;
 }
 function batteryStatusSuffix(s, hideDocked = false) {
   if (isRobotCharging(s)) return ' (Charging)';
@@ -2655,7 +2658,13 @@ function renderHeaderBadges(s, err) {
   const host = document.getElementById('badges');
   if (!host) return;
   const [statusTxt, statusCls] = formatHeaderStatus(s, err);
-  appendChildren(host, [makeBadgeSpan(statusTxt, statusCls), makeBadgeSpan(formatBatteryBadge(s, statusTxt === 'Docked'))]);
+  const nodes = [makeBadgeSpan(statusTxt, statusCls), makeBadgeSpan(formatBatteryBadge(s, statusTxt === 'Docked'))];
+  if (st.keepout_sync && st.keepout_sync.ok === false) {
+    const ko = makeBadgeSpan('Keepout Unsynced', 'warn');
+    ko.title = st.keepout_sync.message || 'Keepout sync failed';
+    nodes.push(ko);
+  }
+  appendChildren(host, nodes);
 }
 function rawFuelBadgeText(s, rawPct) {
   const liveRaw = s.fuel_valid && isFiniteNum(s.raw_fuel_pct);
@@ -2673,7 +2682,7 @@ function renderDiagnosticBadges(s, err) {
   const diagHost = document.getElementById('diag_badges');
   if (!diagHost) return;
   const nodes = [
-    makeBadgeSpan(`Engaged: ${!!s.engaged}`, s.engaged ? 'ok' : ''),
+    makeBadgeSpan(`Bridge: ${s.engaged ? 'Connected' : 'Standby'}`, s.engaged ? 'ok' : ''),
     makeBadgeSpan(`Nav: ${formatNavLabel(err)}`, err ? 'warn' : ''),
   ];
   const rawPct = resolveRawFuelPct(s);
@@ -2690,7 +2699,7 @@ function updateSrStatus(s, err) {
   if (!srEl || srKey === lastSrKey) return;
   lastSrKey = srKey;
   const faultTxt = err ? `. Fault: ${err.message || err.code}` : '';
-  srEl.textContent = `Engaged: ${!!s.engaged}. Nav: ${navLbl}${faultTxt}.`;
+  srEl.textContent = `Bridge: ${s.engaged ? 'Connected' : 'Standby'}. Nav: ${navLbl}${faultTxt}.`;
 }
 function renderBadges(s, err) {
   renderHeaderBadges(s, err);
@@ -4422,7 +4431,7 @@ async function cancelCalib() {
   await runCalibAction('btn_calib_cancel', url, {}, 'Cancelling calibration...', true);
 }
 async function applyCalib() {
-  await runCalibAction('btn_calib_apply', 'api/calibration/apply', {}, 'Calibration saved. It will apply on next Engage.');
+  await runCalibAction('btn_calib_apply', 'api/calibration/apply', {}, 'Calibration saved. It will apply on next bridge connect.');
 }
 async function resetCalib() {
   const myEp = calibModalEpoch;

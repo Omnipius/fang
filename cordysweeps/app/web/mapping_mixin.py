@@ -12,6 +12,17 @@ from web.nav2_manager_helpers import _reap_stale_proc_locked, apply_idle_if_stop
 from web.paths import active_paths, app_script_path
 
 
+_NO_PROC_MATCH = object()
+
+
+def _proc_is_stopped(mgr) -> bool:
+    plock = getattr(mgr, "_proc_lock", None)
+    if plock is None:
+        return getattr(mgr, "proc", None) is None
+    with plock:
+        return getattr(mgr, "proc", None) is None
+
+
 def clear_bridge_dirty_if_stopped(mgr) -> None:
     plock = getattr(mgr, "_proc_lock", None)
     if plock is None:
@@ -21,6 +32,20 @@ def clear_bridge_dirty_if_stopped(mgr) -> None:
     with plock:
         if getattr(mgr, "proc", None) is None:
             mgr._bridge_switch_dirty = False
+
+
+def finish_disengage_switch(mgr, need_switch_off: bool, turn_off_fn) -> None:
+    if not _proc_is_stopped(mgr):
+        return
+    if need_switch_off and not bool(turn_off_fn(mgr.logger, mgr)):
+        return
+    clear_bridge_dirty_if_stopped(mgr)
+
+
+def _resolve_expected_proc(mgr, launched: list):
+    if launched:
+        return launched[-1]
+    return _NO_PROC_MATCH if getattr(mgr, "_proc_lock", None) is not None else None
 
 
 def _bump_nav_starting(mgr, delta: int) -> None:
@@ -47,12 +72,22 @@ class MappingManagerMixin:
         with lock:
             _bump_nav_starting(self, delta)
 
+    def stop_proc_if_same(self, expected_proc) -> bool:
+        with self._proc_lock:
+            if expected_proc is None or self.proc is not expected_proc:
+                return False
+            proc, self.proc = self.proc, None
+        self._reset_http_conn()
+        self.logger.info("Stopping ROS 2 + Nav2 stack (entering standby)...")
+        self._terminate_proc_group(proc)
+        apply_idle_if_stopped(self, count_enabled_keepouts(self.zones_mgr))
+        return True
+
     def _stop_proc_if_current(self, expected_proc) -> None:
-        if expected_proc is not None:
-            with self._proc_lock:
-                if self.proc is not expected_proc:
-                    return
-        self.stop_stack()
+        if expected_proc is None:
+            self.stop_stack()
+            return
+        self.stop_proc_if_same(expected_proc)
 
     def _fail_ensure_started_proc(self, timeout_s: float, reason: str, keep_stack_on_fail: bool, expected_proc) -> dict:
         from web.nav2_manager_helpers import nav2_startup_error_msg
@@ -65,12 +100,13 @@ class MappingManagerMixin:
         from web.routes_map_helpers import finish_nav_ensure_started
         self._adjust_nav_starting(1)
         try:
-            ok_res, err = prepare_or_hot_nav(self, timeout_s, allow_remap=allow_remap, _lock_held=_lock_held)
+            launched = []
+            ok_res, err = prepare_or_hot_nav(self, timeout_s, allow_remap=allow_remap, _lock_held=_lock_held, launched_out=launched)
             if ok_res is not None:
                 return ok_res
             if err is not None:
                 return err
-            expected_proc = self._current_proc()
+            expected_proc = _resolve_expected_proc(self, launched)
             ready, reason = self._wait_driver_ready(timeout_s)
             if not ready:
                 return self._fail_ensure_started_proc(timeout_s, reason, keep_stack_on_fail, expected_proc)
@@ -78,13 +114,14 @@ class MappingManagerMixin:
         finally:
             self._adjust_nav_starting(-1)
 
-    def _spawn_stack_if_idle(self, launch_script: str, stack_mode: str) -> bool:
+    def _spawn_stack_if_idle(self, launch_script: str, stack_mode: str):
         from web.nav2_manager_helpers import build_launch_env
         with self._proc_lock:
             _reap_stale_proc_locked(self)
             if self.proc is not None:
-                return False
-            self.proc = subprocess.Popen(["ros2", "launch", app_script_path(launch_script)], start_new_session=True, env=build_launch_env())
+                return None
+            proc = subprocess.Popen(["ros2", "launch", app_script_path(launch_script)], start_new_session=True, env=build_launch_env())
+            self.proc = proc
             with self._state_lock:
                 self.last_activity_ts = time.monotonic()
                 self.stack_mode = stack_mode
@@ -93,7 +130,7 @@ class MappingManagerMixin:
                     self.keepout_sync_ok, self.keepout_sync_msg, self._keepout_sync_local_err = False, "Pending startup sync", False
                 self._state_cache_val = None
                 self._state_cache_ts = 0.0
-        return True
+        return proc
 
     def _idle_if_stopped(self) -> None:
         zm = getattr(self, "zones_mgr", None)
@@ -132,9 +169,9 @@ class MappingManagerMixin:
         elif not getattr(self, "_keepout_sync_local_err", False):
             set_keepout_sync_state(self, True, "Mapping Active", False)
 
-    def _handle_remap_not_ready(self, reason: str, timeout_s: float) -> dict:
+    def _handle_remap_not_ready(self, reason: str, timeout_s: float, expected_proc=None) -> dict:
         if reason == "timeout":
-            self.stop_stack()
+            self._stop_proc_if_current(expected_proc)
             return {"success": False, "message": f"Quiet remap stack timed out becoming active ({timeout_s:.0f}s)"}
         self._idle_if_stopped()
         return {"success": False, "message": "Quiet remap stack exited during startup"}
@@ -162,12 +199,12 @@ class MappingManagerMixin:
         if self.is_running():
             self.stop_stack()
         self.logger.info("Launching quiet remap stack (Nav2 + parallel slam_toolbox)...")
-        if not self._spawn_stack_if_idle("remap_launch.py", "remap"):
+        expected_proc = self._spawn_stack_if_idle("remap_launch.py", "remap")
+        if not expected_proc:
             return {"success": False, "message": "Another stack is already running"}
-        expected_proc = self._current_proc()
         ready, reason = self._wait_driver_ready(timeout_s)
         if not ready:
-            return self._handle_remap_not_ready(reason, timeout_s)
+            return self._handle_remap_not_ready(reason, timeout_s, expected_proc=expected_proc)
         return self._finish_remap_start(expected_proc=expected_proc)
 
     def _refresh_after_map_save_unlocked(self):

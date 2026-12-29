@@ -1268,8 +1268,8 @@ inline void sniff_standalone_interlocks(esphome::uart::UARTComponent *uart, cons
       if (raw_clean_motor_mask & RAW_CLEAN_BRUSH) { write_uart_line(uart, "SetMotor BrushDisable"); injected++; }
       if (raw_clean_motor_mask & RAW_CLEAN_SIDE) { write_uart_line(uart, "SetMotor SideBrushDisable"); injected++; }
       raw_clean_motor_mask = 0;
-      if (!wheels_moving) motors_active = false;
     }
+    if (!wheels_moving && raw_clean_motor_mask == 0) motors_active = false;
     if (injected > 0) {
       uint16_t tot = (uint16_t) standalone_suppress_replies + injected;
       standalone_suppress_replies = (tot > 16u) ? 16u : (uint8_t) tot;
@@ -1278,27 +1278,37 @@ inline void sniff_standalone_interlocks(esphome::uart::UARTComponent *uart, cons
   }
 }
 
-inline bool is_standalone_setmotor_ack(const std::string &payload) {
-  size_t i = 0;
-  while (i < payload.size() && (payload[i] == ' ' || payload[i] == '\t' || payload[i] == '\r' || payload[i] == '\n')) i++;
-  if (i >= payload.size() || payload[i] == '\x1A') return true;
-  return strncmp(payload.c_str() + i, "SetMotor", 8) == 0;
+inline bool is_standalone_injected_stop_ack(const std::string &payload) {
+  size_t s = 0, e = payload.size();
+  while (s < e && (payload[s] == ' ' || payload[s] == '\t' || payload[s] == '\r' || payload[s] == '\n')) s++;
+  while (e > s && (payload[e - 1] == ' ' || payload[e - 1] == '\t' || payload[e - 1] == '\r' || payload[e - 1] == '\n' || payload[e - 1] == '\x1A')) e--;
+  if (s >= e) return false;
+  for (size_t i = s; i < e; i++) {
+    if (payload[i] == '\r' || payload[i] == '\n') return false;
+  }
+  const size_t n = e - s;
+  const char *p = payload.c_str() + s;
+  if (n == 18 && memcmp(p, "SetMotor VacuumOff", 18) == 0) return true;
+  if (n == 21 && memcmp(p, "SetMotor BrushDisable", 21) == 0) return true;
+  if (n == 25 && memcmp(p, "SetMotor SideBrushDisable", 25) == 0) return true;
+  if (n == 40 && memcmp(p, "SetMotor LWheelDist 0 RWheelDist 0 Speed 0", 40) == 0) return true;
+  return n > 29 && memcmp(p, "SetMotor LWheelDist ", 20) == 0 && memcmp(p + n - 9, " Speed 20", 9) == 0;
 }
 
 inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::string &payload) {
   UartRxBodyGuard _rx_guard;
   if (client_fd < 0 || payload.empty()) return;
   if (!auto_mode && !passive_mode) {
+    sniff_standalone_interlocks(uart, payload);
     if (standalone_suppress_replies > 0) {
       if (!ms_before(esphome::millis(), standalone_suppress_until_ms)) {
         standalone_suppress_replies = 0;
         standalone_suppress_until_ms = 0;
-      } else if (is_standalone_setmotor_ack(payload)) {
+      } else if (is_standalone_injected_stop_ack(payload)) {
         standalone_suppress_replies--;
         return;
       }
     }
-    sniff_standalone_interlocks(uart, payload);
     emit_frame(payload);
     return;
   }

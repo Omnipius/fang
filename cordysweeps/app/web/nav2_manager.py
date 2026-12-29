@@ -14,7 +14,7 @@ from web.config import (
     ADDON_VERSION, DRIVER_URL, _default_status, _ha_button_for,
     _ha_press_button, _turn_bridge_switch_off, default_suction_preset, load_map_meta,
 )
-from web.mapping_mixin import MappingManagerMixin, clear_bridge_dirty_if_stopped
+from web.mapping_mixin import MappingManagerMixin, finish_disengage_switch
 from web.nav2_manager_helpers import (
     _reap_stale_proc_locked, apply_idle_if_stopped, apply_idle_mode, build_nav_goal_payload, cached_state_fresh, capture_fault_pose, checkpoint_before_fault,
     clean_outputs_exist, close_quiet, count_enabled_keepouts, current_state_snapshot,
@@ -202,12 +202,14 @@ class Nav2Manager(MappingManagerMixin):
             self.last_activity_ts, self.stack_mode, self._bridge_switch_dirty = time.monotonic(), "nav", True
             self.keepout_sync_ok, self.keepout_sync_msg, self._keepout_sync_local_err = False, "Pending startup sync", False
             self._state_cache_val, self._state_cache_ts = None, 0.0
+        return self.proc
 
     def _launch_nav_stack_locked(self):
         with self._proc_lock:
             _reap_stale_proc_locked(self)
             if self.proc is None:
                 self._spawn_nav_proc()
+            return self.proc
 
     def ensure_started(self, timeout_s: float = 45.0, allow_remap: bool = False, keep_stack_on_fail: bool = False, _lock_held: bool = False) -> dict:
         return self._run_ensure_started(timeout_s=timeout_s, allow_remap=allow_remap, keep_stack_on_fail=keep_stack_on_fail, _lock_held=_lock_held)
@@ -232,7 +234,7 @@ class Nav2Manager(MappingManagerMixin):
 
     def call_driver(self, method: str, path: str, body: dict = None, timeout: float = 15.0) -> dict:
         if not self.is_running():
-            return {"success": False, "message": "Nav2 stack is in standby; engage robot first"}
+            return {"success": False, "message": "Nav2 stack is in standby; connect bridge first"}
         self.last_activity_ts = time.monotonic()
         try:
             res = self._http_json(method, path, body=body, timeout=timeout)
@@ -272,9 +274,7 @@ class Nav2Manager(MappingManagerMixin):
         was_dirty = bool(getattr(self, "_bridge_switch_dirty", False)) or getattr(self, "stack_mode", "standby") not in ("standby", "error")
         need_switch_off = self._send_disengage_rpc() if self.is_running() else was_dirty
         self.stop_stack()
-        if need_switch_off:
-            _turn_bridge_switch_off(self.logger, self)
-        clear_bridge_dirty_if_stopped(self)
+        finish_disengage_switch(self, need_switch_off, _turn_bridge_switch_off)
         return {"success": True, "message": "Disengaged & Nav2 in standby"}
 
     def _is_dock_disconnect(self, dr: dict) -> bool:
@@ -431,7 +431,7 @@ class Nav2Manager(MappingManagerMixin):
 
     def send_nav_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None, line_start: tuple = None, via_points: list = None, mid_goal: bool = False) -> dict:
         if not self.is_running():
-            return {"success": False, "message": "Engage robot first"}
+            return {"success": False, "message": "Connect bridge first"}
         self.nav_state = "navigating"
         payload = build_nav_goal_payload(x, y, yaw, has_yaw, mid_goal, goal_id, line_start, via_points)
         return self.call_driver("POST", "/internal/navigate", payload, timeout=10.0)

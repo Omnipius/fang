@@ -47,12 +47,15 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         self.assertIn("char lbuf[96];", p20)
         self.assertIn("else if (seen_left && seen_right)", p20)
         self.assertIn("if (ext_pwr == 0) vext_v = 0.0f;", p20)
-        self.assertIn("inline bool is_standalone_setmotor_ack(", p20)
-        self.assertNotIn("is_standalone_sensor_frame", p20)
-        self.assertIn("strncmp(payload.c_str() + i, \"SetMotor\", 8) == 0", p20)
-        self.assertIn("} else if (is_standalone_setmotor_ack(payload)) {", p20)
+        self.assertIn("inline bool is_standalone_injected_stop_ack(", p20)
+        self.assertNotIn("is_standalone_setmotor_ack", p20)
+        self.assertIn("SetMotor LWheelDist 0 RWheelDist 0 Speed 0", p20)
+        self.assertIn("} else if (is_standalone_injected_stop_ack(payload)) {", p20)
+        self.assertIn("if (!wheels_moving && raw_clean_motor_mask == 0) motors_active = false;", p20)
+        self.assertLess(p20.index("sniff_standalone_interlocks(uart, payload);", p20.index("on_uart_rx_body")), p20.index("is_standalone_injected_stop_ack(payload)", p20.index("on_uart_rx_body")))
         self.assertIn("standalone_suppress_replies--;", p20)
         p40 = _read_part("40_tcp_protocol.h")
+        self.assertIn("if (!managed_mode) {\n      standalone_suppress_replies = 0;", p40)
         self.assertIn("if (managed_wheel_stop && !cliff_retr)", p40)
         self.assertIn("if (is_wheel_stop && cliff_retr)", p40)
         p50 = _read_part("50_scheduler_and_wifi.h")
@@ -220,10 +223,20 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         crashed._terminate_proc_group = lambda _p: None
         self.assertFalse(crashed.is_running())
         self.assertEqual(crashed.stack_mode, "standby")
-        with patch("web.nav2_manager._turn_bridge_switch_off") as sw_off:
+        with patch("web.nav2_manager._turn_bridge_switch_off", return_value=False) as sw_fail:
+            crashed.disengage()
+        sw_fail.assert_called_once_with(crashed.logger, crashed)
+        self.assertTrue(crashed._bridge_switch_dirty)
+        with patch("web.nav2_manager._turn_bridge_switch_off", return_value=True) as sw_off:
             crashed.disengage()
         sw_off.assert_called_once_with(crashed.logger, crashed)
         self.assertFalse(crashed._bridge_switch_dirty)
+        crashed.proc, crashed._bridge_switch_dirty = SimpleNamespace(poll=lambda: None), True
+        with patch("web.nav2_manager._turn_bridge_switch_off", return_value=True) as sw_skip:
+            from web.mapping_mixin import finish_disengage_switch
+            finish_disengage_switch(crashed, True, sw_skip)
+        sw_skip.assert_not_called()
+        self.assertTrue(crashed._bridge_switch_dirty)
         self.assertTrue(rf._floor_switch_busy(SimpleNamespace(_nav_starting_cnt=1, stack_mode="standby"), None))
         calls = iter([{"floor_id": "main", "keepout_pgm": "p", "keepout_yaml": "y"}, {"floor_id": "upper"}])
         smgr = SimpleNamespace(sync_lock=threading.Lock(), _state_lock=threading.Lock(), meta={}, zones_mgr=SimpleNamespace(compile_keepout_mask=lambda *_a, **_kw: {"enabled_keepouts": 1}), is_running=lambda: False)
@@ -231,6 +244,36 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         idle_m = SimpleNamespace(error_state=None, docking_active=False)
         self.assertEqual(rch.derive_top_state(idle_m, {"status": {}, "nav_state": "standby"}, {"state": "idle"}, eff_ext_pwr=None, eff_chg=1), "docked")
         self.assertEqual(rch.derive_top_state(idle_m, {"status": {}, "nav_state": "standby"}, {"state": "idle"}, eff_ext_pwr=0, eff_chg=1), "idle")
+
+    def test_proc_replacement_guards_vext_mqtt_and_busy_routes(self):
+        import asyncio
+        from mqtt_discovery import _add_binary_sensors
+        from web import routes_control_helpers as rch, routes_floors as rf
+        p_old, p_new = SimpleNamespace(poll=lambda: None), SimpleNamespace(poll=lambda: None)
+        mm = SimpleNamespace(_proc_lock=threading.Lock(), _state_lock=threading.Lock(), proc=p_new, keepout_sync_ok=True, keepout_sync_msg="ok", _keepout_sync_local_err=False, _state_cache_val=None, _state_cache_ts=0.0, is_running=lambda: True, stop_stack=MagicMock(), sync_keepout_mask=lambda: {"nav2_reload_ok": True, "standby": True})
+        r_rep = rmh.finish_nav_ensure_started(mm, keep_stack_on_fail=False, expected_proc=p_old)
+        self.assertIn("replaced", r_rep["message"])
+        self.assertTrue(mm.keepout_sync_ok)
+        mm.stop_stack.assert_not_called()
+        mm.sync_keepout_mask = lambda: {"nav2_reload_ok": True}
+        r_rep2 = rmh.finish_nav_ensure_started(mm, keep_stack_on_fail=False, expected_proc=p_old)
+        self.assertFalse(r_rep2["success"])
+        self.assertIn("replaced", r_rep2["message"])
+        self.assertEqual(rm._map_start_precheck_err(SimpleNamespace(_nav_starting_cnt=1, calibrator=None))["_status"], 409)
+        self.assertIn("startup", rf._activate_floor_locked(SimpleNamespace(_nav_starting_cnt=1), None, "main")[0]["error"])
+        tmgr = SimpleNamespace(_standby_gen=0, last_known_ext_pwr=0, last_known_charging=0, last_known_fuel_pct=None, last_known_raw_fuel_pct=None, _robot_target_synced=True, robot_host="10.0.0.2", robot_port=9100, bridge_switch_entity="")
+        with patch("web.mission_helpers_ops.poll_charger_via_tcp", return_value={"ExtPwrPresent": "0", "VExtV": "16.50"}):
+            sh._refresh_tcp_standby(tmgr, 300.0)
+        self.assertEqual(tmgr.last_known_ext_pwr, 1)
+        desired = {}
+        _add_binary_sensors(desired, "bot", [], {})
+        self.assertIn("charging_active", desired["homeassistant/binary_sensor/bot/docked/config"]["value_template"])
+        bmgr = SimpleNamespace(_nav_starting_cnt=1, stack_mode="standby", docking_active=False, error_state=None, last_motion_summary=None, last_preview=None, last_known_fuel_pct=90.0, last_known_ext_pwr=1, last_known_charging=0, last_known_raw_fuel_pct=90.0, standby_fuel_live=True, get_live_state=lambda force=False: {"status": {"engaged": False, "fuel_valid": False}, "scan": [], "nav_state": "standby", "keepout_sync": {"ok": True}})
+        bmiss = SimpleNamespace(get_status=lambda: {"state": "running"})
+        self.assertTrue(rch.build_state_payload(bmgr, bmiss)["nav_starting"])
+        req = SimpleNamespace(app={"_rc_ctx": {"mgr": bmgr, "mission": bmiss, "calibrator": None}})
+        self.assertEqual(asyncio.run(rch.h_engage(req)).status, 409)
+        self.assertEqual(asyncio.run(rch.h_undock(req)).status, 409)
 
 
 if __name__ == "__main__":

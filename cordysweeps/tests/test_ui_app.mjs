@@ -567,12 +567,13 @@ test('renderStatus badges, error details, and draw() overlays render all branche
     draw();
   `, sandbox);
   const badgeTexts = getEl('badges').children.map((el) => el.textContent);
-  assert.equal(badgeTexts.length, 2);
+  assert.equal(badgeTexts.length, 3);
   assert.ok(badgeTexts.includes('Fault'));
   assert.ok(badgeTexts.includes('Battery: 80% (Docked)'));
+  assert.ok(badgeTexts.includes('Keepout Unsynced'));
   assert.equal(getEl('diag_ver').textContent, 'v0.0.1-alpha.178');
   const diagTexts = getEl('diag_badges').children.map((el) => el.textContent);
-  assert.ok(diagTexts.includes('Engaged: true'));
+  assert.ok(diagTexts.includes('Bridge: Connected'));
   assert.ok(diagTexts.includes('Raw Fuel: 90%'));
   assert.ok(diagTexts.includes('Vac/Brush: 8000/1200 RPM'));
   assert.ok(diagTexts.includes('LDS: 300 (5Hz uart)'));
@@ -1784,7 +1785,7 @@ test('CalibLoadSeq stale guard, applyCalib okMsg, menu focus, pollLoadError bann
   // 2. applyCalib preserves user-facing okMsg after refreshCalib
   getEl('calib_modal').open = true;
   await sandbox.applyCalib();
-  assert.match(getEl('calib_status').innerText, /next Engage/);
+  assert.match(getEl('calib_status').innerText, /next bridge connect/);
   // 3. runMenuAction closes menu before withBusy disables button
   const menuEl = getEl('menu_mapping');
   let sumFocused = false;
@@ -4207,4 +4208,31 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   vm.runInContext('st = { stack_mode: "mapping", nav_state: "mapping", mission: { state: "idle" }, status: { engaged: true } };', sandbox);
   sandbox.syncButtonStates();
   assert.equal(getEl('btn_save_map').disabled, false);
+  // Stale non-live status.ext_pwr/charging_active ignored when !isLiveStatus(s)
+  vm.runInContext('st = { stack_mode: "ready", nav_state: "idle", last_known_ext_pwr: 0, last_known_charging: 0, keepout_sync: { ok: false, message: "Corrupt zones" }, mission: { state: "idle" }, status: { engaged: false, passive_mapping: false, ext_pwr: 1, charging_active: true } };', sandbox);
+  assert.equal(sandbox.isRobotDocked(vm.runInContext('st.status', sandbox)), false);
+  assert.equal(sandbox.isRobotCharging(vm.runInContext('st.status', sandbox)), false);
+  sandbox.renderHeaderBadges(vm.runInContext('st.status', sandbox), null);
+  assert.equal(getEl('badges').children.some((c) => c.textContent === 'Keepout Unsynced'), true);
+  // nav_starting locks floor/robot controls & btn_engage; active/docking locks btn_engage & btn_undock
+  vm.runInContext('st = { stack_mode: "nav", nav_state: "standby", nav_starting: true, mission: { state: "idle" }, status: { engaged: false, ext_pwr: 1 } };', sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_engage').disabled, true);
+  assert.equal(getEl('floor_select').disabled, true);
+  assert.equal(getEl('robot_select').disabled, true);
+  vm.runInContext('st = { stack_mode: "nav", nav_state: "navigating", nav_starting: false, mission: { state: "running" }, status: { engaged: true, ext_pwr: 1 } };', sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_undock').disabled, true);
+  vm.runInContext('st.status.engaged = false; st.docking_active = true;', sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_engage').disabled, true);
+  // btn_save_map and btn_stop_map mutually lock via busyIds
+  vm.runInContext('st = { stack_mode: "mapping", nav_state: "mapping", mission: { state: "idle" }, status: { engaged: true } }; busyIds.add("btn_save_map");', sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_stop_map').disabled, true);
+  assert.equal(getEl('btn_stop_clean').disabled, true);
+  vm.runInContext('busyIds.delete("btn_save_map"); busyIds.add("btn_stop_map");', sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_save_map').disabled, true);
+  vm.runInContext('busyIds.delete("btn_stop_map");', sandbox);
 });
