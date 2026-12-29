@@ -4494,7 +4494,7 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
     if (url === 'api/calibration/auto_start') return Promise.resolve({ ok: true, json: async () => ({ success: true, status: { active: true, message: 'Auto-cal running' } }) });
     return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
   });
-  acCtx.getEl('dlg_calib').open = true;
+  acCtx.getEl('calib_modal').open = true;
   const staleP = acCtx.sandbox.refreshCalib();
   await acCtx.sandbox.startAutoCalAll();
   resolveStaleCal({ ok: true, json: async () => ({ success: true, active: false, status: 'Ready' }) });
@@ -4502,19 +4502,50 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.equal(vm.runInContext('activeCalibFlag', acCtx.sandbox), true);
   assert.equal(vm.runInContext('autoCalActive', acCtx.sandbox), true);
   assert.equal(acCtx.getEl('btn_calib_cancel').hidden, false);
+  assert.ok(acCtx.timers.length > 0);
   let resolveStaleErr;
   const aeCtx = loadAppSandbox((url) => {
     if (url === 'api/calibration') return new Promise((r) => { resolveStaleErr = r; });
     if (url === 'api/calibration/auto_start') return Promise.resolve({ ok: true, json: async () => ({ success: false, error: 'Robot on dock' }) });
     return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
   });
-  aeCtx.getEl('dlg_calib').open = true;
+  aeCtx.getEl('calib_modal').open = true;
   const staleErrP = aeCtx.sandbox.refreshCalib();
   await aeCtx.sandbox.startAutoCalAll();
   resolveStaleErr({ ok: true, json: async () => ({ success: true, active: false, status: 'Ready' }) });
   await staleErrP;
   assert.equal(aeCtx.getEl('calib_status').innerText, 'Robot on dock');
   assert.equal(vm.runInContext('calibPreserveErr', aeCtx.sandbox), true);
+  // Duplicate startAutoCalAll / saveManualCalib calls while in flight do not bump sequence counters
+  let resolveAutoDup;
+  const dupCtx = loadAppSandbox((url) => {
+    if (url === 'api/calibration/auto_start') return new Promise((r) => { resolveAutoDup = r; });
+    return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
+  });
+  dupCtx.getEl('calib_modal').open = true;
+  const firstAutoP = dupCtx.sandbox.startAutoCalAll();
+  const actSeqMid = vm.runInContext('calibActionSeq', dupCtx.sandbox);
+  const loadSeqMid = vm.runInContext('calibLoadSeq', dupCtx.sandbox);
+  await dupCtx.sandbox.startAutoCalAll();
+  assert.equal(vm.runInContext('calibActionSeq', dupCtx.sandbox), actSeqMid);
+  assert.equal(vm.runInContext('calibLoadSeq', dupCtx.sandbox), loadSeqMid);
+  resolveAutoDup({ ok: true, json: async () => ({ success: true, status: { active: true, message: 'Auto running' } }) });
+  await firstAutoP;
+  assert.equal(vm.runInContext('autoCalActive', dupCtx.sandbox), true);
+  assert.ok(dupCtx.timers.length > 0);
+  let resolveManDup;
+  const manDupCtx = loadAppSandbox((url) => {
+    if (url === 'api/calibration/manual') return new Promise((r) => { resolveManDup = r; });
+    return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
+  });
+  manDupCtx.getEl('calib_modal').open = true;
+  manDupCtx.sandbox.readManualCalibPayload = () => ({ payload: { chassis_shape: 'round', d_half_w: 0.17 } });
+  const firstManP = manDupCtx.sandbox.saveManualCalib();
+  const manSeqMid = vm.runInContext('calibLoadSeq', manDupCtx.sandbox);
+  await manDupCtx.sandbox.saveManualCalib();
+  assert.equal(vm.runInContext('calibLoadSeq', manDupCtx.sandbox), manSeqMid);
+  resolveManDup({ ok: true, json: async () => ({ success: true, status: { active: false } }) });
+  await firstManP;
   // Step measurement apply button reflects guided steps rather than auto-calibration
   const htmlSrc = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'index.html'), 'utf8');
   assert.match(htmlSrc, /id="btn_calib_apply"[^>]*>Save Step Measurements<\/button>/);

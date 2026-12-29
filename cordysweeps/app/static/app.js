@@ -3807,6 +3807,7 @@ function finishCalibModalOp(startEpoch, btn, hadFocus) {
   }
 }
 async function runCalibModalOp(btnId, fn) {
+  if (calibActionBlocked(btnId, false)) return;
   const btn = document.getElementById(btnId);
   const hadFocus = !!btn && document.activeElement === btn;
   const startEpoch = calibModalEpoch;
@@ -3862,6 +3863,7 @@ async function finishCalibSaveRes(res, okMsg, failMsg, myEp, mySeq, reloadRobots
   if (!calibModalVisible()) showToast(okMsg);
 }
 async function saveManualCalib() {
+  if (calibActionBlocked('btn_cal_save_manual', false)) return;
   const parsed = readManualCalibPayload();
   if (parsed.error) { calibPreserveErr = true; setCalibStatusText(parsed.error, true); return; }
   const myEp = calibModalEpoch, mySeq = ++calibLoadSeq;
@@ -3875,9 +3877,10 @@ async function confirmLoadCalibPreset(model) {
   return showUiDialog('Load Model Defaults', `Load defaults for "${model}"? This will overwrite calibrated kinematics and reset per-robot tuning.`, { mode: 'confirm' });
 }
 function canProceedAfterCalibConfirm(myEp) {
-  return myEp === calibModalEpoch && calibModalVisible() && !isCalibBlocked(!!st.status?.engaged);
+  return myEp === calibModalEpoch && calibModalVisible() && !isCalibBlocked(!!st.status?.engaged) && !calibActionBlocked('btn_cal_load_preset', false);
 }
 async function loadCalibModelPreset() {
+  if (calibActionBlocked('btn_cal_load_preset', false)) return;
   const model = document.getElementById('cal_model_select')?.value || 'neato_d3_d7';
   const myEp = calibModalEpoch;
   if (!(await confirmLoadCalibPreset(model)) || !canProceedAfterCalibConfirm(myEp)) return;
@@ -3910,6 +3913,7 @@ function applyAutoCalRes(res) {
   scheduleCalibPoll(true);
 }
 async function startAutoCalAll() {
+  if (calibActionBlocked('btn_cal_auto_all', false)) return;
   const myEp = calibModalEpoch, myActSeq = ++calibActionSeq;
   ++calibLoadSeq;
   await runCalibModalOp('btn_cal_auto_all', async () => {

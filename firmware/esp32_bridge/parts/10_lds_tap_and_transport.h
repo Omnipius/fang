@@ -1041,6 +1041,18 @@ inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char
   v_cmd = 0.0f;
   w_cmd = 0.0f;
   rear_clear_until_ms = 0;
+  rear_clear_recovery_cmd.clear();
+  auto_digital_polled = false;
+  auto_power_polled = false;
+  wheel_drops = false;
+  raw_wheel_drop = false;
+  wheel_drop_streak = 0;
+  wheel_drop_start_ms = 0;
+  wheel_drop_clear_ms = 0;
+  ext_pwr = 0;
+  vext_v = 0.0f;
+  analog_seen = false;
+  last_chg_ms = 0;
   clear_aux();
   int prev_ws = (int) wait_state;
   wait_state = WAIT_NONE;

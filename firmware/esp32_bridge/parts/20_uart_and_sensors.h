@@ -669,11 +669,14 @@ inline void parse_passive_digital_sensors(esphome::uart::UARTComponent *uart, co
   }
   bool both_drops_seen = (seen_left_drop && seen_right_drop);
   if (left_drop || right_drop) {
+    bool had_clean = (raw_clean_motor_mask != 0) || desired_vac_pct > 0 ||
+                     desired_brush_rpm > 0 || desired_side_brush_pct > 0;
     raw_wheel_drop = true;
     wheel_drops = true;
     if (both_drops_seen) auto_digital_polled = true;
     if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) stop_wheels_only(uart);
     clear_activating_aux();
+    if (had_clean) disable_clean_motors_queue();
   } else if (both_drops_seen) {
     auto_digital_polled = true;
     raw_wheel_drop = false;
@@ -1422,6 +1425,12 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
       last_lds_ms = 0;
       last_lds_attempt_ms = 0;
       last_analog_ms = 0;
+      last_chg_ms = 0;
+      auto_digital_polled = false;
+      auto_power_polled = false;
+      analog_seen = false;
+      rear_clear_until_ms = 0;
+      rear_clear_recovery_cmd.clear();
       clean_motor_rearm_ms = 0;
       last_motion_ms = esphome::millis();
       last_telem_ms = last_motion_ms;

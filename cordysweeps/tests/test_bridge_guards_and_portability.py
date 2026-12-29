@@ -358,6 +358,22 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         self.assertIn("if (auto_digital_polled && auto_power_polled &&", fw50)
         self.assertIn("if (aux_free_slots() >= 1) {", fw50)
         self.assertEqual(fw50.count("if (aux_free_slots() >= 2) {"), 2)
+        # Passive wheel drop stops clean motors; obstacle cooldown rate-limits only frame emit; interlocks stop running motors
+        self.assertIn("if (had_clean) disable_clean_motors_queue();", fw20)
+        with open(os.path.join(fw_p, "35_motion_control.h"), encoding="utf-8") as f:
+            fw35 = f.read()
+        self.assertEqual(fw35.count("ctrl_mode = MODE_IDLE;\n                immediate_stop = true;\n                if (obstacle_cooldown_ms == 0 || (now_ms - obstacle_cooldown_ms > 2000)) {"), 2)
+        with open(os.path.join(fw_p, "40_tcp_protocol.h"), encoding="utf-8") as f:
+            fw40 = f.read()
+        self.assertIn('if (was_on) stop_clean_motor(uart, RAW_CLEAN_VAC, "Vacuum", "SetMotor VacuumOff");', fw40)
+        self.assertIn('if (was_on) stop_clean_motor(uart, RAW_CLEAN_BRUSH, "Brush", "SetMotor BrushDisable", "SideBrush");', fw40)
+        self.assertIn('if (was_on) stop_clean_motor(uart, RAW_CLEAN_SIDE, "SideBrush", "SetMotor SideBrushDisable");', fw40)
+        self.assertIn("auto_digital_polled = false;\n  auto_power_polled = false;", fw10)
+        self.assertIn("last_chg_ms = 0;\n      auto_digital_polled = false;\n      auto_power_polled = false;", fw20)
+        # Blocked Tier-2 motor restore clears host motor state flags
+        t2_blk = SimpleNamespace(vacuum_on=True, brush_on=True, side_brush_on=True, _tier2_restore_blocked=lambda: True)
+        EspTransportMixin._restore_tier2_motors(t2_blk, True, True, True)
+        self.assertEqual((t2_blk.vacuum_on, t2_blk.brush_on, t2_blk.side_brush_on), (False, False, False))
 
 
 if __name__ == "__main__":

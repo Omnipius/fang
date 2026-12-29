@@ -447,7 +447,7 @@ class EspTransportMixin:
         return (not getattr(self, "_tier2_sensors_verified", True)) or int(getattr(self, "ext_pwr", 0) or 0) == 1 or bool(getattr(self, "wheel_drops", False))
 
     def _restore_tier2_motors(self, saved_vac: bool, saved_brush: bool, saved_side_brush: bool = False):
-        if self._tier2_restore_blocked(): return
+        if self._tier2_restore_blocked(): self.vacuum_on = self.brush_on = self.side_brush_on = False; return
         if saved_vac: self._restore_tier2_vac()
         if saved_brush: self._restore_tier2_brush()
         self._restore_tier2_side_brush(saved_side_brush)

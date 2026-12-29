@@ -291,11 +291,13 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 horizon_s = 0.45f;
               } else if (fabsf(herr) > 2.2f && eval_arc_clearance(0.0f, -w_t, d_half_w, 0.50f) >= 0.025f) {
                 w_t = -w_t;
-              } else if (obstacle_cooldown_ms == 0 || (now_ms - obstacle_cooldown_ms > 2000)) {
-                obstacle_cooldown_ms = now_ms;
+              } else {
                 ctrl_mode = MODE_IDLE;
                 immediate_stop = true;
-                emit_frame("#E OBSTACLE\x1A");
+                if (obstacle_cooldown_ms == 0 || (now_ms - obstacle_cooldown_ms > 2000)) {
+                  obstacle_cooldown_ms = now_ms;
+                  emit_frame("#E OBSTACLE\x1A");
+                }
               }
             }
           }
@@ -562,12 +564,13 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 v_t = v_try;
                 w_t = best_w;
               } else if (eff_front <= front_stop &&
-                         !(side_graze_until_ms > 0 && ms_before(now_ms, side_graze_until_ms) && lds_front_m > (t_front + 0.025f)) &&
-                         (obstacle_cooldown_ms == 0 || (now_ms - obstacle_cooldown_ms > 2000))) {
-                obstacle_cooldown_ms = now_ms;
+                         !(side_graze_until_ms > 0 && ms_before(now_ms, side_graze_until_ms) && lds_front_m > (t_front + 0.025f))) {
                 ctrl_mode = MODE_IDLE;
                 immediate_stop = true;
-                emit_frame("#E OBSTACLE\x1A");
+                if (obstacle_cooldown_ms == 0 || (now_ms - obstacle_cooldown_ms > 2000)) {
+                  obstacle_cooldown_ms = now_ms;
+                  emit_frame("#E OBSTACLE\x1A");
+                }
               }
             }
           } else {

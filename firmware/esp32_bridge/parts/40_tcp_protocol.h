@@ -517,8 +517,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       desired_vac_pct = 0;
       stop_clean_motor(uart, RAW_CLEAN_VAC, "Vacuum", "SetMotor VacuumOff");
     } else if (wheel_drops || raw_wheel_drop || is_docked_power()) {
+      bool was_on = (raw_clean_motor_mask & RAW_CLEAN_VAC) || desired_vac_pct > 0;
       desired_vac_pct = 0;
       vac_rearm_cnt = 0;
+      if (was_on) stop_clean_motor(uart, RAW_CLEAN_VAC, "Vacuum", "SetMotor VacuumOff");
       emit_frame("#E MOTOR_INTERLOCK vac\x1A");
     } else {
       if (reject_if_cliff_hold()) return;
@@ -550,8 +552,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       desired_brush_rpm = 0;
       stop_clean_motor(uart, RAW_CLEAN_BRUSH, "Brush", "SetMotor BrushDisable", "SideBrush");
     } else if (wheel_drops || raw_wheel_drop || is_docked_power()) {
+      bool was_on = (raw_clean_motor_mask & RAW_CLEAN_BRUSH) || desired_brush_rpm > 0;
       desired_brush_rpm = 0;
       brush_rearm_cnt = 0;
+      if (was_on) stop_clean_motor(uart, RAW_CLEAN_BRUSH, "Brush", "SetMotor BrushDisable", "SideBrush");
       emit_frame("#E MOTOR_INTERLOCK brush\x1A");
     } else {
       if (reject_if_cliff_hold()) return;
@@ -586,8 +590,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       desired_side_brush_pct = 0;
       stop_clean_motor(uart, RAW_CLEAN_SIDE, "SideBrush", "SetMotor SideBrushDisable");
     } else if (wheel_drops || raw_wheel_drop || is_docked_power()) {
+      bool was_on = (raw_clean_motor_mask & RAW_CLEAN_SIDE) || desired_side_brush_pct > 0 || side_brush_needs_disable();
       desired_side_brush_pct = 0;
       side_brush_rearm_cnt = 0;
+      if (was_on) stop_clean_motor(uart, RAW_CLEAN_SIDE, "SideBrush", "SetMotor SideBrushDisable");
       emit_frame("#E MOTOR_INTERLOCK side_brush\x1A");
       return;
     } else {
