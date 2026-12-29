@@ -2399,11 +2399,15 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
           bool lds_fresh = (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_age_lim));
           bool live_rear_tight = lds_fresh && !lds_rear_retract_clear(0.10f);
           bool rear_tight = !lds_fresh || live_rear_tight || bumper_rear_tight_latched;
+          bool fwd_motion = (v_cmd > 0.01f) ||
+                            (ctrl_mode == MODE_VEL && vel_target_v > 0.01f) ||
+                            (ctrl_mode == MODE_MOVE && move_dir > 0.0f);
+          bool no_retract = rear_tight || ((bmask & 48) != 0) || !fwd_motion;
           if (bumper_cooldown_ms == 0 || (now_ms - bumper_cooldown_ms > 450)) {
             bumper_cooldown_ms = now_ms;
             if (lds_fresh) bumper_rear_tight_latched = live_rear_tight;
             // Immediate dead stop + rear-checked switch relief; keep live tap scan warm.
-            if (rear_tight) {
+            if (no_retract) {
               brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0);
             } else {
               brake_and_retract(uart, -6, -6, 40);
@@ -2415,7 +2419,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
             }
             emit_bumper_event(bmask);
           } else if (!(retract_hold_until_ms != 0 && ms_before(now_ms, retract_hold_until_ms)) && (wheels_moving || v_cmd > 0.01f || fabsf(w_cmd) > 0.05f)) {
-            if (rear_tight) {
+            if (no_retract) {
               brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0);
             } else {
               brake_and_retract(uart, -2, -2, 35);
@@ -3333,7 +3337,8 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
       if (state_changed || last_telem_emit_ms == 0 || (now_rx - last_telem_emit_ms >= 85)) {
         emit_telemetry();
       }
-      if (!wheel_drops && !raw_wheel_drop && (last_bump_mask == 0 || is_bumper_escape_mode(last_bump_mask))) {
+      if (auto_digital_polled && !wheel_drops && !raw_wheel_drop &&
+          (last_bump_mask == 0 || is_bumper_escape_mode(last_bump_mask))) {
         pending_motor_update = true;
       }
     }
@@ -3641,6 +3646,10 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
   bool soft_stop = false;
   bool immediate_stop = false;
 
+  if (!auto_digital_polled) {
+    if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) stop_wheels_only(uart);
+    return;
+  }
   if (wheel_drops) {
     ctrl_mode = MODE_IDLE;
   } else if ((raw_wheel_drop || wheel_drop_start_ms != 0) && rear_clear_until_ms == 0) {
@@ -5372,7 +5381,8 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     if (wait_state != WAIT_NONE) return;
   }
 
-  if (!wheel_drops && !raw_wheel_drop && !is_docked_power() && (now_ms - clean_motor_rearm_ms >= 500)) {
+  if (auto_digital_polled && auto_power_polled &&
+      !wheel_drops && !raw_wheel_drop && !is_docked_power() && (now_ms - clean_motor_rearm_ms >= 500)) {
     if (desired_vac_pct > 0 && vac_rpm >= vac_rearm_rpm) vac_rearm_cnt = 0;
     if (desired_brush_rpm > 0 && brush_rpm >= brush_rearm_rpm) brush_rearm_cnt = 0;
     bool ma_normal = side_brush_ma_seen && side_brush_ma > 10 && side_brush_ma < SIDE_BRUSH_STALL_MA;
@@ -5384,8 +5394,8 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     if (cap_side_brush && desired_side_brush_pct > 0 && !side_brush_stalled) side_brush_rearm_cnt = 0;
 
     if (desired_vac_pct > 0 && vac_rpm < vac_rearm_rpm) {
-      clean_motor_rearm_ms = now_ms;
       if (vac_rearm_cnt >= CLEAN_MOTOR_MAX_REARMS) {
+        clean_motor_rearm_ms = now_ms;
         desired_vac_pct = 0;
         vac_rearm_cnt = 0;
         raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_VAC;
@@ -5393,15 +5403,18 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
         emit_frame("#E VAC_STALLED\x1A");
         return;
       }
-      vac_rearm_cnt++;
-      char vcmd[48];
-      snprintf(vcmd, sizeof(vcmd), "SetMotor VacuumOn VacuumSpeed %d", desired_vac_pct);
-      queue_aux(vcmd);
-      return;
+      if (aux_free_slots() >= 1) {
+        clean_motor_rearm_ms = now_ms;
+        vac_rearm_cnt++;
+        char vcmd[48];
+        snprintf(vcmd, sizeof(vcmd), "SetMotor VacuumOn VacuumSpeed %d", desired_vac_pct);
+        queue_aux(vcmd);
+        return;
+      }
     }
     if (desired_brush_rpm > 0 && brush_rpm < brush_rearm_rpm) {
-      clean_motor_rearm_ms = now_ms;
       if (brush_rearm_cnt >= CLEAN_MOTOR_MAX_REARMS) {
+        clean_motor_rearm_ms = now_ms;
         desired_brush_rpm = 0;
         brush_rearm_cnt = 0;
         raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;
@@ -5409,16 +5422,19 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
         emit_frame("#E BRUSH_STALLED\x1A");
         return;
       }
-      brush_rearm_cnt++;
-      char bcmd[48];
-      snprintf(bcmd, sizeof(bcmd), "SetMotor Brush RPM %d", desired_brush_rpm);
-      queue_aux("SetMotor BrushEnable");
-      queue_aux(bcmd);
-      return;
+      if (aux_free_slots() >= 2) {
+        clean_motor_rearm_ms = now_ms;
+        brush_rearm_cnt++;
+        char bcmd[48];
+        snprintf(bcmd, sizeof(bcmd), "SetMotor Brush RPM %d", desired_brush_rpm);
+        queue_aux("SetMotor BrushEnable");
+        queue_aux(bcmd);
+        return;
+      }
     }
     if (cap_side_brush && desired_side_brush_pct > 0 && side_brush_stalled) {
-      clean_motor_rearm_ms = now_ms;
       if (side_brush_rearm_cnt >= CLEAN_MOTOR_MAX_REARMS) {
+        clean_motor_rearm_ms = now_ms;
         desired_side_brush_pct = 0;
         side_brush_rearm_cnt = 0;
         raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_SIDE;
@@ -5426,12 +5442,15 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
         emit_frame("#E SIDE_BRUSH_STALLED\x1A");
         return;
       }
-      side_brush_rearm_cnt++;
-      char scmd[48];
-      snprintf(scmd, sizeof(scmd), "SetMotor SideBrushPower %d", desired_side_brush_pct);
-      queue_aux("SetMotor SideBrushEnable");
-      queue_aux(scmd);
-      return;
+      if (aux_free_slots() >= 2) {
+        clean_motor_rearm_ms = now_ms;
+        side_brush_rearm_cnt++;
+        char scmd[48];
+        snprintf(scmd, sizeof(scmd), "SetMotor SideBrushPower %d", desired_side_brush_pct);
+        queue_aux("SetMotor SideBrushEnable");
+        queue_aux(scmd);
+        return;
+      }
     }
   }
 

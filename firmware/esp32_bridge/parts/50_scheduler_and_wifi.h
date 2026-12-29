@@ -208,7 +208,8 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     if (wait_state != WAIT_NONE) return;
   }
 
-  if (!wheel_drops && !raw_wheel_drop && !is_docked_power() && (now_ms - clean_motor_rearm_ms >= 500)) {
+  if (auto_digital_polled && auto_power_polled &&
+      !wheel_drops && !raw_wheel_drop && !is_docked_power() && (now_ms - clean_motor_rearm_ms >= 500)) {
     if (desired_vac_pct > 0 && vac_rpm >= vac_rearm_rpm) vac_rearm_cnt = 0;
     if (desired_brush_rpm > 0 && brush_rpm >= brush_rearm_rpm) brush_rearm_cnt = 0;
     bool ma_normal = side_brush_ma_seen && side_brush_ma > 10 && side_brush_ma < SIDE_BRUSH_STALL_MA;
@@ -220,8 +221,8 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     if (cap_side_brush && desired_side_brush_pct > 0 && !side_brush_stalled) side_brush_rearm_cnt = 0;
 
     if (desired_vac_pct > 0 && vac_rpm < vac_rearm_rpm) {
-      clean_motor_rearm_ms = now_ms;
       if (vac_rearm_cnt >= CLEAN_MOTOR_MAX_REARMS) {
+        clean_motor_rearm_ms = now_ms;
         desired_vac_pct = 0;
         vac_rearm_cnt = 0;
         raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_VAC;
@@ -229,15 +230,18 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
         emit_frame("#E VAC_STALLED\x1A");
         return;
       }
-      vac_rearm_cnt++;
-      char vcmd[48];
-      snprintf(vcmd, sizeof(vcmd), "SetMotor VacuumOn VacuumSpeed %d", desired_vac_pct);
-      queue_aux(vcmd);
-      return;
+      if (aux_free_slots() >= 1) {
+        clean_motor_rearm_ms = now_ms;
+        vac_rearm_cnt++;
+        char vcmd[48];
+        snprintf(vcmd, sizeof(vcmd), "SetMotor VacuumOn VacuumSpeed %d", desired_vac_pct);
+        queue_aux(vcmd);
+        return;
+      }
     }
     if (desired_brush_rpm > 0 && brush_rpm < brush_rearm_rpm) {
-      clean_motor_rearm_ms = now_ms;
       if (brush_rearm_cnt >= CLEAN_MOTOR_MAX_REARMS) {
+        clean_motor_rearm_ms = now_ms;
         desired_brush_rpm = 0;
         brush_rearm_cnt = 0;
         raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;
@@ -245,16 +249,19 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
         emit_frame("#E BRUSH_STALLED\x1A");
         return;
       }
-      brush_rearm_cnt++;
-      char bcmd[48];
-      snprintf(bcmd, sizeof(bcmd), "SetMotor Brush RPM %d", desired_brush_rpm);
-      queue_aux("SetMotor BrushEnable");
-      queue_aux(bcmd);
-      return;
+      if (aux_free_slots() >= 2) {
+        clean_motor_rearm_ms = now_ms;
+        brush_rearm_cnt++;
+        char bcmd[48];
+        snprintf(bcmd, sizeof(bcmd), "SetMotor Brush RPM %d", desired_brush_rpm);
+        queue_aux("SetMotor BrushEnable");
+        queue_aux(bcmd);
+        return;
+      }
     }
     if (cap_side_brush && desired_side_brush_pct > 0 && side_brush_stalled) {
-      clean_motor_rearm_ms = now_ms;
       if (side_brush_rearm_cnt >= CLEAN_MOTOR_MAX_REARMS) {
+        clean_motor_rearm_ms = now_ms;
         desired_side_brush_pct = 0;
         side_brush_rearm_cnt = 0;
         raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_SIDE;
@@ -262,12 +269,15 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
         emit_frame("#E SIDE_BRUSH_STALLED\x1A");
         return;
       }
-      side_brush_rearm_cnt++;
-      char scmd[48];
-      snprintf(scmd, sizeof(scmd), "SetMotor SideBrushPower %d", desired_side_brush_pct);
-      queue_aux("SetMotor SideBrushEnable");
-      queue_aux(scmd);
-      return;
+      if (aux_free_slots() >= 2) {
+        clean_motor_rearm_ms = now_ms;
+        side_brush_rearm_cnt++;
+        char scmd[48];
+        snprintf(scmd, sizeof(scmd), "SetMotor SideBrushPower %d", desired_side_brush_pct);
+        queue_aux("SetMotor SideBrushEnable");
+        queue_aux(scmd);
+        return;
+      }
     }
   }
 

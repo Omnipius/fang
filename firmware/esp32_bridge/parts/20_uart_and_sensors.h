@@ -514,11 +514,15 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
           bool lds_fresh = (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_age_lim));
           bool live_rear_tight = lds_fresh && !lds_rear_retract_clear(0.10f);
           bool rear_tight = !lds_fresh || live_rear_tight || bumper_rear_tight_latched;
+          bool fwd_motion = (v_cmd > 0.01f) ||
+                            (ctrl_mode == MODE_VEL && vel_target_v > 0.01f) ||
+                            (ctrl_mode == MODE_MOVE && move_dir > 0.0f);
+          bool no_retract = rear_tight || ((bmask & 48) != 0) || !fwd_motion;
           if (bumper_cooldown_ms == 0 || (now_ms - bumper_cooldown_ms > 450)) {
             bumper_cooldown_ms = now_ms;
             if (lds_fresh) bumper_rear_tight_latched = live_rear_tight;
             // Immediate dead stop + rear-checked switch relief; keep live tap scan warm.
-            if (rear_tight) {
+            if (no_retract) {
               brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0);
             } else {
               brake_and_retract(uart, -6, -6, 40);
@@ -530,7 +534,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
             }
             emit_bumper_event(bmask);
           } else if (!(retract_hold_until_ms != 0 && ms_before(now_ms, retract_hold_until_ms)) && (wheels_moving || v_cmd > 0.01f || fabsf(w_cmd) > 0.05f)) {
-            if (rear_tight) {
+            if (no_retract) {
               brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0);
             } else {
               brake_and_retract(uart, -2, -2, 35);
@@ -1448,7 +1452,8 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
       if (state_changed || last_telem_emit_ms == 0 || (now_rx - last_telem_emit_ms >= 85)) {
         emit_telemetry();
       }
-      if (!wheel_drops && !raw_wheel_drop && (last_bump_mask == 0 || is_bumper_escape_mode(last_bump_mask))) {
+      if (auto_digital_polled && !wheel_drops && !raw_wheel_drop &&
+          (last_bump_mask == 0 || is_bumper_escape_mode(last_bump_mask))) {
         pending_motor_update = true;
       }
     }

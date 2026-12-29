@@ -349,6 +349,15 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         rect_same = normalize_kin_updates({"chassis_shape": "rect"}, {"d_half_w": 0.18})
         self.assertEqual((rect_same["blind_sectors_deg"], rect_same["lds_lat_offset_m"]), ([], 0.0))
         self.assertEqual(normalize_kin_updates({"chassis_shape": "round", "blind_sectors_deg": [[170, 190]]}, {"blind_sectors_deg": "bad"})["blind_sectors_deg"], [[170, 190]])
+        # Autonomous wheel gate, turret/non-forward bumper dead-stop, and polled/slot-checked clean-motor rearm
+        self.assertIn("auto_digital_polled && !wheel_drops && !raw_wheel_drop", fw20)
+        self.assertIn("bool no_retract = rear_tight || ((bmask & 48) != 0) || !fwd_motion;", fw20)
+        self.assertEqual(fw20.count("if (no_retract) {"), 2)
+        with open(os.path.join(fw_p, "35_motion_control.h"), encoding="utf-8") as f:
+            self.assertIn("if (!auto_digital_polled) {", f.read())
+        self.assertIn("if (auto_digital_polled && auto_power_polled &&", fw50)
+        self.assertIn("if (aux_free_slots() >= 1) {", fw50)
+        self.assertEqual(fw50.count("if (aux_free_slots() >= 2) {"), 2)
 
 
 if __name__ == "__main__":

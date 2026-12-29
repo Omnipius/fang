@@ -3911,9 +3911,10 @@ function applyAutoCalRes(res) {
 }
 async function startAutoCalAll() {
   const myEp = calibModalEpoch, myActSeq = ++calibActionSeq;
+  ++calibLoadSeq;
   await runCalibModalOp('btn_cal_auto_all', async () => {
     const res = await callApi('api/calibration/auto_start', {}, 'POST', { silentToast: true });
-    if (myEp === calibModalEpoch && myActSeq === calibActionSeq) { applyAutoCalRes(res); return; }
+    if (myEp === calibModalEpoch && myActSeq === calibActionSeq) { ++calibLoadSeq; applyAutoCalRes(res); return; }
     if (isAutoCalResErr(res, res?.status?.active === true)) showToast(autoCalResMsg(res, true));
   });
 }
