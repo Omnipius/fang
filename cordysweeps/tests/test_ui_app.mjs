@@ -4617,4 +4617,48 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   poCtx.sandbox.finishAutoCalStatus({ active: false, message: 'Done' });
   await new Promise((r) => setImmediate(r));
   assert.ok(statePolls >= 1);
+  // Concurrent tuning commit preserves model_defaults/tuning_schema and respects tuningLoaded on GET failure
+  let resolveOpenGet, resolveFailOp;
+  const tcCtx = loadAppSandbox((url, opt) => {
+    if (url.endsWith('/tuning') && opt?.method === 'PATCH') return new Promise((r) => { resolveFailOp = r; });
+    if (url.endsWith('/tuning')) return new Promise((r) => { resolveOpenGet = r; });
+    if (url === 'api/robots') return Promise.resolve({ ok: true, json: async () => ({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d3_d7', tuning: { max_linear_vel: 0.18 } }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }) });
+    return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
+  });
+  const opBase = tcCtx.sandbox.openTuningModal();
+  await new Promise((r) => setImmediate(r));
+  resolveOpenGet({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.18 }, model_defaults: { max_linear_vel: 0.2 } }) });
+  await opBase;
+  vm.runInContext('recordTuningCommit("bot_a", { max_linear_vel: 0.27 }, "Tuning saved.")', tcCtx.sandbox);
+  const opFail = tcCtx.sandbox.openTuningModal();
+  await new Promise((r) => setImmediate(r));
+  const lateOpenNull = resolveOpenGet;
+  vm.runInContext('tuningWriteSeq++; lastTuningCommit = { rid: "bot_a", tuning: { max_linear_vel: 0.29 }, msg: "Tuning saved.", writeSeq: tuningWriteSeq };', tcCtx.sandbox);
+  lateOpenNull({ ok: false, status: 500, json: async () => ({ success: false }) });
+  await opFail;
+  assert.equal(vm.runInContext('tuningLoaded', tcCtx.sandbox), false);
+  assert.notEqual(tcCtx.getEl('tuning_status').innerText, 'Tuning saved.');
+  // Concurrent commit with valid GET payload preserves model_defaults & tuning_schema
+  const opGood = tcCtx.sandbox.openTuningModal();
+  await new Promise((r) => setImmediate(r));
+  const lateGood = resolveOpenGet;
+  vm.runInContext('tuningWriteSeq++; lastTuningCommit = { rid: "bot_a", tuning: { max_linear_vel: 0.31 }, msg: "Tuning saved.", writeSeq: tuningWriteSeq };', tcCtx.sandbox);
+  lateGood({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.18 }, model_defaults: { max_linear_vel: 0.22 }, tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', type: 'float', min: 0.05, max: 0.5, default: 0.22 }] }) });
+  await opGood;
+  assert.equal(vm.runInContext('tuningModelDefaults.max_linear_vel', tcCtx.sandbox), 0.22);
+  assert.equal(tcCtx.getEl('tuning_status').innerText, 'Tuning saved.');
+  // Failed tuning op after reopen does not replay an older commit
+  tcCtx.getEl('tn_max_linear_vel').value = '0.35';
+  const failSaveP = tcCtx.sandbox.saveTuningModal();
+  tcCtx.sandbox.closeTuningModal();
+  const reop2 = tcCtx.sandbox.openTuningModal();
+  await new Promise((r) => setImmediate(r));
+  resolveOpenGet({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.18 }, model_defaults: { max_linear_vel: 0.2 } }) });
+  await reop2;
+  tcCtx.getEl('tuning_status').innerText = 'Fresh open';
+  resolveFailOp({ ok: true, json: async () => ({ success: false, message: 'boom' }) });
+  await failSaveP;
+  assert.equal(tcCtx.getEl('tuning_status').innerText, 'Fresh open');
+  tcCtx.sandbox.clearTuningCommitForRobot('bot_a');
+  assert.equal(vm.runInContext('lastTuningCommit', tcCtx.sandbox), null);
 });

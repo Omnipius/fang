@@ -150,7 +150,8 @@ def _ha_standby_active(sw: str, ov: bool) -> bool:
 
 
 def _is_ros2_cmd_vel_backend() -> bool:
-    return os.environ.get("NEATO_ROBOT_BACKEND", "esp32_bridge").strip().lower() == "ros2_cmd_vel"
+    from robot_tuning_env import active_robot_backend
+    return active_robot_backend() == "ros2_cmd_vel"
 
 
 def _default_tcp_standby(sw: str) -> bool:

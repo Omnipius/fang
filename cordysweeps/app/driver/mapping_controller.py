@@ -19,7 +19,7 @@ from driver.mapping_lifecycle_helpers import (
     checkpoint_targets,
     checkpoint_yaml_text,
     connect_bridge_tcp,
-    dispatch_mapping_mode,
+    dispatch_mapping_mode, dry_run_mapping_status,
     has_bumper_overhang, map_yaml_text, maybe_clear_fresh_map_artifacts,
     mirror_checkpoint_ha,
     open_and_ping_mapping,
@@ -243,8 +243,7 @@ class MappingControllerMixin:
         return {"success": True}
 
     def _dry_run_mapping_status(self) -> dict:
-        slam_ok = bool(self.is_slam_active())
-        return {"success": slam_ok, "slam_active": slam_ok, "message": "Mapping stack active (dry run)" if slam_ok else "slam_toolbox not active yet"}
+        return dry_run_mapping_status(self)
 
     def start_mapping(self, mode: str = "stock_clean", dry_run: bool = False, auto_save: bool = True, auto_calibrate: bool = False) -> dict:
         if dry_run:

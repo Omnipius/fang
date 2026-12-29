@@ -83,7 +83,7 @@ Ensure Nav2/cleaning is idle, open the Ingress UI, and run **Calibrate** (4-step
 | `lds_max_range_m` | `5.05` | Maximum valid LIDAR range (m) |
 | `terrain_tilt_thresh_deg` | `3.5` | Minimum sustained tilt (deg) before terrain hazard recovery triggers |
 | `cliff_sensor_mm` | `80.0` | Drop-sensor threshold (mm) triggering brake/retract and cliff exclusion |
-| `robot_backend` | `esp32_bridge` | Transport backend: `esp32_bridge` (standalone TCP:9100 bridge), `ros2_cmd_vel` (generic ROS 2 `/cmd_vel`), or legacy `fang_esp32` alias |
+| `robot_backend` | `esp32_bridge` | Default transport backend: `esp32_bridge` (standalone TCP:9100 bridge), `ros2_cmd_vel` (generic ROS 2 `/cmd_vel`), or legacy `fang_esp32` alias. Each robot profile may also set its own `robot_backend` (auto-selected as `ros2_cmd_vel` for `neato_d8_d10`). |
 | `chassis_shape` | `d_shape` | Footprint shape: `d_shape`, `round`, or `rect` |
 | `chassis_radius_m` | `0.168` | Outer chassis radius (m) when `chassis_shape` is `round` |
 | `brush_offset_x_m` | `0.105` | Forward offset (m) of main brush bar from `base_link` (`0.0` for center brush) |

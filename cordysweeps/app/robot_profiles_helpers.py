@@ -187,11 +187,13 @@ def _str_or(d: dict, key: str, default: str = "") -> str:
 
 
 def _base_robot_env(robot: dict) -> dict:
+    from robot_tuning_env import normalize_robot_backend
     return {
         "NEATO_ROBOT_NAME": _str_or(robot, "name", "CordySweeps"),
         "NEATO_HOST": _str_or(robot, "host", "neato-vacuum.local"),
         "NEATO_PORT": str(safe_robot_port(robot.get("port"), 9100)),
         "NEATO_BRIDGE_SWITCH": _str_or(robot, "bridge_switch_entity", ""),
+        "NEATO_ROBOT_BACKEND": normalize_robot_backend(robot.get("robot_backend"), robot.get("model", "")),
         "NEATO_CHASSIS_SHAPE": normalize_chassis_shape(robot.get("kinematics") or {}),
     }
 
@@ -437,12 +439,16 @@ def safe_robot_port(raw, default: int = 9100) -> int:
     return p if 1 <= p <= 65535 else default
 
 
+_ROBOT_VAL_NORMALIZERS = {
+    "port": lambda v: safe_robot_port(v, -1),
+    "robot_backend": lambda v: __import__("robot_tuning_env").normalize_robot_backend(v),
+    "model": lambda v: str(v or "").strip().lower(),
+}
+
+
 def _norm_robot_val(key: str, val):
-    if key == "port":
-        return safe_robot_port(val, -1)
-    if key == "model":
-        return str(val or "").strip().lower()
-    return str(val or "").strip()
+    fn = _ROBOT_VAL_NORMALIZERS.get(key)
+    return fn(val) if fn is not None else str(val or "").strip()
 
 
 def _field_changed(existing: dict, body: dict, k: str) -> bool:
@@ -477,7 +483,7 @@ def robot_target_changes(existing: dict, body: dict) -> tuple:
     """Return (any_target_or_model_changed, model_changed) comparing values to existing."""
     if not isinstance(existing, dict) or not isinstance(body, dict):
         return False, False
-    changed = any(_field_changed(existing, body, k) for k in ("host", "port", "bridge_switch_entity", "model"))
+    changed = any(_field_changed(existing, body, k) for k in ("host", "port", "bridge_switch_entity", "model", "robot_backend"))
     return changed, _field_changed(existing, body, "model")
 
 

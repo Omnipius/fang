@@ -283,6 +283,8 @@ def _auto_cal_busy_msg(mgr, mission, calibrator) -> str:
     if getattr(calibrator, "active", False) is True: return "Stop active calibration step before starting auto-calibration"
     return _auto_cal_job_busy_msg(mgr, mission)
 def _do_auto_cal_start_locked(mgr, mission, calibrator) -> dict:
+    from web.standby_helpers import _is_ros2_cmd_vel_backend
+    if _is_ros2_cmd_vel_backend(): return {"success": False, "message": "Auto-calibration is not supported on ros2_cmd_vel backend; use manual calibration values.", "_status": 409}
     busy = _auto_cal_busy_msg(mgr, mission, calibrator)
     if busy: return {"success": False, "message": busy, "_status": 409}
     err = _ensure_started_for_cal(mgr) or _ensure_engaged_for_cal(mgr)

@@ -65,6 +65,12 @@ def env_tuning_overrides(environ=None) -> dict:
     return out
 
 
+_ENV_ROUND_KIN = {
+    "wall_sensor": "none", "chassis_radius_m": 0.1750,
+    "d_front_x": 0.1750, "d_half_w": 0.1750, "d_rear_r": 0.1750, "corner_r": 0.0,
+    "wheel_base_m": 0.2350, "laser_x_offset": 0.0, "laser_y_offset": 0.0,
+    "lds_lat_offset_m": 0.0, "brush_width_m": 0.170, "brush_offset_x_m": 0.020,
+}
 _ENV_RECT_KIN = {
     "d_front_x": 0.1650, "d_half_w": 0.1650, "d_rear_r": 0.1650, "corner_r": 0.025,
     "wheel_base_m": 0.2500, "laser_x_offset": -0.0600, "laser_y_offset": 0.0,
@@ -76,14 +82,82 @@ def apply_env_shape_defaults(out: dict, raw_shape: str) -> None:
     """Apply shape-matched geometry and sensor defaults for env-configured round or rect robots."""
     if raw_shape not in ("round", "rect", "square", "rectangle"):
         return
-    if raw_shape == "round":
-        out["lds_lat_offset_m"] = 0.0
-        out["blind_sectors_deg"] = []
-        out["laser_x_offset"] = 0.0
-        out["laser_y_offset"] = 0.0
-        return
-    out.update(_ENV_RECT_KIN)
+    out.update(_ENV_ROUND_KIN if raw_shape == "round" else _ENV_RECT_KIN)
     out["blind_sectors_deg"] = []
+
+
+_VALID_ROBOT_BACKENDS = frozenset(("esp32_bridge", "ros2_cmd_vel"))
+
+
+def _canon_backend_token(raw) -> str:
+    if not isinstance(raw, str):
+        return ""
+    tok = raw.strip().lower()
+    if tok == "fang_esp32":
+        return "esp32_bridge"
+    return tok if tok in _VALID_ROBOT_BACKENDS else ""
+
+
+def _env_robot_backend(environ=None) -> str:
+    env = os.environ if environ is None else environ
+    return _canon_backend_token(env.get("NEATO_ROBOT_BACKEND")) or "esp32_bridge"
+
+
+def normalize_robot_backend(raw=None, model: str = "", environ=None) -> str:
+    """Normalize a robot transport backend token, honoring model and env fallbacks."""
+    tok = _canon_backend_token(raw)
+    if tok:
+        return tok
+    if str(model or "").strip().lower() == "neato_d8_d10":
+        return "ros2_cmd_vel"
+    return _env_robot_backend(environ)
+
+
+def _is_blank_backend(raw) -> bool:
+    return raw is None or (isinstance(raw, str) and not raw.strip())
+
+
+def validate_robot_backend(raw) -> str:
+    """Validate an explicit robot_backend value for API creation or updates."""
+    if _is_blank_backend(raw):
+        return normalize_robot_backend(None)
+    if not isinstance(raw, str):
+        raise ValueError("robot_backend must be 'esp32_bridge' or 'ros2_cmd_vel'")
+    tok = _canon_backend_token(raw)
+    if not tok:
+        raise ValueError(f"Unknown robot_backend '{raw.strip()}'")
+    return tok
+
+
+def resolve_create_robot_backend(payload: dict, model: str) -> str:
+    """Resolve robot_backend for create_robot from explicit payload or model/env default."""
+    raw = payload.get("robot_backend")
+    if "robot_backend" in payload and raw not in (None, ""):
+        return validate_robot_backend(raw)
+    return normalize_robot_backend(None, model)
+
+
+def sync_backend_on_model_change(r: dict, prev_model: str, new_model: str, payload: dict) -> None:
+    """Auto-align robot_backend when switching to/from neato_d8_d10 unless explicitly set."""
+    if "robot_backend" in payload and payload.get("robot_backend") not in (None, ""):
+        return
+    if new_model == "neato_d8_d10":
+        r["robot_backend"] = "ros2_cmd_vel"
+    elif prev_model == "neato_d8_d10":
+        r["robot_backend"] = normalize_robot_backend(None, new_model)
+
+
+def active_robot_backend(data_dir: str = None, environ=None) -> str:
+    """Return the effective transport backend for the active robot profile or env fallback."""
+    from robot_profiles_helpers import has_robots_file
+    if has_robots_file(data_dir):
+        try:
+            from robot_profiles import get_active_robot
+            r = get_active_robot(data_dir)
+            return normalize_robot_backend(r.get("robot_backend"), r.get("model", ""), environ=environ)
+        except Exception:
+            pass
+    return normalize_robot_backend(None, "", environ=environ)
 
 
 def env_stop_dist_mm(environ=None):

@@ -32,8 +32,19 @@ inline bool drain_aux_if_safe(esphome::uart::UARTComponent *uart, uint32_t now_m
       wait_sent_ms = now_ms;
       return true;
     }
+    bool expired_drop_recovery =
+        (strcmp(tag, "wheels") == 0 && !rear_clear_recovery_cmd.empty() &&
+         peek_cmd == rear_clear_recovery_cmd &&
+         (rear_clear_until_ms == 0 || !ms_before(now_ms, rear_clear_until_ms)));
+    if (expired_drop_recovery) {
+      cmd = aux_queue[aux_head];
+      aux_head = (aux_head + 1) % AUX_CAP;
+      clear_interlocked_cmd_state(cmd);
+      return true;
+    }
     if (rear_clear_until_ms == 0 || !ms_before(now_ms, rear_clear_until_ms)) {
       rear_clear_recovery_cmd.clear();
+      analog_refresh_pending = false;
     }
     bool bump_blocks_recovery =
         (last_bump_mask != 0 && (drop_clear_is_fwd || (last_bump_mask & 48) != 0));
@@ -43,7 +54,7 @@ inline bool drain_aux_if_safe(esphome::uart::UARTComponent *uart, uint32_t now_m
          rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms) &&
          !wheel_drops && !is_docked_power() && !cliff_hold_active(now_ms) &&
          !bump_blocks_recovery);
-    if (is_single_drop_recovery && drop_clear_is_fwd && cap_analog && last_analog_ms == 0) {
+    if (is_single_drop_recovery && drop_clear_is_fwd && cap_analog && (analog_refresh_pending || last_analog_ms == 0)) {
       return false;
     }
     if (wheel_drops || is_docked_power() || (raw_wheel_drop && !is_single_drop_recovery)) {
@@ -153,7 +164,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
         last_lds_attempt_ms = now_ms;
         fast_cycles_since_lds = 0;
       } else if (wait_state == WAIT_ANALOG) {
-        last_analog_ms = now_ms;
+        last_analog_ms = analog_refresh_pending ? 0 : now_ms;
         fast_cycles_since_analog = 0;
       } else if (wait_state == WAIT_ACCEL) {
         last_accel_ms = now_ms;

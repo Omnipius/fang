@@ -753,6 +753,7 @@ inline void clear_interlocked_cmd_state(const std::string &cmd) {
   if (aux_has_wheel_activate(cmd)) {
     rear_clear_until_ms = 0;
     rear_clear_recovery_cmd.clear();
+    analog_refresh_pending = false;
     if (!aux_queue_has_wheel_activate() && ctrl_mode == MODE_IDLE) {
       clear_wheels_after_stop();
     }
@@ -878,6 +879,7 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   raw_clean_motor_mask = 0;
   clear_aux();
   rear_clear_until_ms = 0;
+  analog_refresh_pending = false;
   side_graze_until_ms = 0;
   retract_hold_until_ms = 0;
   cliff_retract_hold_until_ms = 0;
@@ -1055,6 +1057,7 @@ inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char
   w_cmd = 0.0f;
   rear_clear_until_ms = 0;
   rear_clear_recovery_cmd.clear();
+  analog_refresh_pending = false;
   auto_digital_polled = false;
   auto_power_polled = false;
   wheel_drops = false;
@@ -1158,6 +1161,7 @@ inline void reset_auto_state() {
   last_chg_ms = 0;
   last_analog_ms = 0;
   analog_seen = false;
+  analog_refresh_pending = false;
   wheel_drops = false;
   raw_wheel_drop = false;
   wheel_drop_streak = 0;

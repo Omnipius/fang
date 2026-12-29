@@ -531,12 +531,15 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       if (was_on) stop_clean_motor(uart, RAW_CLEAN_VAC, "Vacuum", "SetMotor VacuumOff");
       emit_frame("#E MOTOR_INTERLOCK vac\x1A");
     } else {
-      if (reject_if_cliff_hold()) return;
+      if (reject_if_cliff_hold()) { emit_frame("#E MOTOR_INTERLOCK vac\x1A"); return; }
       if (pct > 100) pct = 100;
       char cmd[48];
       snprintf(cmd, sizeof(cmd), "SetMotor VacuumOn VacuumSpeed %d", pct);
       if (auto_mode || passive_mode) {
-        if (aux_free_slots() < 1) { emit_frame("#E AUX_FULL\x1A"); return; }
+        if (aux_free_slots() < 1) {
+          if (!((raw_clean_motor_mask & RAW_CLEAN_VAC) || desired_vac_pct > 0)) emit_frame("#E MOTOR_INTERLOCK vac\x1A");
+          emit_frame("#E AUX_FULL\x1A"); return;
+        }
         queue_aux(cmd);
         raw_clean_motor_mask |= RAW_CLEAN_VAC;
       } else if (uart) {
@@ -566,13 +569,16 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       if (was_on) stop_clean_motor(uart, RAW_CLEAN_BRUSH, "Brush", "SetMotor BrushDisable", "SideBrush");
       emit_frame("#E MOTOR_INTERLOCK brush\x1A");
     } else {
-      if (reject_if_cliff_hold()) return;
+      if (reject_if_cliff_hold()) { emit_frame("#E MOTOR_INTERLOCK brush\x1A"); return; }
       if (rpm < 100) rpm = 100;
       if (rpm > 3000) rpm = 3000;
       char cmd[48];
       snprintf(cmd, sizeof(cmd), "SetMotor Brush RPM %d", rpm);
       if (auto_mode || passive_mode) {
-        if (aux_free_slots() < 2) { emit_frame("#E AUX_FULL\x1A"); return; }
+        if (aux_free_slots() < 2) {
+          if (!((raw_clean_motor_mask & RAW_CLEAN_BRUSH) || desired_brush_rpm > 0)) emit_frame("#E MOTOR_INTERLOCK brush\x1A");
+          emit_frame("#E AUX_FULL\x1A"); return;
+        }
         queue_aux("SetMotor BrushEnable");
         queue_aux(cmd);
         raw_clean_motor_mask |= RAW_CLEAN_BRUSH;
@@ -605,7 +611,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       emit_frame("#E MOTOR_INTERLOCK side_brush\x1A");
       return;
     } else {
-      if (reject_if_cliff_hold()) return;
+      if (reject_if_cliff_hold()) { emit_frame("#E MOTOR_INTERLOCK side_brush\x1A"); return; }
       if (!cap_side_brush) {
         emit_frame("#E CAP_DISABLED side_brush\x1A");
         return;
@@ -614,7 +620,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       char cmd[48];
       snprintf(cmd, sizeof(cmd), "SetMotor SideBrushPower %d", pct);
       if (auto_mode || passive_mode) {
-        if (aux_free_slots() < 2) { emit_frame("#E AUX_FULL\x1A"); return; }
+        if (aux_free_slots() < 2) {
+          if (!((raw_clean_motor_mask & RAW_CLEAN_SIDE) || desired_side_brush_pct > 0)) emit_frame("#E MOTOR_INTERLOCK side_brush\x1A");
+          emit_frame("#E AUX_FULL\x1A"); return;
+        }
         queue_aux("SetMotor SideBrushEnable");
         queue_aux(cmd);
         raw_clean_motor_mask |= RAW_CLEAN_SIDE;

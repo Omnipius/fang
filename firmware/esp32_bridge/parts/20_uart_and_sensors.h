@@ -379,6 +379,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
           wheel_drop_settle_tries++;
           rear_clear_cooldown_ms = now_ms;
           last_analog_ms = 0;
+          analog_refresh_pending = cap_analog;
           wheel_drop_streak = 0;
           wheel_drops = false;
           ctrl_mode = MODE_IDLE;
@@ -527,8 +528,9 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
           bool fwd_motion = (v_cmd > 0.01f) ||
                             (ctrl_mode == MODE_VEL && vel_target_v > 0.01f) ||
                             (ctrl_mode == MODE_MOVE && move_dir > 0.0f);
-          bool no_retract = rear_tight || ((bmask & 48) != 0) || !fwd_motion;
-          if (bumper_cooldown_ms == 0 || (now_ms - bumper_cooldown_ms > 450)) {
+          bool turret_bump = (bmask & 48) != 0;
+          bool no_retract = rear_tight || turret_bump || !fwd_motion;
+          if (turret_bump || bumper_cooldown_ms == 0 || (now_ms - bumper_cooldown_ms > 450)) {
             bumper_cooldown_ms = now_ms;
             if (lds_fresh) bumper_rear_tight_latched = live_rear_tight;
             // Immediate dead stop + rear-checked switch relief; keep live tap scan warm.
@@ -802,6 +804,7 @@ inline void parse_accel(const std::string &payload) {
 }
 
 inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::string &payload) {
+  analog_refresh_pending = false;
   uint32_t now_ms = esphome::millis();
   bool cliff_tripped = false;
   const char *p = payload.c_str();
@@ -1404,6 +1407,7 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
     }
     if (wait_state == WAIT_ANALOG) {
       cap_analog = false;
+      analog_refresh_pending = false;
       cap_wall_sensor = false;
       wait_state = WAIT_NONE;
       uart_bad_resp_streak = 0;
@@ -1444,6 +1448,7 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
       last_lds_ms = 0;
       last_lds_attempt_ms = 0;
       last_analog_ms = 0;
+      analog_refresh_pending = false;
       last_chg_ms = 0;
       auto_digital_polled = false;
       auto_power_polled = false;
@@ -1524,6 +1529,7 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
        wait_state == WAIT_SENSORS || wait_state == WAIT_ANALOG ||
        wait_state == WAIT_ACCEL)) {
     uart_bad_resp_streak++;
+    if (wait_state == WAIT_ANALOG && analog_refresh_pending) last_analog_ms = 0;
     ESP_LOGW(TAG, "Unexpected UART reply for wait=%d (streak=%d): %.60s",
              (int) wait_state, uart_bad_resp_streak, payload.c_str());
     if (uart_bad_resp_streak >= 3) {

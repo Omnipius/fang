@@ -207,9 +207,17 @@ class MappingManagerMixin:
         self._idle_if_stopped()
         return {"success": False, "message": "Mapping stack exited during startup"}
 
-    def start_mapping(self, mode: str = "stock_clean", dry_run: bool = False, timeout_s: float = 35.0, auto_save: bool = True, auto_calibrate: bool = False) -> dict:
+    def _mapping_start_blocked(self):
+        from web.standby_helpers import _is_ros2_cmd_vel_backend
+        if _is_ros2_cmd_vel_backend():
+            return {"success": False, "message": "Mapping is not supported on ros2_cmd_vel backend"}
         if self.is_running():
             self.stop_stack()
+        return None
+
+    def start_mapping(self, mode: str = "stock_clean", dry_run: bool = False, timeout_s: float = 35.0, auto_save: bool = True, auto_calibrate: bool = False) -> dict:
+        if (blocked := self._mapping_start_blocked()) is not None:
+            return blocked
         self.logger.info(f"Launching slam_toolbox mapping stack (mode={mode}, dry_run={dry_run}, auto_cal={auto_calibrate})...")
         if not self._spawn_stack_if_idle("mapping_launch.py", "mapping"):
             return {"success": False, "message": "Another stack is already running"}

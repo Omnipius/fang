@@ -121,7 +121,26 @@ if [ -f "${NEATO_DATA_DIR}/options.json" ]; then
     export NEATO_BRIDGE_SWITCH="$(jq -r '.bridge_switch_entity // ""' "${OPTIONS_FILE}")"
     export NEATO_ROBOT_NAME="$(jq -r '.robot_name // "CordySweeps"' "${OPTIONS_FILE}")"
     export NEATO_MQTT_PREFIX="$(jq -r '.mqtt_prefix // "neato_nav2"' "${OPTIONS_FILE}")"
-    export NEATO_WHEEL_BASE="$(jq -r '.wheel_base_m // 0.255' "${OPTIONS_FILE}")"
+    export NEATO_CHASSIS_SHAPE="$(jq -r '.chassis_shape // "d_shape"' "${OPTIONS_FILE}")"
+    _CS_NORM="$(printf '%s' "${NEATO_CHASSIS_SHAPE}" | tr '[:upper:]' '[:lower:]' | xargs)"
+    if [ -z "${_CS_NORM}" ] || [ "${_CS_NORM}" = "d_shape" ]; then
+        export NEATO_WHEEL_BASE="$(jq -r '.wheel_base_m // 0.255' "${OPTIONS_FILE}")"
+        export NEATO_CHASSIS_RADIUS_M="$(jq -r '.chassis_radius_m // 0.168' "${OPTIONS_FILE}")"
+        export NEATO_BRUSH_OFFSET_X_M="$(jq -r '.brush_offset_x_m // 0.105' "${OPTIONS_FILE}")"
+        export NEATO_BRUSH_WIDTH_M="$(jq -r '.brush_width_m // 0.28' "${OPTIONS_FILE}")"
+        export NEATO_WALL_SENSOR="$(jq -r '.wall_sensor // "right"' "${OPTIONS_FILE}")"
+    else
+        _V="$(jq -r 'if .wheel_base_m != null and (.wheel_base_m | tonumber) != 0.255 then .wheel_base_m else empty end' "${OPTIONS_FILE}")"
+        [ -n "${_V}" ] && export NEATO_WHEEL_BASE="${_V}"
+        _V="$(jq -r 'if .chassis_radius_m != null and (.chassis_radius_m | tonumber) != 0.168 then .chassis_radius_m else empty end' "${OPTIONS_FILE}")"
+        [ -n "${_V}" ] && export NEATO_CHASSIS_RADIUS_M="${_V}"
+        _V="$(jq -r 'if .brush_offset_x_m != null and (.brush_offset_x_m | tonumber) != 0.105 then .brush_offset_x_m else empty end' "${OPTIONS_FILE}")"
+        [ -n "${_V}" ] && export NEATO_BRUSH_OFFSET_X_M="${_V}"
+        _V="$(jq -r 'if .brush_width_m != null and (.brush_width_m | tonumber) != 0.28 then .brush_width_m else empty end' "${OPTIONS_FILE}")"
+        [ -n "${_V}" ] && export NEATO_BRUSH_WIDTH_M="${_V}"
+        _V="$(jq -r 'if .wall_sensor != null and (.wall_sensor | tostring | ascii_downcase) != "right" then .wall_sensor else empty end' "${OPTIONS_FILE}")"
+        [ -n "${_V}" ] && export NEATO_WALL_SENSOR="${_V}"
+    fi
     export NEATO_MAX_LIN="$(jq -r '.max_linear_vel // 0.20' "${OPTIONS_FILE}")"
     export NEATO_MAX_ANG="$(jq -r '.max_angular_vel // 0.75' "${OPTIONS_FILE}")"
     export NEATO_DOCK_WALL_TARGET_M="$(jq -r '.dock_wall_target_m // 0.0' "${OPTIONS_FILE}")"
@@ -146,11 +165,6 @@ if [ -f "${NEATO_DATA_DIR}/options.json" ]; then
     if [ -z "${NEATO_BRIDGE_SWITCH}" ] && [ "${_RB_NORM}" != "ros2_cmd_vel" ]; then
         export NEATO_STANDBY_TCP_POLL="${NEATO_STANDBY_TCP_POLL:-1}"
     fi
-    export NEATO_CHASSIS_SHAPE="$(jq -r '.chassis_shape // "d_shape"' "${OPTIONS_FILE}")"
-    export NEATO_CHASSIS_RADIUS_M="$(jq -r '.chassis_radius_m // 0.168' "${OPTIONS_FILE}")"
-    export NEATO_BRUSH_OFFSET_X_M="$(jq -r '.brush_offset_x_m // 0.105' "${OPTIONS_FILE}")"
-    export NEATO_BRUSH_WIDTH_M="$(jq -r '.brush_width_m // 0.28' "${OPTIONS_FILE}")"
-    export NEATO_WALL_SENSOR="$(jq -r '.wall_sensor // "right"' "${OPTIONS_FILE}")"
     export NEATO_TIMEZONE="$(jq -r '.timezone // "UTC"' "${OPTIONS_FILE}")"
     fi
 fi

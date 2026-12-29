@@ -345,7 +345,7 @@ class SafetyAndPersistenceContractTests(unittest.TestCase):
         self.assertIn("!is_docked_power()", sched)
         self.assertIn("reject_if_cliff_hold()", tcp)
         self.assertIn('#E CLIFF_HOLD', tcp)
-        self.assertGreaterEqual(tcp.count("if (reject_if_cliff_hold()) return;"), 9)
+        self.assertGreaterEqual(tcp.count("if (reject_if_cliff_hold())"), 9)
         self.assertIn("if (activates && reject_if_cliff_hold())", tcp)
         self.assertLess(tcp.index("raw_clean_motor_mask &= (uint8_t) ~final_off_mask;"), tcp.index("if (activates && reject_if_cliff_hold())"))
         self.assertIn("if (!cliff_hold_active(esphome::millis())) cliff_retract_hold_until_ms = 0;", lds)

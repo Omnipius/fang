@@ -351,7 +351,7 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         self.assertEqual(normalize_kin_updates({"chassis_shape": "round", "blind_sectors_deg": [[170, 190]]}, {"blind_sectors_deg": "bad"})["blind_sectors_deg"], [[170, 190]])
         # Autonomous wheel gate, turret/non-forward bumper dead-stop, and polled/slot-checked clean-motor rearm
         self.assertIn("auto_digital_polled && !wheel_drops && !raw_wheel_drop", fw20)
-        self.assertIn("bool no_retract = rear_tight || ((bmask & 48) != 0) || !fwd_motion;", fw20)
+        self.assertIn("bool turret_bump = (bmask & 48) != 0;\n          bool no_retract = rear_tight || turret_bump || !fwd_motion;", fw20)
         self.assertEqual(fw20.count("if (no_retract) {"), 2)
         with open(os.path.join(fw_p, "35_motion_control.h"), encoding="utf-8") as f:
             self.assertIn("if (!auto_digital_polled || (!auto_power_polled && ctrl_mode != MODE_MOVE)) {", f.read())
@@ -381,7 +381,17 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         self.assertIn("bmask == side_graze_last_mask", fw20)
         self.assertGreaterEqual(fw10.count("side_graze_until_ms = 0;"), 3)
         self.assertGreaterEqual(fw40.count("side_graze_until_ms = 0;"), 7)
-        self.assertIn("if (is_single_drop_recovery && drop_clear_is_fwd && cap_analog && last_analog_ms == 0) {", fw50)
+        self.assertIn("if (is_single_drop_recovery && drop_clear_is_fwd && cap_analog && (analog_refresh_pending || last_analog_ms == 0)) {", fw50)
+        with open(os.path.join(fw_p, "00_header_and_types.h"), encoding="utf-8") as f:
+            self.assertIn("inline bool analog_refresh_pending = false;", f.read())
+        self.assertIn("analog_refresh_pending = cap_analog;", fw20)
+        self.assertIn("if (wait_state == WAIT_ANALOG && analog_refresh_pending) last_analog_ms = 0;", fw20)
+        self.assertIn("last_analog_ms = analog_refresh_pending ? 0 : now_ms;", fw50)
+        self.assertIn("bool expired_drop_recovery =", fw50)
+        self.assertIn("if (turret_bump || bumper_cooldown_ms == 0 || (now_ms - bumper_cooldown_ms > 450)) {", fw20)
+        self.assertIn('if (reject_if_cliff_hold()) { emit_frame("#E MOTOR_INTERLOCK vac\\x1A"); return; }', fw40)
+        self.assertIn('if (reject_if_cliff_hold()) { emit_frame("#E MOTOR_INTERLOCK brush\\x1A"); return; }', fw40)
+        self.assertIn('if (reject_if_cliff_hold()) { emit_frame("#E MOTOR_INTERLOCK side_brush\\x1A"); return; }', fw40)
         self.assertIn("note_standalone_injected_stop(1);", fw10)
         self.assertIn("note_standalone_injected_stop(1);", fw40)
         self.assertIn("} else if (wait_state == WAIT_CHARGER && !auto_power_polled) {\n        last_chg_ms = 0;", fw50)

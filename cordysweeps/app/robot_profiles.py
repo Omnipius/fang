@@ -18,6 +18,7 @@ from robot_profiles_helpers import (
     require_model_id, save_kin_for_dir, validate_default_floor,
     validate_robot_host, validate_robot_name, validate_robot_port,
 )
+from robot_tuning_env import normalize_robot_backend, resolve_create_robot_backend, sync_backend_on_model_change, validate_robot_backend
 from web.paths import get_active_floor_id, get_data_dir
 
 _ROBOTS_LOCK = threading.Lock()
@@ -162,7 +163,7 @@ def _default_robot_from_env(data_dir: str = None) -> dict:
     kin = load_kin_for_dir(load_kinematics, data_dir)
     model = _model_from_shape(kin)
     return {
-        "id": "default", "name": name, "model": model, "host": host, "port": _safe_port(os.environ.get("NEATO_PORT"), 9100),
+        "id": "default", "name": name, "model": model, "robot_backend": normalize_robot_backend(None, model), "host": host, "port": _safe_port(os.environ.get("NEATO_PORT"), 9100),
         "bridge_switch_entity": os.environ.get("NEATO_BRIDGE_SWITCH", "").strip(), "default_floor": get_active_floor_id(data_dir),
         "kinematics": kin, "tuning": normalize_tuning(__import__("robot_tuning_env").env_tuning_overrides(), model), "updated_at": _utc_now(),
     }
@@ -214,7 +215,7 @@ def _load_or_seed_locked(data_dir: str = None) -> tuple[str, dict]:
 
 
 def _normalized_robot_snap(r: dict) -> dict:
-    snap = copy.deepcopy(r)
+    snap = copy.deepcopy(r); snap["robot_backend"] = normalize_robot_backend(snap.get("robot_backend"), snap.get("model", ""))
     snap["tuning"] = normalize_tuning(snap.get("tuning"), snap.get("model", "neato_d3_d7"))
     return snap
 
@@ -283,7 +284,7 @@ def create_robot(payload: dict, data_dir: str = None) -> dict:
         p, data = _load_or_seed_locked(data_dir)
         taken = {r.get("id") for r in data["robots"] if isinstance(r, dict)}
         entry = {
-            "id": _unique_id(_slugify(name), taken), "name": name, "model": model,
+            "id": _unique_id(_slugify(name), taken), "name": name, "model": model, "robot_backend": resolve_create_robot_backend(payload, model),
             "host": host, "port": port, "bridge_switch_entity": sw,
             "default_floor": default_floor,
             "kinematics": preset["kinematics"], "tuning": preset["tuning"], "updated_at": _utc_now(),
@@ -293,13 +294,7 @@ def create_robot(payload: dict, data_dir: str = None) -> dict:
         return _normalized_robot_snap(entry)
 
 
-_META_SETTERS = {
-    "name": _validate_name,
-    "model": _require_model_id,
-    "host": _validate_host,
-    "port": _validate_port,
-    "bridge_switch_entity": lambda v: str(v or "").strip()[:120],
-}
+_META_SETTERS = {"name": _validate_name, "model": _require_model_id, "robot_backend": validate_robot_backend, "host": _validate_host, "port": _validate_port, "bridge_switch_entity": lambda v: str(v or "").strip()[:120]}
 
 
 def _apply_floor_meta_update(r: dict, payload: dict, data_dir: str = None) -> None:
@@ -324,8 +319,8 @@ def _sync_model_preset_on_change(r: dict, prev_model: str, payload: dict) -> boo
     if new_model == prev_model or new_model == "custom" or payload.get("sync_preset") is False:
         return False
     preset = get_model_preset(new_model)
-    r["kinematics"] = preset["kinematics"]
-    r["tuning"] = preset["tuning"]
+    r["kinematics"], r["tuning"] = preset["kinematics"], preset["tuning"]
+    sync_backend_on_model_change(r, prev_model, new_model, payload)
     return True
 
 

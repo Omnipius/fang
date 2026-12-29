@@ -280,9 +280,9 @@ class KinematicsCalibrator:
 
     @staticmethod
     def _resolve_stop_dist(bridge_gen: int, stop_dist_mm) -> int:
-        if stop_dist_mm is not None:
-            return max(0, int(stop_dist_mm))
-        return 0 if int(bridge_gen) == 2 else 1
+        if int(bridge_gen) == 2:
+            return 0
+        return max(0, int(stop_dist_mm)) if stop_dist_mm is not None else 1
     @classmethod
     def _close_raw_cmds(cls, with_lds: bool, with_motors: bool, bridge_gen: int = 3, stop_dist_mm=None) -> list:
         stop_d = cls._resolve_stop_dist(bridge_gen, stop_dist_mm)

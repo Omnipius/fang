@@ -3847,6 +3847,7 @@ function finalizeCalibSaveView(res, okMsg, reloadRobots, robotsOk, editSnap) {
   renderFreshCalibSave(res, okMsg, reloadRobots, editSnap);
 }
 async function applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots, editSnap = null) {
+  if (reloadRobots) clearTuningCommitForRobot(currentRobotObj()?.id || '');
   const ok = reloadRobots ? await loadRobots() : true;
   if (isCalibModalFresh(myEp, mySeq)) finalizeCalibSaveView(res, okMsg, reloadRobots, ok, editSnap);
   refreshMetaWithNotice();
@@ -4015,6 +4016,7 @@ async function finishSwitchRobotOk(res, robotId) {
   defaultFloorReqSeq++;
   defaultFloorInFlight = false;
   closeOpenRobotModals();
+  clearTuningCommitForRobot('');
   tuningModalEpoch++; calibModalEpoch++; robotModalEpoch++;
   pollEpoch++;
   resetFloorUiState();
@@ -4168,11 +4170,15 @@ function handleRobotSaveErr(res, myEp) {
   if (myEp === robotModalEpoch && document.getElementById('robot_modal')?.open) setModalStatus('robot_dlg_status', errMsg, true);
   else showToast(errMsg);
 }
+function onCommittedRobotSave(res, editId, clearOverlays) {
+  if (editId && clearOverlays) clearTuningCommitForRobot(editId);
+  maybeRefreshActiveMeta(res, editId, clearOverlays);
+}
 function applyRobotSaveRes(res, editId, myEp, clearOverlays = true) {
   if (!res || res.success === false) { handleRobotSaveErr(res, myEp); return; }
   const committed = commitRobotsData(res, true);
   if (myEp === robotModalEpoch) closeRobotModal();
-  if (committed) maybeRefreshActiveMeta(res, editId, clearOverlays);
+  if (committed) onCommittedRobotSave(res, editId, clearOverlays);
   showToast(editId ? 'Robot updated.' : 'Robot added.');
 }
 async function confirmRobotPresetReset(editId, payload) {
@@ -4327,13 +4333,17 @@ function recordTuningCommit(rid, tuning, msg) {
 function clearPlanOverlaysForRobot(rid) {
   if (!rid || rid === robotsData.active_robot) clearPlanOverlays();
 }
+function clearTuningCommitForRobot(rid) {
+  if (!rid || lastTuningCommit?.rid === rid) lastTuningCommit = null;
+}
+function hasNewerTuningCommit(active, openWriteSeq) {
+  return openWriteSeq !== tuningWriteSeq && lastTuningCommit?.rid === active.id && lastTuningCommit.writeSeq === tuningWriteSeq;
+}
 function applyFreshOpenedTuning(data, active, openWriteSeq) {
-  if (openWriteSeq !== tuningWriteSeq && lastTuningCommit?.rid === active.id && lastTuningCommit.writeSeq === tuningWriteSeq) {
-    applyOpenedTuning({ tuning: lastTuningCommit.tuning }, active);
-    setModalStatus('tuning_status', lastTuningCommit.msg, false);
-    return;
-  }
-  applyOpenedTuning(data, active);
+  if (!hasNewerTuningCommit(active, openWriteSeq)) { applyOpenedTuning(data, active); return; }
+  const merged = data ? { ...data, tuning: lastTuningCommit.tuning } : null;
+  applyOpenedTuning(merged, active);
+  if (tuningLoaded) setModalStatus('tuning_status', lastTuningCommit.msg, false);
 }
 async function openTuningModal() {
   closeMenus();
@@ -4391,20 +4401,17 @@ function collectTuningPayload() {
 function canRefreshReopenedTuning(myEp) {
   return myEp !== tuningModalEpoch && tuningModalOpen() && !tuningBusy && tuningLoaded;
 }
-function refreshReopenedTuningIfNeeded(myEp) {
+function refreshReopenedTuningIfNeeded(myEp, startWriteSeq) {
   if (!canRefreshReopenedTuning(myEp)) return;
-  if (lastTuningCommit?.rid === tuningRobotId) {
+  if (lastTuningCommit?.rid === tuningRobotId && lastTuningCommit.writeSeq > startWriteSeq) {
     renderTuningModal(lastTuningCommit.tuning, tuningModelDefaults);
     setModalStatus('tuning_status', lastTuningCommit.msg, false);
-    return;
   }
-  const cur = currentRobotObj();
-  if (cur && cur.id === tuningRobotId) renderTuningModal(cur.tuning || {}, tuningModelDefaults);
 }
-function finishTuningOp(myEp, btn, hadFocus) {
+function finishTuningOp(myEp, btn, hadFocus, startWriteSeq) {
   tuningOpsInFlight = Math.max(0, tuningOpsInFlight - 1);
   tuningBusy = tuningOpsInFlight > 0;
-  refreshReopenedTuningIfNeeded(myEp);
+  refreshReopenedTuningIfNeeded(myEp, startWriteSeq);
   if (tuningModalOpen()) syncTuningButtons(tuningBusy);
   const focusEl = (btn?.id && document.getElementById(btn.id)) || btn;
   restoreBusyBtnFocus(focusEl, hadFocus);
@@ -4413,7 +4420,7 @@ async function runTuningOp(btnId, fn) {
   if (tuningOpsInFlight > 0 || tuningBusy) return;
   const btn = document.getElementById(btnId);
   const hadFocus = !!btn && document.activeElement === btn;
-  const myEp = tuningModalEpoch;
+  const myEp = tuningModalEpoch, startWriteSeq = tuningWriteSeq;
   tuningOpsInFlight++;
   tuningBusy = true;
   tuningBusyEpoch = myEp;
@@ -4421,7 +4428,7 @@ async function runTuningOp(btnId, fn) {
   try {
     await withBusy(btnId, fn, { skipFocusRestore: true });
   } finally {
-    finishTuningOp(myEp, btn, hadFocus);
+    finishTuningOp(myEp, btn, hadFocus, startWriteSeq);
   }
 }
 function reportTuningFail(res, fresh, failMsg) {
