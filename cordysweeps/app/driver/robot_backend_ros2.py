@@ -160,6 +160,15 @@ def ingest_ros2_imu(driver, msg) -> None:
     _check_imu_tilt_hazard(driver)
 
 
+def abort_active_goal_on_dock(driver) -> None:
+    ev = getattr(driver, "goal_cancel_ev", None)
+    if ev is not None:
+        ev.set()
+    notify = getattr(driver, "_notify_motion", None)
+    if callable(notify):
+        notify()
+
+
 def _ros2_tilt_eligible(driver) -> bool:
     from driver.dock_controller_helpers import dock_hazard_active
     ev = getattr(driver, "goal_cancel_ev", None)

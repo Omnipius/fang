@@ -24,6 +24,7 @@ from driver.mapping_lifecycle_helpers import (
     mirror_checkpoint_ha,
     open_and_ping_mapping,
     poll_digital_wheel_drop,
+    reconnect_session_busy,
     start_manual_mapping_impl,
     posegraph_ok,
     reset_mapping_caches,
@@ -155,7 +156,7 @@ class MappingControllerMixin:
 
     def _reconnect_safe_to_engage(self) -> bool:
         from driver.dock_controller_helpers import dock_hazard_active
-        if self.rx_stop_ev.is_set() or dock_hazard_active(self):
+        if self.rx_stop_ev.is_set() or dock_hazard_active(self) or reconnect_session_busy(self):
             return False
         return (not self._explorer_stopped()) and (not self._last_error_blocks_reconnect())
 

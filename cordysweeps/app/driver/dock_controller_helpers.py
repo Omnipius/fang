@@ -266,8 +266,13 @@ def tier2_restore_blocked(drv) -> bool:
     return (not getattr(drv, "_tier2_sensors_verified", True)) or uart_recover_aborted(drv) or _tier2_power_active(drv)
 
 
-def tier2_restore_still_live(drv) -> bool:
-    return bool(getattr(drv, "engaged", False) and getattr(drv, "sock", object()) is not None and not uart_recover_aborted(drv))
+def _tier2_uart_faulted_fresh(drv, base_seq: int) -> bool:
+    return int(getattr(drv, "_uart_fault_seq", 0)) != base_seq
+
+
+def tier2_restore_still_live(drv, base_seq=None) -> bool:
+    fresh_fault = base_seq is not None and _tier2_uart_faulted_fresh(drv, base_seq)
+    return bool(getattr(drv, "engaged", False) and getattr(drv, "sock", object()) is not None and not uart_recover_aborted(drv) and not fresh_fault)
 
 
 def uart_recover_blocked_msg(drv) -> str:
@@ -327,18 +332,33 @@ def _commit_tier2_recovered(drv) -> None:
     drv.uart_recoveries += 1
 
 
+def _tier2_motors_active(drv) -> bool:
+    return bool(getattr(drv, "vacuum_on", False) or getattr(drv, "brush_on", False) or getattr(drv, "side_brush_on", False))
+
+
+def _enforce_tier2_power_off(drv) -> None:
+    if not (_tier2_power_active(drv) and _tier2_motors_active(drv)):
+        return
+    send = getattr(drv, "_send_line", None)
+    if callable(send):
+        send("#STOP")
+    drv.vacuum_on = drv.brush_on = drv.side_brush_on = False
+
+
 def finish_tier2_restore_impl(drv, saved_vac: bool, saved_brush: bool, saved_profile: str, saved_amcl: list, saved_side_brush: bool = False) -> bool:
     if uart_recover_aborted(drv):
         return abort_tier2_restore(drv)
+    base_seq = int(getattr(drv, "_tier2_uart_seq", getattr(drv, "_uart_fault_seq", 0)))
     drv.auto_mode = drv.engaged = True
     if not drv._tier2_restore_blocked():
         drv.set_motion_profile(saved_profile)
     drv._restore_tier2_motors(saved_vac, saved_brush, saved_side_brush)
-    if not tier2_restore_still_live(drv):
+    if not tier2_restore_still_live(drv, base_seq):
         return abort_tier2_restore(drv)
     drv._wait_fresh_scan(timeout=4.0)
-    if not tier2_restore_still_live(drv):
+    if not tier2_restore_still_live(drv, base_seq):
         return abort_tier2_restore(drv)
+    _enforce_tier2_power_off(drv)
     _commit_tier2_recovered(drv)
     drv.publish_initial_pose(saved_amcl[0], saved_amcl[1], saved_amcl[2])
     drv._auto_relocalize_if_drifted(force_global=False)

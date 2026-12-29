@@ -261,8 +261,13 @@ class PathFollowerMixin:
         st, handled = self._step_path_checks(ps, now, dist_goal, abort_check)
         return (st, True) if handled else self._step_proactive_or_rejoin(ps, dist_goal, now, abort_check)
 
+    def _goal_dock_power_blocked(self) -> bool:
+        if getattr(self, "busy_maneuver", None) == "undock":
+            return False
+        return int(getattr(self, "ext_pwr", 0) or 0) != 0 or float(getattr(self, "vext_v", 0.0) or 0.0) >= 10.0
+
     def _goal_hazard_blocked(self) -> bool:
-        return bool(getattr(self, "wheel_drops", False) or getattr(self, "cliff_active", False))
+        return bool(getattr(self, "wheel_drops", False) or getattr(self, "cliff_active", False) or self._goal_dock_power_blocked())
 
     def _path_abort_ready(self) -> bool:
         return bool(self.reached_ev.is_set() or self.goal_cancel_ev.is_set() or not self.engaged or self._goal_hazard_blocked())
@@ -323,7 +328,7 @@ class PathFollowerMixin:
 
     def _send_follow_path(self, pts: list, yaw: float, has_yaw: bool) -> bool:
         cli = getattr(self, "follow_path_client", None)
-        if cli is None:
+        if cli is None or self._goal_hazard_blocked():
             return False
         from nav2_msgs.action import FollowPath
         goal = FollowPath.Goal()

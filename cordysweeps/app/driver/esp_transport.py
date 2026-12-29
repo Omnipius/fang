@@ -167,7 +167,7 @@ class EspTransportMixin:
                 return False
 
     def _should_spawn_passive_reconnect(self, was_passive: bool) -> bool:
-        return was_passive and not self.rx_stop_ev.is_set() and not getattr(self, "_passive_reconnecting", False)
+        return was_passive and not self.rx_stop_ev.is_set() and not getattr(self, "_disengaging", False) and not getattr(self, "_passive_reconnecting", False)
 
     def _wake_waiters_disconnect(self):
         for attr in ("goal_cancel_ev", "edge_done_ev", "move_done_ev", "rotate_done_ev", "dock_ev"):
@@ -190,29 +190,32 @@ class EspTransportMixin:
         if self._should_spawn_passive_reconnect(was_passive):
             self._spawn_passive_reconnect()
 
-    def _passive_reconnect_hit(self, attempt: int) -> bool:
+    def _passive_reconnect_stale(self, gen: int) -> bool:
+        return self.rx_stop_ev.is_set() or int(getattr(self, "_passive_reconnect_gen", 0)) != gen or getattr(self, "sock", None) is not None
+
+    def _passive_reconnect_hit(self, attempt: int, gen: int = 0) -> bool:
+        if self._passive_reconnect_stale(gen): return True
         if hasattr(self, "_reconnect_passive_mapping_once") and self._reconnect_passive_mapping_once():
             self.get_logger().info(f"[PASSIVE_RECONNECT] Resumed passive mapping stream on attempt {attempt}/5")
             return True
         return False
 
-    def _try_passive_reconnect_once(self, attempt: int) -> bool:
-        if self.rx_stop_ev.is_set():
-            return True
-        time.sleep(1.5 if attempt == 1 else 2.5)
-        return self.rx_stop_ev.is_set() or self._passive_reconnect_hit(attempt)
+    def _try_passive_reconnect_once(self, attempt: int, gen: int = 0) -> bool:
+        if self._passive_reconnect_stale(gen): return True
+        self.rx_stop_ev.wait(timeout=1.5 if attempt == 1 else 2.5)
+        return self._passive_reconnect_stale(gen) or self._passive_reconnect_hit(attempt, gen)
 
-    def _passive_reconnect_loop(self):
+    def _passive_reconnect_loop(self, gen: int = 0):
         try:
             attempt = 1
-            while attempt <= 5 and not self._try_passive_reconnect_once(attempt):
-                attempt += 1
+            while attempt <= 5 and not self._try_passive_reconnect_once(attempt, gen): attempt += 1
         finally:
-            self._passive_reconnecting = False
+            if int(getattr(self, "_passive_reconnect_gen", 0)) == gen: self._passive_reconnecting = False
 
     def _spawn_passive_reconnect(self):
-        self._passive_reconnecting = True
-        threading.Thread(target=self._passive_reconnect_loop, daemon=True).start()
+        gen = int(getattr(self, "_passive_reconnect_gen", 0)) + 1
+        self._passive_reconnect_gen, self._passive_reconnecting = gen, True
+        threading.Thread(target=self._passive_reconnect_loop, args=(gen,), daemon=True).start()
 
     def _pop_handshake_one(self) -> bool:
         try:
@@ -439,6 +442,7 @@ class EspTransportMixin:
     def _reconnect_bridge_tier2(self, saved_vac: bool, saved_brush: bool, saved_profile: str, saved_amcl: list, saved_side_brush: bool = False):
         self.auto_mode = False; self.rx_stop_ev.set(); self._close_sock_quiet()
         self.ha_switch(False); time.sleep(2.0); self.ha_switch(True); time.sleep(1.5)
+        self._tier2_uart_seq = int(getattr(self, "_uart_fault_seq", 0))
         self._open_tier2_socket()
         try: self._run_tier2_handshake()
         finally: self._engage_handshake_active = False

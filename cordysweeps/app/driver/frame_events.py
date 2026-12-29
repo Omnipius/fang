@@ -186,6 +186,7 @@ class FrameEventsMixin:
 
     def _on_uart_fault_ev(self, ev: str):
         self.uart_fault_active = True
+        self._uart_fault_seq = int(getattr(self, "_uart_fault_seq", 0)) + 1
         self.uart_recovered_ev.clear()
         self.uart_fault_ev.set()
         self.get_logger().warning(f"[UART_FAULT] ESP32 bridge reported mainboard UART fault ({ev})")
@@ -205,6 +206,7 @@ class FrameEventsMixin:
 
     def _on_uart_dead_ev(self):
         self.uart_fault_active = True
+        self._uart_fault_seq = int(getattr(self, "_uart_fault_seq", 0)) + 1
         self.uart_dead_ev.set()
         self.uart_fault_ev.set()
         self.get_logger().error("[UART_DEAD] ESP32 bridge exhausted in-band UART retries")

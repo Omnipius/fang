@@ -292,3 +292,30 @@ class MissionDockAndRecoveryGuardsTests(unittest.TestCase):
         self.assertEqual(paused_edge_goal_res(r_stale, rs_s, "Den edge"), ("fault", False))
         self.assertEqual(_resume_paused_quick_step(r_stale, rs_s, [{"x": 0}], "Den", 0), ("fault", 0))
         self.assertFalse(handle_stripe_pause_impl(r_stale, rs_s, "Den"))
+
+    def test_ensure_dock_engaged_rejects_stale_and_furniture_replan_scales_clearance(self):
+        from web.mission_replan import MissionReplanMixin
+        r_st, rs_st = _make_recovery_runner(latest_status={"engaged": False}, live_raw={"status": {"engaged": True}, "stale": True})
+        r_st._ensure_engaged = MagicMock()
+        r_st._finalize_remap_save = MagicMock()
+        self.assertFalse(ensure_dock_engaged_impl(r_st, rs_st, r_st._finalize_remap_save))
+        r_st._ensure_engaged.assert_called_once()
+        seen_clr = []
+        ms = MissionStripesMixin.__new__(MissionStripesMixin)
+        ms._stripe_replan_due = lambda *_a: True
+        ms._fl_replan_needed = lambda *_a: "sig"
+        ms._scaled_wp_clearance = lambda _p, extra, floor_m: max(floor_m, 0.25 + extra)
+        ms._eval_replan_trigger = lambda _g, _ce, _p, _wps, clr, *_a: (seen_clr.append(clr), (None, None))[1]
+        ms._fl_replan_blocked_xy({"zone_plans": [{}], "tracker": None}, {"guard": MagicMock()}, [{"x": 0.0, "y": 0.0}], 0, {"live_env_version": 2, "amcl": [0.0, 0.0, 0.0]}, 0, [])
+        self.assertGreater(seen_clr[0], 0.10)
+        mr_clr = []
+        mr = MissionReplanMixin.__new__(MissionReplanMixin)
+        mr._replan_single_zone = lambda *_a: {"stripe_waypoints": [{"x": 0.0, "y": 0.0}]}
+        mr._collect_replan_floops = lambda *_a, **_kw: []
+        mr._scaled_wp_clearance = lambda _p, extra, floor_m: max(floor_m, 0.25 + extra)
+        mr._waypoint_blocked_by_live_env = lambda _w, clearance_m=0.10: (mr_clr.append(clearance_m), False)[1]
+        mr._apply_replan_segments = lambda *_a, **_kw: None
+        mr.mgr = SimpleNamespace(get_logger=lambda: MagicMock())
+        old_st = [{"x": float(i) * 0.2, "y": 0.0} for i in range(8)]
+        mr._maybe_replan_furniture_live("z0", "Den", 2, 1, (0.0, 0.0), None, [{"stripe_waypoints": old_st}], 0, 0)
+        self.assertTrue(mr_clr and mr_clr[0] > 0.10)

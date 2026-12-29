@@ -100,7 +100,7 @@ class MissionStripesMixin:
         if sig is None:
             return None
         pose_xy = _cur_xy(cur, fl[w_idx])
-        blocked, target_xy = self._eval_replan_trigger(guard, cur_env, pose_xy, fl[w_idx : w_idx + 8], 0.10, zone_poly, rs.get("tracker"))
+        blocked, target_xy = self._eval_replan_trigger(guard, cur_env, pose_xy, fl[w_idx : w_idx + 8], scaled_wp_clr(self, -0.068, 0.05, 0.10), zone_poly, rs.get("tracker"))
         return (cur_env, sig, guard, pose_xy, blocked, target_xy) if blocked is not None else None
 
     def _maybe_replan_fl_step(self, rs: dict, fctx: dict, fl: list, w_idx: int, cur: dict, zid: str, zname: str, z_idx: int, zone_poly):

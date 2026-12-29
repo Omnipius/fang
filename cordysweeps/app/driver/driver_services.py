@@ -305,6 +305,7 @@ class DriverServicesMixin:
                 res.success, res.message = True, "Already engaged"
                 return res
             try:
+                from driver.mapping_lifecycle_helpers import invalidate_passive_reconnect; invalidate_passive_reconnect(self)
                 saved = list(self.last_known_amcl) if self.last_known_amcl else None
                 self._start_engage_handshake(saved)
                 self._last_engage_ok_ts = time.monotonic()
@@ -324,8 +325,9 @@ class DriverServicesMixin:
 
     def srv_disengage(self, req, res):
         if maybe_backend_trigger(self, "disengage", res): return res
-        from driver.mapping_lifecycle_helpers import send_disengage_teardown, stop_active_background_tasks
-        self.engaged = False
+        from driver.mapping_lifecycle_helpers import invalidate_passive_reconnect, send_disengage_teardown, stop_active_background_tasks
+        self._disengaging, self.engaged = True, False
+        invalidate_passive_reconnect(self)
         self.cancel_active_goal(); stop_active_background_tasks(self)
         with self.ctrl_lock:
             self.engaged = False
@@ -337,6 +339,7 @@ class DriverServicesMixin:
                 self.last_error = str(exc)
                 res.success, res.message = False, f"Disengage error: {exc}"
             finally:
+                self._disengaging = False
                 self.auto_mode = self.passive_mapping = self.vacuum_on = self.brush_on = self.side_brush_on = False
                 self._last_disconnect_ts = time.monotonic()
                 self.rx_stop_ev.set()

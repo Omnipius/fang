@@ -202,16 +202,17 @@ def record_dock_cancelled(mgr, rs: dict) -> None:
     mgr.disengage()
 
 
+def _dock_live_engaged_fresh(runner) -> bool:
+    from web.mission_phases_helpers import _runner_live_snapshot
+    cur, is_stale = _runner_live_snapshot(runner)
+    return (not is_stale) and bool(cur.get("engaged"))
+
 def ensure_dock_engaged_impl(runner, rs: dict, remap_save_fn) -> bool:
-    if not runner.mgr.get_live_state(force=True)["status"].get("engaged"):
-        runner._ensure_engaged(max_tries=2)
-    if runner.mgr.latest_status.get("engaged"):
-        return True
-    if dock_cancelled_without_hazard(runner):
-        record_dock_cancelled(runner.mgr, rs)
-        return False
-    _record_dock_reengage_failed(runner.mgr, rs, remap_save_fn)
-    return False
+    if _dock_live_engaged_fresh(runner): return True
+    runner._ensure_engaged(max_tries=2)
+    if runner.mgr.latest_status.get("engaged"): return True
+    if dock_cancelled_without_hazard(runner): record_dock_cancelled(runner.mgr, rs); return False
+    _record_dock_reengage_failed(runner.mgr, rs, remap_save_fn); return False
 
 
 def _checkpoint_remap_safe(mgr) -> None:

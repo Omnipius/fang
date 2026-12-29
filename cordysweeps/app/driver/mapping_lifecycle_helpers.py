@@ -263,6 +263,7 @@ def open_and_ping_mapping(ctrl, hot_reconnect: bool) -> None:
     from driver.dock_controller_helpers import dock_hazard_active
     s = ctrl._open_bridge_socket(hot_reconnect)
     ctrl.rx_stop_ev.clear()
+    invalidate_passive_reconnect(ctrl)
     stop_active_background_tasks(ctrl)
     ctrl.auto_mode = ctrl.passive_mapping = ctrl.engaged = False
     ctrl._frontier_explorer = None
@@ -317,7 +318,17 @@ def _teardown_failed_mapping_cmds(ctrl, force_passive: bool = False) -> None:
         pass
 
 
+def invalidate_passive_reconnect(drv) -> None:
+    drv._passive_reconnect_gen = int(getattr(drv, "_passive_reconnect_gen", 0)) + 1
+
+
+def reconnect_session_busy(ctrl) -> bool:
+    return bool(getattr(ctrl, "engaged", False) or getattr(ctrl, "auto_mode", False))
+
+
 def _set_rx_stop_if_disconnect(ctrl, disconnect: bool) -> None:
+    if disconnect:
+        invalidate_passive_reconnect(ctrl)
     if disconnect and (rx_ev := getattr(ctrl, "rx_stop_ev", None)) is not None:
         rx_ev.set()
 
@@ -347,6 +358,7 @@ def send_disengage_teardown(drv) -> None:
 
 
 def send_mapping_teardown(ctrl) -> None:
+    invalidate_passive_reconnect(ctrl)
     if not ctrl.sock:
         return
     if ctrl.passive_mapping:

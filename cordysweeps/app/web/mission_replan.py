@@ -14,6 +14,7 @@ from grid_ops import area_cells_for_m2, bfs_radius_component
 from live_replan import filter_uncleaned_edge_arcs, filter_uncleaned_furniture_loops, filter_uncleaned_stripes
 from web.paths import active_paths as _ap
 from web.mission_phase_helpers import pick_splice_start_idx
+from web.mission_phases_helpers import scaled_wp_clr
 from web.mission_replan_helpers import (
     append_chain_via_pt, append_wps_segs, diff_hit_at_wp, drive_xy_points,
     edge_retry_status_ok, filter_plan_zone_segs, finalize_splice_tail,
@@ -201,7 +202,7 @@ class MissionReplanMixin:
         if not new_zp:
             return None, None, cur_env_ver
         new_floops = self._collect_replan_floops(new_zp, tracker, c_xy, cleaned_thresh=0.70)
-        new_stripes, kept_old = preserve_stripes_on_collapse(zone_plans[z_idx].get("stripe_waypoints") or [], new_zp.get("stripe_waypoints") or [], blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=0.10))
+        new_stripes, kept_old = preserve_stripes_on_collapse(zone_plans[z_idx].get("stripe_waypoints") or [], new_zp.get("stripe_waypoints") or [], blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=scaled_wp_clr(self, -0.068, 0.05, 0.10)))
         if kept_old:
             self.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Preserved existing sweeps after mid-furniture replan collapse for {zname}")
         self._apply_replan_segments(new_zp, zid, cur_env_ver, new_floops, new_stripes, zone_plans, z_idx, step_done)

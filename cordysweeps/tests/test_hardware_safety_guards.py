@@ -280,9 +280,13 @@ class HardwareSafetyGuardsTests(unittest.TestCase):
             mc._start_stock_mapping()
 
     def test_ros2_battery_dock_power_halts_active_motors_and_motion(self):
+        from driver.path_follower import PathFollowerMixin
+        import threading
+        notified = []
         ros_drv = SimpleNamespace(
             engaged=True, auto_mode=True, vacuum_on=True, brush_on=True, side_brush_on=False,
-            ext_pwr=0, charging_active=False, busy_maneuver=None, _follow_path_goal_handle=object(),
+            ext_pwr=0, charging_active=False, busy_maneuver=None, _follow_path_handle=object(),
+            goal_cancel_ev=threading.Event(), _notify_motion=lambda: notified.append(True),
             pub_vac=MagicMock(), pub_brush=MagicMock(), pub_side_brush=MagicMock(),
         )
         be = StandardRos2Backend(ros_drv)
@@ -290,11 +294,23 @@ class HardwareSafetyGuardsTests(unittest.TestCase):
         be.ingest_external_battery(SimpleNamespace(percentage=0.8, power_supply_status=1))
         self.assertEqual((ros_drv.ext_pwr, ros_drv.charging_active), (1, True))
         self.assertFalse(ros_drv.vacuum_on or ros_drv.brush_on)
+        self.assertTrue(ros_drv.goal_cancel_ev.is_set() and bool(notified))
         be.stop_wheels.assert_called_once()
+        ros_drv.engaged = False; ros_drv.goal_cancel_ev.clear(); be.stop_wheels.reset_mock()
+        be.ingest_external_battery(SimpleNamespace(percentage=0.8, power_supply_status=4))
+        be.stop_wheels.assert_called_once()
+        self.assertTrue(ros_drv.goal_cancel_ev.is_set())
         ros_drv.vacuum_on = True; ros_drv.busy_maneuver = "undock"; be.stop_wheels.reset_mock()
         be.ingest_external_battery(SimpleNamespace(percentage=0.8, power_supply_status=4))
         self.assertTrue(ros_drv.vacuum_on)
         be.stop_wheels.assert_not_called()
+        pf = PathFollowerMixin.__new__(PathFollowerMixin)
+        pf.wheel_drops, pf.cliff_active, pf.ext_pwr, pf.vext_v, pf.busy_maneuver = False, False, 1, 0.0, None
+        pf.follow_path_client = MagicMock()
+        self.assertTrue(pf._goal_hazard_blocked())
+        self.assertFalse(pf._send_follow_path([(0.0, 0.0)], 0.0, False))
+        pf.busy_maneuver = "undock"
+        self.assertFalse(pf._goal_hazard_blocked())
 
     def test_passive_teardown_clears_flag_first_and_tier2_abort_preserves_fault_flags(self):
         from driver.esp_transport import EspTransportMixin
@@ -325,3 +341,44 @@ class HardwareSafetyGuardsTests(unittest.TestCase):
         self.assertFalse(EspTransportMixin._finish_tier2_restore(drv, True, False, "clean", [0, 0, 0], False))
         self.assertTrue(drv.uart_fault_active and drv.uart_fault_ev.is_set())
         self.assertEqual(drv.uart_recoveries, 0)
+
+    def test_passive_reconnect_generation_and_tier2_fresh_uart_fault_and_power(self):
+        from driver.esp_transport import EspTransportMixin
+        from driver.mapping_controller import MappingControllerMixin
+        from driver.mapping_lifecycle_helpers import invalidate_passive_reconnect
+        import threading
+        obj = SimpleNamespace(
+            rx_stop_ev=threading.Event(), _passive_reconnect_gen=3, _passive_reconnecting=True,
+            _disengaging=True, sock=None, _reconnect_passive_mapping_once=MagicMock(return_value=True),
+        )
+        self.assertFalse(EspTransportMixin._should_spawn_passive_reconnect(obj, True))
+        obj._passive_reconnect_stale = lambda g: EspTransportMixin._passive_reconnect_stale(obj, g)
+        obj._passive_reconnect_hit = lambda a, g=0: EspTransportMixin._passive_reconnect_hit(obj, a, g)
+        invalidate_passive_reconnect(obj)
+        self.assertTrue(EspTransportMixin._try_passive_reconnect_once(obj, 1, 3))
+        obj._reconnect_passive_mapping_once.assert_not_called()
+        mc = MappingControllerMixin.__new__(MappingControllerMixin)
+        mc.rx_stop_ev, mc.wheel_drops, mc.cliff_active, mc.engaged, mc.auto_mode = threading.Event(), False, False, True, False
+        self.assertFalse(mc._reconnect_safe_to_engage())
+        mc.engaged, mc.auto_mode = False, True
+        self.assertFalse(mc._reconnect_safe_to_engage())
+        uf, ud, st = threading.Event(), threading.Event(), threading.Event(); uf.set()
+        drv = SimpleNamespace(
+            uart_fault_ev=uf, uart_dead_ev=ud, stalled_ev=st, goal_cancel_ev=threading.Event(),
+            wheel_drops=False, cliff_active=False, ext_pwr=0, vext_v=0.0, sock=object(),
+            engaged=True, auto_mode=True, uart_fault_active=True, uart_recoveries=0,
+            _uart_fault_seq=2, _tier2_uart_seq=2, vacuum_on=True, brush_on=False, side_brush_on=False,
+            _tier2_sensors_verified=True, _tier2_restore_blocked=lambda: False,
+            set_motion_profile=lambda _p: None, _restore_tier2_motors=lambda *_a: None,
+            _wait_fresh_scan=lambda **_kw: setattr(drv, "_uart_fault_seq", 3),
+            _send_line=MagicMock(return_value=True), _handshake_cmd=lambda *_a, **_kw: "", _handle_disconnect=MagicMock(),
+        )
+        self.assertFalse(EspTransportMixin._finish_tier2_restore(drv, True, False, "clean", [0, 0, 0], False))
+        self.assertTrue(drv.uart_fault_active and drv.uart_fault_ev.is_set())
+        self.assertEqual(drv.uart_recoveries, 0)
+        drv._uart_fault_seq, drv.engaged, drv.sock = 2, True, object()
+        drv._wait_fresh_scan = lambda **_kw: setattr(drv, "ext_pwr", 1)
+        drv.publish_initial_pose = drv._auto_relocalize_if_drifted = drv._clear_costmaps = lambda *_a, **_kw: None
+        self.assertTrue(EspTransportMixin._finish_tier2_restore(drv, True, False, "clean", [0, 0, 0], False))
+        self.assertFalse(drv.vacuum_on)
+        drv._send_line.assert_any_call("#STOP")
