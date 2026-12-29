@@ -1994,7 +1994,7 @@ async function startMapping(modeName) {
   const label = modeName === 'quiet_remap' ? 'Quiet Auto-Map' : 'Map Home';
   if (!(await uiConfirm(`Start ${label}? The robot will undock and drive to map your floor.`)) || floorChangedAbort(myEp)) return;
   const r = await callApi('api/mapping/start', { mode: modeName }, 'POST', { epoch: myEp });
-  if (r) warnKeepoutSync(r, myEp);
+  if (r && r.success !== false) warnKeepoutSync(r, myEp);
 }
 async function stopMapping() {
   closeMenus();
@@ -2006,12 +2006,13 @@ async function stopMapping() {
   }
   await withBusy('btn_stop_map', async () => {
     const r = await callApi('api/mapping/stop', {}, 'POST', { epoch: myEp });
-    if (r) warnKeepoutSync(r, myEp);
+    if (r && r.success !== false) warnKeepoutSync(r, myEp);
   });
 }
 function keepoutSyncWarnMsg(r) {
   if (!r || (r.keepout_sync_ok !== false && r.nav2_reload_ok !== false)) return '';
-  return r.keepout_sync_msg || r.message || 'Keep-out mask sync failed';
+  if (r.keepout_sync_msg) return r.keepout_sync_msg;
+  return r.keepout_sync_ok === false ? 'Keep-out mask sync failed' : (r.message || 'Keep-out mask sync failed');
 }
 function joinToastParts(parts) {
   return parts.filter(Boolean).join(' · ');
@@ -2080,7 +2081,7 @@ async function pauseOrResumeClean() {
 }
 async function runStopCleanApi(inMap, myEp = pollEpoch) {
   const r = await callApi(inMap ? 'api/mapping/stop' : 'api/stop', {}, 'POST', { epoch: myEp });
-  if (inMap && r) warnKeepoutSync(r, myEp);
+  if (inMap && r && r.success !== false) warnKeepoutSync(r, myEp);
 }
 async function stopClean() {
   const inMap = isMappingStackMode(st.stack_mode);
@@ -2330,8 +2331,9 @@ function handleDividerClick(wx, wy) {
 }
 function clearStalePlanOnRoomChange() {
   abortActivePlanReq();
-  if (!isRobotBusyForPlan()) clearPlanOverlays();
-  else planOverlaySeq++;
+  if (!isRobotBusyForPlan()) { clearPlanOverlays(); return; }
+  planOverlaySeq++;
+  if (!activeMissionStatsShown) clearPreviewStats();
 }
 function toggleRoomSelection(zid) {
   highlightedItem = null;
@@ -2390,16 +2392,19 @@ async function withZoneOp(key, fn) {
   zoneOpsInFlight.add(scopedKey);
   try { await fn(); } finally { zoneOpsInFlight.delete(scopedKey); }
 }
+async function runZonesRefreshForMutation(myEp, koWarn = '') {
+  let threw = false;
+  try { await refreshZones(); }
+  catch (e) { threw = true; reportRefreshErr(`Zone refresh failed: ${e.message || e}`, myEp, { toastPrefix: koWarn }); }
+  if (!threw && koWarn && myEp === pollEpoch) showToast(koWarn);
+}
 async function finishZoneMutation(myEp, koWarn = '') {
   if (myEp !== pollEpoch) return;
   clearPlanOverlays();
-  const zOk = await refreshZonesSafe(myEp, { toastPrefix: koWarn });
-  if (zOk && koWarn && myEp === pollEpoch) showToast(koWarn);
+  await runZonesRefreshForMutation(myEp, koWarn);
 }
 async function refreshZonesIfSameFloor(myEp, koWarn = '') {
-  if (myEp !== pollEpoch) return;
-  const zOk = await refreshZonesSafe(myEp, { toastPrefix: koWarn });
-  if (zOk && koWarn && myEp === pollEpoch) showToast(koWarn);
+  if (myEp === pollEpoch) await runZonesRefreshForMutation(myEp, koWarn);
 }
 function isFocusInDrawbar() {
   return !!document.getElementById('drawbar')?.contains?.(document.activeElement);
@@ -2417,7 +2422,7 @@ function restoreDrawSavedFoot(myEp, myDrawEp, fromDrawbar, msg) {
 }
 async function saveDrawnDivider(myDrawEp, fromDrawbar) {
   const myEp = pollEpoch;
-  const r = await callApi('api/zones/dividers', { points: polyPts });
+  const r = await callApi('api/zones/dividers', { points: polyPts }, 'POST', { epoch: myEp });
   if (!r || r.success === false) return false;
   restoreDrawSavedFoot(myEp, myDrawEp, fromDrawbar, r.message);
   await finishZoneMutation(myEp);
@@ -2486,13 +2491,13 @@ async function delKeepout(id) {
   const myEp = pollEpoch;
   if (!(await uiConfirm('Delete this Keep-Out zone?')) || floorChangedAbort(myEp)) return;
   await withZoneOp(`zone:keepout:${id}`, async () => {
-    await finishZoneDel(await callApi(`api/zones/keepout/${encodeURIComponent(id)}`, null, 'DELETE'), myEp);
+    await finishZoneDel(await callApi(`api/zones/keepout/${encodeURIComponent(id)}`, null, 'DELETE', { epoch: myEp }), myEp);
   });
 }
 async function toggleBrushOff(id) {
   const myEp = pollEpoch;
   await withZoneOp(`zone:brush_off:${id}`, async () => {
-    const r = await callApi(`api/zones/brush_off/${encodeURIComponent(id)}/toggle`, {});
+    const r = await callApi(`api/zones/brush_off/${encodeURIComponent(id)}/toggle`, {}, 'POST', { epoch: myEp });
     if (!r || r.success === false) return;
     await finishZoneMutation(myEp);
   });
@@ -2501,12 +2506,12 @@ async function delBrushOff(id) {
   const myEp = pollEpoch;
   if (!(await uiConfirm('Delete this Brush-Off zone?')) || floorChangedAbort(myEp)) return;
   await withZoneOp(`zone:brush_off:${id}`, async () => {
-    await finishZoneDel(await callApi(`api/zones/brush_off/${encodeURIComponent(id)}`, null, 'DELETE'), myEp);
+    await finishZoneDel(await callApi(`api/zones/brush_off/${encodeURIComponent(id)}`, null, 'DELETE', { epoch: myEp }), myEp);
   });
 }
 async function submitRoomRename(id, name, color = '', myEp = pollEpoch) {
   const payload = color ? { name, color } : { name };
-  const r = await callApi(`api/zones/rooms/${encodeURIComponent(id)}/rename`, payload);
+  const r = await callApi(`api/zones/rooms/${encodeURIComponent(id)}/rename`, payload, 'POST', { epoch: myEp });
   if (r && r.success !== false) await refreshZonesIfSameFloor(myEp);
 }
 async function renameRoom(id, curName, curColor = '') {
@@ -2520,7 +2525,7 @@ async function delDivider(id) {
   const myEp = pollEpoch;
   if (!(await uiConfirm('Delete this room divider and re-partition rooms?')) || floorChangedAbort(myEp)) return;
   await withZoneOp(`zone:divider:${id}`, async () => {
-    await finishZoneDel(await callApi(`api/zones/dividers/${encodeURIComponent(id)}`, null, 'DELETE'), myEp);
+    await finishZoneDel(await callApi(`api/zones/dividers/${encodeURIComponent(id)}`, null, 'DELETE', { epoch: myEp }), myEp);
   });
 }
 function recordOverlayVersions(res) {
@@ -2627,12 +2632,12 @@ function makePlanAbortCtrl() {
   activePlanReq = req;
   return req;
 }
+function clearStalePlanFoot(req, myEp) {
+  if (myEp === pollEpoch && !planBusyKind && isFootShowingStartMsg(req)) setFoot('Path planning cancelled.');
+}
 function showPlanTimeout(req, mySeq, myEp) {
   if (myEp !== pollEpoch) return;
-  if (mySeq !== planOverlaySeq) {
-    if (canShowPlanCancel(myEp) && isFootShowingStartMsg(req)) setFoot('Path planning cancelled.');
-    return;
-  }
+  if (mySeq !== planOverlaySeq) { clearStalePlanFoot(req, myEp); return; }
   const msg = 'Path planning timed out after 90s.';
   setPlanStatsMsg(msg, 'polite');
   setFoot(msg);
@@ -2652,7 +2657,7 @@ function applyPlanCancel(req, isCurSeq) {
 function handlePlanAbort(req, mySeq, myEp) {
   if (myEp === pollEpoch && !planBusyKind) setPlanStatsLive('polite');
   if (req?.timedOut) { showPlanTimeout(req, mySeq, myEp); return; }
-  if (!canShowPlanCancel(myEp)) return;
+  if (!canShowPlanCancel(myEp)) { clearStalePlanFoot(req, myEp); return; }
   applyPlanCancel(req, mySeq === planOverlaySeq);
 }
 function surfacePlanApiFeedback(url, res) {
@@ -4300,6 +4305,7 @@ function renderFreshCalibSave(res, okMsg, resetModel = true, editSnap = null) {
   setCalibStatusText(okMsg);
 }
 function refreshMetaWithNotice(myEp = pollEpoch) {
+  if (myEp !== pollEpoch) return;
   loadMeta().catch(() => {
     if (myEp === pollEpoch) showToast('Saved, but failed to refresh map metadata.');
   });
@@ -4327,7 +4333,7 @@ function syncActiveRobotBackendNow() {
   if (prevBk) void poll();
 }
 function clearCalibRobotTuningIfReload(reloadRobots, myRobotId) {
-  if (reloadRobots) clearTuningCommitForRobot(myRobotId || currentRobotObj()?.id || '');
+  if (reloadRobots && myRobotId) clearTuningCommitForRobot(myRobotId);
 }
 async function applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots, editSnap = null, myPollEp = pollEpoch, myRobotId = '') {
   clearCalibRobotTuningIfReload(reloadRobots, myRobotId);
@@ -4336,16 +4342,16 @@ async function applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots, editSnap 
   if (isCalibModalFresh(myEp, mySeq)) finalizeCalibSaveView(res, okMsg, reloadRobots, ok, editSnap);
   refreshMetaWithNotice(myPollEp);
 }
-function reportCalibSaveFail(res, failMsg, myEp, mySeq) {
+function reportCalibSaveFail(res, failMsg, myEp, mySeq, myPollEp = pollEpoch) {
   const errMsg = res?.message || res?.error || failMsg;
   if (isCalibModalFresh(myEp, mySeq)) { calibPreserveErr = true; setCalibStatusText(errMsg, true); }
-  else showToast(errMsg);
+  else if (myPollEp === pollEpoch) showToast(errMsg);
 }
 async function finishCalibSaveRes(res, okMsg, failMsg, myEp, mySeq, reloadRobots, editSnap = null, myPollEp = pollEpoch, myRobotId = '') {
-  if (!res || res.success === false) { reportCalibSaveFail(res, failMsg, myEp, mySeq); return; }
+  if (!res || res.success === false) { reportCalibSaveFail(res, failMsg, myEp, mySeq, myPollEp); return; }
   if (myPollEp === pollEpoch) clearPlanOverlays();
   await applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots, editSnap, myPollEp, myRobotId);
-  if (!calibModalVisible()) showToast(okMsg);
+  if (!calibModalVisible() && myPollEp === pollEpoch) showToast(okMsg);
 }
 async function saveManualCalib() {
   if (calibActionBlocked('btn_cal_save_manual', false)) return;
@@ -4504,17 +4510,27 @@ function resetRobotSwitchFloorState() {
   floorsLoaded = false;
   clearChildren(document.getElementById('floor_select'));
 }
+async function trySwitchLoader(fn, prefix, myEp) {
+  try { return { ok: await fn(), err: '' }; }
+  catch (e) {
+    const err = `${prefix}: ${e.message || e}`;
+    reportRefreshErr(err, myEp, { silentToast: true });
+    return { ok: false, err };
+  }
+}
 async function reloadRobotSwitchAssets() {
-  const flOk = await loadFloors();
+  const myEp = pollEpoch;
+  const flOk = await loadFloors({ quiet: true });
   renderRobotControls();
-  const metaOk = await loadMetaSafe();
-  const zonesOk = metaOk ? await refreshZonesSafe() : false;
-  return { ok: flOk && metaOk && zonesOk, specificToast: !metaOk || !zonesOk };
+  const m = await trySwitchLoader(loadMeta, 'Map metadata refresh failed', myEp);
+  const z = m.ok ? await trySwitchLoader(refreshZones, 'Zone refresh failed', myEp) : { ok: false, err: '' };
+  const toastMsg = joinToastParts([flOk ? '' : 'Floor list refresh failed.', m.err, z.err]);
+  return { ok: flOk && m.ok && z.ok, toastMsg };
 }
 function handleSwitchAssetsFail(assets) {
   floorReloadDirty = true;
   syncButtonStates();
-  if (!assets.specificToast) showToast('Robot switched, but failed to reload map/zones.');
+  showToast(assets.toastMsg || 'Robot switched, but failed to reload map/zones.');
 }
 async function finishSwitchRobotOk(res, robotId) {
   const hasRobots = Array.isArray(res?.robots);

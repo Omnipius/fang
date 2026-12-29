@@ -106,7 +106,7 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         self.assertIn("if (is_docked_power() && !dock_drive_allowed)", motion)
         self.assertIn("(!auto_power_polled && !is_bounded_undock_move())", motion)
         self.assertIn("if ((dist_mm <= 0.0f || dist_mm > 600.0f) && is_docked_power())", proto)
-        self.assertIn("if (!nz && (is_docked_power() || wheel_drops || raw_wheel_drop || cliff_hold_active(esphome::millis())))", proto)
+        self.assertIn("if (!nz && (is_docked_power() || wheel_drops || raw_wheel_drop || cliff_hold_active(vel_now_ms)))", proto)
 
     def test_undock_move_allowed_and_creep_reverse_oversized_uart_blocked_on_dock_power(self):
         from driver.dock_controller_helpers import send_and_wait_undock_move
@@ -219,10 +219,14 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         self.assertGreaterEqual(fw35.count("last_bump_mask == 0 &&"), 3)
         self.assertIn("if (near_edge_plane && last_bump_mask == 0)", fw35)
         self.assertIn("if (last_bump_mask != 0 && !active_side_graze)", fw35)
-        self.assertIn("inline void halt_motion_to_idle(bool preserve_recovery = false)", fw40)
+        self.assertIn("inline void clear_motion_targets_only()", fw40)
+        self.assertIn("inline void halt_motion_to_idle(esphome::uart::UARTComponent *uart)", fw40)
+        self.assertIn("stop_wheels_only(uart);", fw40)
+        self.assertIn("if (active_rec) clear_motion_targets_only();", fw40)
+        self.assertIn("bool side_switched = (side_graze_until_ms > 0", fw20)
         self.assertIn("pending_motor_update = false;", fw40)
         self.assertIn('emit_frame("#E BAD_PATH\\x1A");', fw40)
-        self.assertIn("if (was_dock) halt_motion_to_idle(false);", fw40)
+        self.assertIn("if (was_dock) halt_motion_to_idle(uart);", fw40)
         self.assertIn('if (was_dock) emit_frame("#E DOCK_MISS\\x1A");', fw40)
         self.assertNotIn("|| bmask != side_graze_last_mask", fw20)
         self.assertIn("clampf(spd_mms * 0.001f, 0.015f, 0.035f)", fw40)

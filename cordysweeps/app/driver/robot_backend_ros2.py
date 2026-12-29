@@ -34,6 +34,42 @@ def ros2_undock_service_configured() -> bool:
     return bool(ros2_undock_service_name())
 
 
+def live_bridge_caps(driver) -> dict:
+    """Return bridge capability snapshot with live-refreshed ROS 2 brush RPM freshness."""
+    caps = dict(getattr(driver, "bridge_caps", {}) or {})
+    if caps.get("proto") == 0 and "brush_rpm" in caps:
+        caps["brush_rpm_live"] = _ros2_brush_rpm_live(driver)
+    return caps
+
+
+def bump_stop_cancel_seq(drv) -> None:
+    drv._stop_cancel_seq = int(getattr(drv, "_stop_cancel_seq", 0)) + 1
+
+
+def snapshot_and_cancel_goal(drv) -> int:
+    seq = int(getattr(drv, "_stop_cancel_seq", 0))
+    if hasattr(drv, "cancel_active_goal"):
+        drv.cancel_active_goal()
+    return seq
+
+
+def activate_locked_maneuver(drv, maneuver: str, pre_stop_seq: int) -> str:
+    if int(getattr(drv, "_stop_cancel_seq", 0)) != pre_stop_seq:
+        return "Cancelled by stop"
+    drv.busy_maneuver = maneuver
+    if (ev := getattr(drv, "goal_cancel_ev", None)) is not None:
+        ev.clear()
+    return ""
+
+
+def ros2_calibrated_fuel_pct(val: float) -> float:
+    prof = os.environ.get("NEATO_BATT_PROFILE", "").strip().lower()
+    if prof and prof not in ("raw", "direct"):
+        from battery_cal import calibrate_battery_pct
+        return float(calibrate_battery_pct(val, profile=prof))
+    return round(val, 1)
+
+
 def _ros2_brush_rpm_live(driver) -> bool:
     ts = float(getattr(driver, "_ros2_brush_rpm_ts", 0.0) or 0.0)
     return ts > 0.0 and (time.monotonic() - ts) <= 10.0
@@ -219,6 +255,9 @@ def ingest_ros2_brush_rpm(driver, msg) -> None:
     if math.isfinite(val) and val >= 0.0:
         driver.brush_rpm = int(round(val))
         driver._ros2_brush_rpm_ts = time.monotonic()
+        caps = getattr(driver, "bridge_caps", None)
+        if isinstance(caps, dict) and "brush_rpm" in caps:
+            caps["brush_rpm_live"] = True
 
 
 def publish_ros2_float(driver, attr: str, value: float) -> bool:
@@ -287,13 +326,29 @@ def _is_ev_set(cancel_ev) -> bool:
     return cancel_ev is not None and cancel_ev.is_set()
 
 
+def _rclpy_ctx_down() -> bool:
+    import sys
+    mod = sys.modules.get("rclpy")
+    ok_fn = getattr(mod, "ok", None) if mod is not None else None
+    return bool(callable(ok_fn) and not ok_fn())
+
+
+def _sleep_fast_miss(t0: float, deadline: float) -> None:
+    if (time.monotonic() - t0) < 0.02:
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+
 def _service_ready_step(client, deadline: float, cancel_ev) -> str:
     if _is_ev_set(cancel_ev):
         return "cancelled"
     rem = deadline - time.monotonic()
-    if rem <= 0.0:
+    if rem <= 0.0 or _rclpy_ctx_down():
         return "unavailable"
-    return "ready" if client.wait_for_service(timeout_sec=min(0.25, rem)) else ""
+    t0 = time.monotonic()
+    if client.wait_for_service(timeout_sec=min(0.25, rem)):
+        return "ready"
+    _sleep_fast_miss(t0, deadline)
+    return ""
 
 
 def _wait_service_ready(client, timeout_s: float, cancel_ev) -> str:

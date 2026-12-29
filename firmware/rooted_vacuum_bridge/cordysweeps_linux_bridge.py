@@ -154,13 +154,21 @@ class CordySweepsBridgeServer:
         self._tx_buf, ok = _flush_tx_bytes(self._client_sock, self._tx_buf)
         return ok
 
+    @staticmethod
+    def _is_known_reply(out: list) -> bool:
+        return not (len(out) == 1 and str(out[0]).startswith("#E UNKNOWN_CMD"))
+
     def _process_rx_chunk(self, chunk: bytes, buf: str) -> tuple:
         if len(buf) + len(chunk) > _MAX_RX_BUF_BYTES:
             return "", False
         lines, rest = _drain_lines(buf + chunk.decode("utf-8", errors="ignore"))
-        if lines:
+        replies, any_known = [], False
+        for line in lines:
+            out = self.session.handle_line(line)
+            any_known = any_known or self._is_known_reply(out)
+            replies.extend(out)
+        if any_known:
             self._last_rx_ts = time.monotonic()
-        replies = [r for line in lines for r in self.session.handle_line(line)]
         return rest, self._queue_frames(replies)
 
     def _read_client(self, buf: str) -> tuple:

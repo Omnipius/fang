@@ -419,14 +419,23 @@ def poll_recharge_reading(runner, os_mod, parse_float, norm_state, valid_fuel, h
     return _ha_recharge_reading(runner, parse_float, norm_state, valid_fuel, ha_entity_for, ha_get_state, ha_press_button)
 
 
+def _valid_robot_entry(item) -> bool:
+    return isinstance(item, dict) and bool(item.get("id"))
+
+
 def _robot_matches_id(item, aid: str) -> bool:
     return isinstance(item, dict) and item.get("id") == aid
 
 
 def _pick_active_robot_entry(data: dict) -> dict:
     aid = str(data.get("active_robot") or "").strip()
-    robots = data.get("robots") if isinstance(data.get("robots"), list) else []
-    return next((r for r in robots if _robot_matches_id(r, aid)), {})
+    robots = data["robots"]
+    return next((r for r in robots if _robot_matches_id(r, aid)), robots[0])
+
+
+def _valid_robots_payload(data) -> bool:
+    robots = data.get("robots") if isinstance(data, dict) else None
+    return isinstance(robots, list) and bool(robots) and all(_valid_robot_entry(r) for r in robots)
 
 
 def _read_active_robot_readonly() -> tuple:
@@ -440,7 +449,13 @@ def _read_active_robot_readonly() -> tuple:
             data = json.load(fp)
     except Exception:
         return {}, True
-    return (_pick_active_robot_entry(data), False) if isinstance(data, dict) else ({}, True)
+    return (_pick_active_robot_entry(data), False) if _valid_robots_payload(data) else ({}, True)
+
+
+def _clamp_finite_pct(raw_fuel) -> float:
+    import math
+    val = float(raw_fuel)
+    return round(max(0.0, min(100.0, val)), 1) if math.isfinite(val) else 0.0
 
 
 def calibrate_recharge_fuel(mgr, raw_fuel: float, calibrate_fn) -> float:
@@ -450,6 +465,6 @@ def calibrate_recharge_fuel(mgr, raw_fuel: float, calibrate_fn) -> float:
     rec, corrupt = _read_active_robot_readonly()
     is_ros2 = _is_ros2_cmd_vel_backend(mgr)
     if corrupt:
-        return round(max(0.0, min(100.0, float(raw_fuel))), 1) if is_ros2 else float(calibrate_fn(raw_fuel))
+        return _clamp_finite_pct(raw_fuel) if is_ros2 else float(calibrate_fn(raw_fuel))
     prof = battery_profile_for_robot(rec, is_ros2)
     return float(_cal_pct(raw_fuel, profile=prof)) if prof else float(calibrate_fn(raw_fuel))

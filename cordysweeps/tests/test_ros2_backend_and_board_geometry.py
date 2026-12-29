@@ -221,5 +221,42 @@ class TestRos2BackendAndBoardGeometry(unittest.TestCase):
             be._halt_on_dock_power(d_dk)
         self.assertEqual((d_dk.vacuum_on, dk_ev.is_set(), stopped), (False, False, []))
 
+    def test_live_caps_stop_seq_battery_profile_and_service_ready_backoff(self):
+        import math, threading, time as _t
+        from driver.robot_backend_ros2 import (
+            _service_ready_step, activate_locked_maneuver, bump_stop_cancel_seq,
+            ingest_ros2_brush_rpm, live_bridge_caps, ros2_calibrated_fuel_pct, snapshot_and_cancel_goal,
+        )
+        from web.mission_helpers_ops import _pick_active_robot_entry, _valid_robots_payload, calibrate_recharge_fuel
+        drv = type("D", (), {"bridge_caps": {"proto": 0, "brush_rpm": True, "brush_rpm_live": False}, "_ros2_brush_rpm_ts": 0.0})()
+        self.assertFalse(live_bridge_caps(drv)["brush_rpm_live"])
+        ingest_ros2_brush_rpm(drv, type("M", (), {"data": 1200.0})())
+        self.assertTrue(live_bridge_caps(drv)["brush_rpm_live"])
+        drv._ros2_brush_rpm_ts = _t.monotonic() - 20.0
+        self.assertFalse(live_bridge_caps(drv)["brush_rpm_live"])
+        ev = threading.Event()
+        md = type("M", (), {"goal_cancel_ev": ev, "busy_maneuver": None, "cancel_active_goal": lambda self: self.goal_cancel_ev.set()})()
+        pre = snapshot_and_cancel_goal(md)
+        self.assertTrue(ev.is_set())
+        bump_stop_cancel_seq(md)
+        self.assertEqual(activate_locked_maneuver(md, "undock", pre), "Cancelled by stop")
+        self.assertTrue(ev.is_set())
+        pre2 = snapshot_and_cancel_goal(md)
+        self.assertEqual(activate_locked_maneuver(md, "undock", pre2), "")
+        self.assertEqual((md.busy_maneuver, ev.is_set()), ("undock", False))
+        with patch.dict(os.environ, {"NEATO_BATT_PROFILE": "neato_d3_liion_degraded"}):
+            self.assertLess(ros2_calibrated_fuel_pct(80.0), 70.0)
+        self.assertEqual(_pick_active_robot_entry({"active_robot": "missing", "robots": [{"id": "first"}]}), {"id": "first"})
+        self.assertFalse(_valid_robots_payload({"robots": []}))
+        with patch("web.standby_helpers._is_ros2_cmd_vel_backend", return_value=True), patch("web.mission_helpers_ops._read_active_robot_readonly", return_value=({}, True)):
+            self.assertEqual(calibrate_recharge_fuel(object(), math.nan, lambda _v: 50.0), 0.0)
+        fake_rcl = type("R", (), {"ok": staticmethod(lambda: False)})()
+        with patch.dict("sys.modules", {"rclpy": fake_rcl}):
+            self.assertEqual(_service_ready_step(None, _t.monotonic() + 2.0, None), "unavailable")
+        cli_imm = type("C", (), {"wait_for_service": lambda self, timeout_sec=0.1: False})()
+        with patch("driver.robot_backend_ros2._rclpy_ctx_down", return_value=False), patch("driver.robot_backend_ros2.time.sleep") as m_sl:
+            self.assertEqual(_service_ready_step(cli_imm, _t.monotonic() + 2.0, None), "")
+            m_sl.assert_called_once()
+
 if __name__ == "__main__":
     unittest.main()

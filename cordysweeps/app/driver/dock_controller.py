@@ -482,18 +482,19 @@ class DockControllerMixin:
         docked, attempts_used = self._lidar_dock_servo()
         return docked, f"Dock contact ext_pwr={self.ext_pwr} vext={self.vext_v:.2f}V ({self.dock_result}), attempts={attempts_used}, amcl={self.amcl_pose}, odom=({self.odom_x:.2f},{self.odom_y:.2f})"
 
-    def srv_dock(self, req, res):
+    def _run_dock_locked(self, res, pre_seq: int):
         from driver.dock_controller_helpers import maybe_ros2_dock
+        from driver.robot_backend_ros2 import activate_locked_maneuver
         if dock_abort_if_unengaged(self, res): return res
-        self.cancel_active_goal(); self.goal_cancel_ev.clear()
-        with self.ctrl_lock:
-            if dock_abort_if_unengaged(self, res): return res
-            self.busy_maneuver = "dock_nav"
-            try:
-                if not maybe_ros2_dock(self, res):
-                    res.success, res.message = self._run_dock_sequence()
-            except Exception as exc:
-                self.last_error, res.success, res.message = str(exc), False, f"Dock error: {exc}"
-            finally:
-                self.busy_maneuver = None
+        if (err := activate_locked_maneuver(self, "dock_nav", pre_seq)): res.success, res.message = False, err; return res
+        try:
+            if not maybe_ros2_dock(self, res): res.success, res.message = self._run_dock_sequence()
+        except Exception as exc: self.last_error, res.success, res.message = str(exc), False, f"Dock error: {exc}"
+        finally: self.busy_maneuver = None
         return res
+
+    def srv_dock(self, req, res):
+        from driver.robot_backend_ros2 import snapshot_and_cancel_goal
+        if dock_abort_if_unengaged(self, res): return res
+        pre_seq = snapshot_and_cancel_goal(self)
+        with self.ctrl_lock: return self._run_dock_locked(res, pre_seq)

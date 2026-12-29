@@ -356,6 +356,8 @@ class DriverServicesMixin:
         return res
 
     def srv_stop(self, req, res):
+        from driver.robot_backend_ros2 import bump_stop_cancel_seq
+        bump_stop_cancel_seq(self)
         if maybe_backend_trigger(self, "stop", res): return res
         from driver.mapping_lifecycle_helpers import stop_active_background_tasks
         self.cancel_active_goal(); stop_active_background_tasks(self)
@@ -479,11 +481,12 @@ class DriverServicesMixin:
         return True, f"Undocked to odom=({self.odom_x:.2f}, {self.odom_y:.2f}), ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V"
 
     def _run_undock_guarded(self, res):
-        from driver.dock_controller_helpers import cancel_and_clear_goal, maybe_ros2_undock, undock_abort_reason
-        cancel_and_clear_goal(self)
+        from driver.dock_controller_helpers import maybe_ros2_undock, undock_abort_reason
+        from driver.robot_backend_ros2 import activate_locked_maneuver, snapshot_and_cancel_goal
+        pre_seq = snapshot_and_cancel_goal(self)
         with self.ctrl_lock:
-            if (reason := undock_abort_reason(self)): res.success, res.message = False, reason; return res
-            self.busy_maneuver = "undock"
+            if (reason := undock_abort_reason(self) or activate_locked_maneuver(self, "undock", pre_seq)):
+                res.success, res.message = False, reason; return res
             try:
                 if not maybe_ros2_undock(self, res): res.success, res.message = self._run_undock_move()
             except Exception as exc: self.last_error = str(exc); res.success, res.message = False, f"Undock error: {exc}"

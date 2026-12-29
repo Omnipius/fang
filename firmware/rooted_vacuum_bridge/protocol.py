@@ -119,6 +119,9 @@ class BridgeProtocolSession:
             "#STOP_WHEELS": self._cmd_stop_wheels,
             "#CLEAR_ERR": self._cmd_clear_err,
             "#UART_RECOVER": self._cmd_uart_recover,
+            "#PATH": lambda: (self._halt_wheels_only(), ["#E BAD_PATH"])[1],
+            "#DOCK_BACK": lambda: self._cmd_dock_back(""),
+            "#EDGE_HOLD": lambda: ["#ACK EDGE_HOLD"],
             "Clean Stop": self._cmd_stop,
         }
 
@@ -136,9 +139,8 @@ class BridgeProtocolSession:
             ("#ROTATE_REL ", self._cmd_rotate_rel),
             ("#ROTATE ", self._cmd_rotate),
             ("#PATH ", self._cmd_path),
-            ("#PATH", lambda _a: (self._halt_wheels_only(), ["#E BAD_PATH"])[1]),
-            ("#EDGE_HOLD", lambda _a: ["#ACK EDGE_HOLD"]),
-            ("#DOCK_BACK", self._cmd_dock_back),
+            ("#EDGE_HOLD ", lambda _a: ["#ACK EDGE_HOLD"]),
+            ("#DOCK_BACK ", self._cmd_dock_back),
             ("#DOCK_STEER ", self._cmd_dock_steer),
             ("SetMotor ", lambda _a: ["#ACK MOTOR"]),
         ]

@@ -5821,5 +5821,34 @@ test('robot-switch asset recovery, mapping refresh ordering, cleaned abort, and 
   ctx.sandbox.handleStaleCalibActionRes({ saved: true }, vm.runInContext('pollEpoch', ctx.sandbox) - 1);
   await new Promise(r => setImmediate(r));
   assert.equal(metaCalls, callsBefore);
+  // refreshMetaWithNotice skips loadMeta entirely when myEp is stale
+  ctx.sandbox.refreshMetaWithNotice(vm.runInContext('pollEpoch', ctx.sandbox) - 1);
+  await new Promise(r => setImmediate(r));
+  assert.equal(metaCalls, callsBefore);
+  // keepoutSyncWarnMsg never masks sync failure with benign r.message
+  assert.equal(ctx.sandbox.keepoutSyncWarnMsg({ keepout_sync_ok: false, keepout_sync_msg: '', message: 'Map saved' }), 'Keep-out mask sync failed');
+  // finishZoneMutation still toasts koWarn when refreshZones returns non-throwing false
+  toast.innerText = '';
+  const origRZ = ctx.sandbox.refreshZones;
+  ctx.sandbox.refreshZones = async () => false;
+  await ctx.sandbox.finishZoneMutation(vm.runInContext('pollEpoch', ctx.sandbox), 'KO sync still failed');
+  assert.equal(toast.innerText, 'KO sync still failed');
+  ctx.sandbox.refreshZones = origRZ;
+  // finishSwitchRobotOk toasts fallback when loadMeta returns non-throwing false instead of silent lockout
+  toast.innerText = '';
+  ctx.sandbox.loadMeta = async () => false;
+  await ctx.sandbox.finishSwitchRobotOk({ robots: [{ id: 'r1', name: 'Bot1' }], active_robot: 'r1', robot: { id: 'r1', name: 'Bot1' } }, 'r1');
+  assert.match(toast.innerText, /failed to reload map\/zones/);
+  ctx.sandbox.loadMeta = origLoadMeta;
+  // finishCalibSaveRes suppresses unattributed toast when pollEpoch changed
+  toast.innerText = '';
+  vm.runInContext('document.getElementById("calib_modal").open = false;', ctx.sandbox);
+  await ctx.sandbox.finishCalibSaveRes({ success: true }, 'Old bot saved', 'fail', 0, 0, false, null, vm.runInContext('pollEpoch', ctx.sandbox) - 1, 'bot_a');
+  assert.equal(toast.innerText, '');
+  // handlePlanAbort clears stuck startMsg even while isRobotBusyForPlan() is true
+  foot.innerText = 'Computing route preview...';
+  vm.runInContext('planBusyKind = ""; st.mission = { state: "running" };', ctx.sandbox);
+  ctx.sandbox.handlePlanAbort({ timedOut: false, startMsg: 'Computing route preview...' }, 99, vm.runInContext('pollEpoch', ctx.sandbox));
+  assert.equal(foot.innerText, 'Path planning cancelled.');
   assert.ok(metaCalls >= 0);
 });

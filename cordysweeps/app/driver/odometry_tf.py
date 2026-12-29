@@ -298,7 +298,7 @@ class OdometryTfMixin:
             "scan_age_s": self._scan_age_s(),
             "vacuum_on": self.vacuum_on, "brush_on": self.brush_on,
             "side_brush_on": bool(getattr(self, "side_brush_on", False)),
-            "bridge_caps": dict(getattr(self, "bridge_caps", {})),
+            "bridge_caps": __import__("driver.robot_backend_ros2", fromlist=["live_bridge_caps"]).live_bridge_caps(self),
             "vac_rpm": self.vac_rpm, "brush_rpm": self.brush_rpm,
             "wall_sensor_mm": round(self.wall_sensor_mm, 1),
             "lds_wall_gap_mm": round(float(getattr(self, "lds_wall_gap_mm", -1.0)), 1),

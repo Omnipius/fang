@@ -365,6 +365,13 @@ class FirmwareBridgeContractTests(unittest.TestCase):
         srv._last_rx_ts = 12.5
         self.assertEqual(srv._process_rx_chunk(b'junk_no_delim', ''), ('junk_no_delim', True))
         self.assertEqual(srv._last_rx_ts, 12.5)
+        self.assertEqual(srv._process_rx_chunk(b'#UNKNOWN\n', ''), ('', True))
+        self.assertEqual(srv._last_rx_ts, 12.5)
+        self.assertEqual(srv._process_rx_chunk(b'#PING\n', ''), ('', True))
+        self.assertGreater(srv._last_rx_ts, 12.5)
+        self.assertTrue(sess.handle_line('#PATH_FOO')[0].startswith('#E UNKNOWN_CMD'))
+        self.assertTrue(sess.handle_line('#DOCK_BACK_CANCEL')[0].startswith('#E UNKNOWN_CMD'))
+        self.assertEqual(sess.handle_line('#DOCK_BACK'), ['#ACK DOCK_BACK'])
         self.assertEqual(srv._process_rx_chunk(b'x' * (_MAX_RX_BUF_BYTES + 1), ''), ('', False))
 
 

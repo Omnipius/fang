@@ -207,10 +207,9 @@ class StandardRos2Backend(CommonRobotBackend):
         return True, "Disengaged ROS 2 backend"
 
     def stop(self) -> tuple[bool, str]:
-        d = self.driver
-        self._cancel_driver_goal(d)
-        self._publish_twist(0.0, 0.0)
-        publish_ros2_motors_off(d)
+        from driver.robot_backend_ros2 import bump_stop_cancel_seq
+        d = self.driver; bump_stop_cancel_seq(d); self._cancel_driver_goal(d)
+        self._publish_twist(0.0, 0.0); publish_ros2_motors_off(d)
         d.vacuum_on = d.brush_on = d.side_brush_on = False
         return True, "Stopped ROS 2 /cmd_vel robot"
 
@@ -353,9 +352,8 @@ class StandardRos2Backend(CommonRobotBackend):
         if math.isfinite(pct):
             scaled = pct * 100.0 if 0.0 <= pct <= 1.05 else pct
             val = max(0.0, min(100.0, scaled))
-            d.raw_fuel_pct = round(val, 1)
-            d.fuel_pct = round(val, 1)
-            d.fuel_valid = True
+            from driver.robot_backend_ros2 import ros2_calibrated_fuel_pct
+            d.raw_fuel_pct = round(val, 1); d.fuel_pct = ros2_calibrated_fuel_pct(val); d.fuel_valid = True
         status = getattr(msg, "power_supply_status", 0)
         self._apply_battery_status(d, status)
         if status in (1, 4):
