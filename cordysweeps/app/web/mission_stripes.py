@@ -488,7 +488,7 @@ class MissionStripesMixin:
         return ensure_dock_engaged_impl(self, rs, self._finalize_remap_save)
 
     def _maybe_final_dock(self, rs: dict):
-        if not can_final_dock(rs, self.cancel_ev.is_set(), bool(self.mgr.latest_status.get("wheel_drops"))):
+        if not can_final_dock(rs, self.cancel_ev.is_set(), bool(self.mgr.latest_status.get("wheel_drops")), mgr=self.mgr):
             return
         if not self._ensure_dock_engaged(rs):
             return

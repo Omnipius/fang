@@ -167,6 +167,15 @@ class EspTransportMixin:
     def _should_spawn_passive_reconnect(self, was_passive: bool) -> bool:
         return was_passive and not self.rx_stop_ev.is_set() and not getattr(self, "_passive_reconnecting", False)
 
+    def _wake_waiters_disconnect(self):
+        for attr in ("goal_cancel_ev", "edge_done_ev", "move_done_ev", "rotate_done_ev", "dock_ev"):
+            ev = getattr(self, attr, None)
+            if ev is not None:
+                ev.set()
+        notify = getattr(self, "_notify_motion", None)
+        if callable(notify):
+            notify()
+
     def _handle_disconnect(self):
         was_passive = bool(getattr(self, "passive_mapping", False))
         self._last_disconnect_ts = time.monotonic()
@@ -174,8 +183,7 @@ class EspTransportMixin:
         self.engaged = self.vacuum_on = self.brush_on = self.side_brush_on = False
         self.auto_mode = False
         self.passive_mapping = False
-        self.goal_cancel_ev.set()
-        self.edge_done_ev.set()
+        EspTransportMixin._wake_waiters_disconnect(self)
         self._close_sock_quiet()
         if self._should_spawn_passive_reconnect(was_passive):
             self._spawn_passive_reconnect()

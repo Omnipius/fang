@@ -311,6 +311,10 @@ class FrameEventsMixin:
             self._wake_motion_interlock()
             self.get_logger().warning(f"[MOTOR_CUTOFF] {ev} -> cleared rear clear window and woke motion waiters")
             return True
+        if ev == "MOTOR_INTERLOCK raw":
+            self.last_error = f"Motor cutoff ({ev})"
+            self.get_logger().warning(f"[MOTOR_CUTOFF] {ev} -> raw motor command interlocked")
+            return True
         attr = self._motor_cutoff_attr(ev)
         if not attr:
             return False
@@ -331,7 +335,15 @@ class FrameEventsMixin:
         else:
             self._handle_cliff_meta_ev(ev)
 
+    def _warn_bridge_meta(self, ev: str):
+        log_fn = getattr(self, "get_logger", None)
+        if callable(log_fn):
+            log_fn().warning(f"[{ev}] Bridge reported {ev}")
+
     def _handle_cliff_meta_ev(self, ev: str):
+        if ev in ("CLIFF_HOLD", "AUX_FULL"):
+            FrameEventsMixin._warn_bridge_meta(self, ev)
+            return
         if not ev.startswith("CLIFF "):
             return
         self.vacuum_on = False
@@ -339,7 +351,7 @@ class FrameEventsMixin:
         self.side_brush_on = False
         self.last_error = f"Cliff hazard ({ev})"
         self._stamp_cliff_hazard(ev)
-        self._signal_event_attr("goal_cancel_ev")
+        self._wake_motion_interlock()
 
     def _dispatch_event_frame(self, ev: str):
         self.last_event = ev

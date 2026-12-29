@@ -463,3 +463,33 @@ def check_direct_tilt_hazard(node, now_c: float) -> bool:
         return _check_direct_tilt_locked(node, now_c)
 
 
+def spin_alive(drv) -> bool:
+    ce = getattr(drv, "goal_cancel_ev", None)
+    return can_spin_relocalize(drv.engaged, drv.auto_mode, drv.sock, drv.wheel_drops) and not (ce is not None and ce.is_set())
+
+
+def wait_spin_ev(drv, ev, timeout_s: float) -> bool:
+    if hasattr(drv, "_wait_motion_ev"):
+        return drv._wait_motion_ev(ev, timeout_s) not in ("cancelled", "fault", "timeout") and spin_alive(drv)
+    ok = ev.wait(timeout=timeout_s)
+    if not ok:
+        drv._send_line("#STOP_WHEELS")
+    return bool(ok and spin_alive(drv))
+
+
+def _one_spin_sweep(drv, ang: float) -> bool:
+    if not spin_alive(drv):
+        return False
+    drv.rotate_done_ev.clear()
+    drv._send_line(f"#ROTATE_REL {ang:.4f}")
+    if not wait_spin_ev(drv, drv.rotate_done_ev, 5.0):
+        return False
+    drv._wait_fresh_scan(timeout=2.5)
+    return True
+
+
+def run_spin_sweeps(drv) -> None:
+    if _one_spin_sweep(drv, 0.60) and _one_spin_sweep(drv, -0.60) and spin_alive(drv):
+        drv._clear_costmaps()
+
+

@@ -342,7 +342,7 @@ class Nav2Manager(MappingManagerMixin):
     def dock_with_reconnect(self, context: str = "docking", cancel_ev=None, max_disconnect_retries: int = 2) -> dict:
         """Dock via /internal/dock, recovering and retrying if a transient bridge disconnect occurs."""
         from web.bridge_op_guards import begin_dock_flag, end_dock_flag; from web.standby_helpers import dock_backend_blocked_err
-        if (bk_err := dock_backend_blocked_err()) is not None: return bk_err
+        if (bk_err := dock_backend_blocked_err(self)) is not None: return bk_err
         begin_dock_flag(self)
         if self.mqtt_bridge: self.mqtt_bridge.publish_state()
         try: return self._dock_attempt_loop(context, cancel_ev, max_disconnect_retries)

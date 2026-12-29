@@ -284,7 +284,7 @@ def _auto_cal_busy_msg(mgr, mission, calibrator) -> str:
     return _auto_cal_job_busy_msg(mgr, mission)
 def _do_auto_cal_start_locked(mgr, mission, calibrator) -> dict:
     from web.standby_helpers import backend_op_blocked_err
-    if (bk := backend_op_blocked_err("Auto-calibration", "; use manual calibration values.")) is not None: return bk
+    if (bk := backend_op_blocked_err("Auto-calibration", "; use manual calibration values.", mgr=mgr)) is not None: return bk
     busy = _auto_cal_busy_msg(mgr, mission, calibrator)
     if busy: return {"success": False, "message": busy, "_status": 409}
     err = _ensure_started_for_cal(mgr) or _ensure_engaged_for_cal(mgr)

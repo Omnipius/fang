@@ -335,9 +335,9 @@ def _has_sup_token(os_mod) -> bool:
 
 
 def _should_poll_tcp(runner, os_mod) -> bool:
-    from web.standby_helpers import _is_ros2_cmd_vel_backend
+    from web.standby_helpers import _store_corrupt_or_ros2
     mgr = getattr(runner, "mgr", None)
-    if _is_ros2_cmd_vel_backend(mgr):
+    if _store_corrupt_or_ros2(mgr):
         return False
     if mgr is None or not _robot_host_port(mgr)[0]:
         return False

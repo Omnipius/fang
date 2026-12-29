@@ -131,6 +131,45 @@ class InterlockAndUndockSafetyTests(unittest.TestCase):
         BumperSensorsMixin._drive_escape_move(drv, "#MOVE -50 60", 1.0, 0.5)
         self.assertEqual(drv._sent, [])
 
+    def test_dock_recover_and_spin_relocalize_abort_on_cancel(self):
+        from driver.localization import LocalizationMixin
+        drv = _make_base_driver()
+        drv.goal_cancel_ev.set()
+        drv.dock_staging_yaw = 1.5
+        drv.amcl_pose = [0.0, 0.0, 0.0]
+        drv._dock_alive = lambda: DockControllerMixin._dock_alive(drv)
+        drv._stationary_pose_fix = lambda **_kw: None
+        DockControllerMixin._dock_recover_lost(drv, "dock_retry")
+        LocalizationMixin._spin_relocalize(drv)
+        self.assertEqual(drv._sent, [])
+
+    def test_dock_abort_beats_rear_bump_and_skips_sleep_on_wheel_drop(self):
+        drv = _make_base_driver()
+        drv.dock_result = "DOCK_REAR_BUMP"
+        drv.wheel_drops = True
+        drv._dock_no_motion_detected = lambda _o: False
+        drv._dock_abort_reason = lambda: DockControllerMixin._dock_abort_reason(drv)
+        drv._eval_dock_backup_post_wait = lambda a, h: DockControllerMixin._eval_dock_backup_post_wait(drv, a, h)
+        drv._recover_dock_rear_bump = MagicMock(return_value="retry")
+        from unittest.mock import patch
+        with patch("driver.dock_controller.time.sleep") as mock_sleep:
+            self.assertEqual(DockControllerMixin._eval_dock_backup_result(drv, 1, True, (0.0, 0.0, 0.0)), "fail")
+        mock_sleep.assert_not_called()
+        drv._recover_dock_rear_bump.assert_not_called()
+
+    def test_undock_abort_checks_link_and_high_vext(self):
+        from driver.dock_controller_helpers import undock_move_aborted, wait_undock_ext_pwr_clear
+        drv = _make_base_driver()
+        drv.engaged = False
+        self.assertIn("Undock aborted", undock_move_aborted(drv))
+        drv2 = _make_base_driver()
+        drv2.sock = None
+        self.assertIn("Undock aborted", undock_move_aborted(drv2))
+        drv3 = _make_base_driver()
+        drv3.ext_pwr = 0
+        drv3.vext_v = 12.5
+        self.assertIn("still on external power", wait_undock_ext_pwr_clear(drv3, 0.05))
+
 
 if __name__ == "__main__":
     unittest.main()

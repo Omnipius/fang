@@ -46,21 +46,16 @@ class DockControllerMixin:
         return m
 
     def _dock_alive(self) -> bool:
-        return bool(self.engaged and self.sock and not self.wheel_drops)
+        ce = getattr(self, "goal_cancel_ev", None)
+        return bool(self.engaged and self.sock and not self.wheel_drops and not (ce is not None and ce.is_set()))
 
     def _dock_recover_lost(self, label: str):
         """Re-localize via Chamfer and square up to dock_staging_yaw when dock walls are lost."""
-        if not self._dock_alive():
-            return
+        from driver.dock_controller_helpers import dock_recover_rotate
+        if not self._dock_alive(): return
         self._stationary_pose_fix(label=label, wait_timeout=5.5)
-        if not self._dock_alive():
-            return
-        dyaw = wrap_angle(self.dock_staging_yaw - float(self.amcl_pose[2]))
-        if abs(dyaw) > 0.15:
-            self.rotate_done_ev.clear()
-            self._send_line(f"#ROTATE_REL {dyaw:.4f}")
-            self.rotate_done_ev.wait(timeout=6.0)
-            time.sleep(0.2)
+        if not self._dock_alive(): return
+        dock_recover_rotate(self, wrap_angle(self.dock_staging_yaw - float(self.amcl_pose[2])))
 
     def _clear_dock_step_events(self, ev):
         ev.clear()
@@ -319,11 +314,11 @@ class DockControllerMixin:
         return "WHEEL_DROP" if self.wheel_drops else ""
 
     def _eval_dock_backup_post_wait(self, attempt_num: int, has_more: bool) -> str:
-        if self.dock_result == "DOCK_REAR_BUMP":
-            return self._recover_dock_rear_bump(attempt_num, has_more)
         if (reason := self._dock_abort_reason()):
             self.get_logger().error(f"Dock attempt {attempt_num} hit {reason}; aborting dock")
             return "fail"
+        if self.dock_result == "DOCK_REAR_BUMP":
+            return self._recover_dock_rear_bump(attempt_num, has_more)
         if not self._dock_contacts_made():
             return self._backup_miss_outcome(attempt_num, has_more)
         self.get_logger().info(f"Docked cleanly via LIDAR + wiggle servo on attempt {attempt_num} (ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V)")
@@ -333,7 +328,7 @@ class DockControllerMixin:
         if self._dock_no_motion_detected(odom_before):
             self.get_logger().warning("[DOCK_NO_MOTION] ESP32 unresponsive during dock backup -> aborting for reconnect")
             return "fail"
-        if self.dock_result not in ("WHEEL_DROP", "MOTOR_INTERLOCK", "WATCHDOG"):
+        if not self._dock_abort_reason():
             time.sleep(0.75)
         return self._eval_dock_backup_post_wait(attempt_num, has_more)
 

@@ -169,12 +169,26 @@ class RobotBackendAndEnvDefaultsTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     nmh.build_launch_env()
                 err_dock = sh.backend_op_blocked_err("Dock")
-                self.assertEqual(err_dock["_status"], 500)
+                self.assertEqual(err_dock["_status"], 409)
                 self.assertIn("corrupt or unreadable", err_dock["message"])
+                ros2_mgr = SimpleNamespace(_robot_target_synced=True, active_robot_id="d8", robot_host="h", robot_port=9100, bridge_switch_entity="", robot_backend="ros2_cmd_vel")
+                err_r2 = sh.backend_op_blocked_err("Dock", mgr=ros2_mgr)
+                self.assertEqual(err_r2["_status"], 409)
+                self.assertIn("ros2_cmd_vel", err_r2["message"])
                 nd_mgr = SimpleNamespace(_robot_target_synced=True, active_robot_id="robot_b", robot_host="h", robot_port=9100, bridge_switch_entity="", robot_backend="esp32_bridge")
                 self.assertFalse(sh._is_ros2_cmd_vel_backend(nd_mgr))
+                self.assertFalse(sh._ha_poll_ready(nd_mgr, 999.0))
+                from web import config as wcfg, mission_helpers_ops as mho, mission_phase_helpers as mph, brush_guard as bg
+                self.assertFalse(mho._should_poll_tcp(SimpleNamespace(mgr=nd_mgr), os))
+                self.assertEqual(wcfg._resolved_bridge_target(None)[1], "")
+                self.assertFalse(mph.can_final_dock({"final_state": "done", "dock_after": True}, False, False, mgr=ros2_mgr))
+                with self.assertRaises(RuntimeError):
+                    rp.active_plan_kwargs(data_dir=tmp)
+                with self.assertRaises(RuntimeError):
+                    bg._profile_stall_rpm()
                 with patch("web.config.BRIDGE_SWITCH", ""):
                     self.assertEqual(sh._standby_sw_overridden(nd_mgr), ("", True))
+                    self.assertEqual(sh._standby_sw_overridden(None), ("", True))
         mgr = SimpleNamespace(_robot_target_synced=True, robot_host="h", robot_port=9100, bridge_switch_entity="", robot_backend="esp32_bridge", _standby_gen=0, last_known_fuel_pct=88.0, last_known_raw_fuel_pct=90.0, last_known_ext_pwr=1, last_known_charging=1, _ha_standby_ts=1.0, _tcp_standby_ts=1.0, _dock_snap_ext_pwr=1, standby_fuel_live=True, robot_name="Bot", suction_preset="normal")
         rr._sync_active_mgr_fields(mgr, None, {"name": "Bot", "host": "h", "port": 9100, "bridge_switch_entity": "", "model": "neato_d8_d10", "robot_backend": "ros2_cmd_vel", "tuning": {}})
         self.assertEqual((mgr.robot_backend, mgr.last_known_fuel_pct, mgr.standby_fuel_live), ("ros2_cmd_vel", None, False))

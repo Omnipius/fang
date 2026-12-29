@@ -78,12 +78,18 @@ def _mgr_is_non_default_robot(mgr) -> bool:
     return is_non_default_active_robot()
 
 
+def _unsynced_standby_sw() -> tuple:
+    from web.config import BRIDGE_SWITCH
+    from robot_tuning_env import active_robot_backend_state
+    return ("", True) if active_robot_backend_state()[1] else (BRIDGE_SWITCH, False)
+
+
 def _standby_sw_overridden(mgr) -> tuple:
     from web.config import BRIDGE_SWITCH
     from robot_profiles_helpers import active_target_override
     _h, _p, ov_sw = active_target_override(mgr)
     if ov_sw is None:
-        return BRIDGE_SWITCH, False
+        return _unsynced_standby_sw()
     if ov_sw == "" and BRIDGE_SWITCH == "" and _mgr_is_non_default_robot(mgr):
         return "", True
     return ov_sw, (ov_sw != BRIDGE_SWITCH)
@@ -91,6 +97,8 @@ def _standby_sw_overridden(mgr) -> tuple:
 
 def _ha_poll_ready(mgr, now: float) -> bool:
     from web.config import SUPERVISOR_TOKEN
+    if _store_corrupt_or_ros2(mgr):
+        return False
     sw, ov = _standby_sw_overridden(mgr)
     if not (SUPERVISOR_TOKEN and _has_ha_standby_target(sw, sw_overridden=ov)):
         return False
@@ -169,34 +177,41 @@ def _store_corrupt_or_ros2(mgr=None) -> bool:
     return _is_ros2_cmd_vel_backend(mgr) or bool(active_robot_backend_state()[1])
 
 
-def backend_op_blocked_err(op_name: str, extra_msg: str = ""):
-    if _is_ros2_cmd_vel_backend():
+def backend_op_blocked_err(op_name: str, extra_msg: str = "", mgr=None):
+    if _is_ros2_cmd_vel_backend(mgr):
         return {"success": False, "message": f"{op_name} is not supported on ros2_cmd_vel backend{extra_msg}", "_status": 409}
     from robot_tuning_env import active_robot_backend_state
     _bk, err = active_robot_backend_state()
     if err:
-        return {"success": False, "message": f"{op_name} blocked: {err}", "_status": 500}
+        return {"success": False, "message": f"{op_name} blocked: {err}", "_status": 409}
     return None
 
 
 def do_uart_recover(mgr) -> dict:
-    if (bk := backend_op_blocked_err("UART recovery")) is not None:
+    if (bk := backend_op_blocked_err("UART recovery", mgr=mgr)) is not None:
         return bk
     return mgr.call_driver("POST", "/internal/uart_recover", {}, 35.0)
 
 
-def dock_backend_blocked_err():
-    return backend_op_blocked_err("Dock")
+def dock_backend_blocked_err(mgr=None):
+    return backend_op_blocked_err("Dock", mgr=mgr)
 
 
-def undock_backend_blocked_err():
-    return backend_op_blocked_err("Undock")
+def undock_backend_blocked_err(mgr=None):
+    return backend_op_blocked_err("Undock", mgr=mgr)
+
+
+def undock_skip_or_err(mgr) -> tuple:
+    if mgr.latest_status.get("ext_pwr", 0) != 1 or _is_ros2_cmd_vel_backend(mgr):
+        return True, ""
+    blk = undock_backend_blocked_err(mgr)
+    return (False, blk["message"]) if blk is not None else (False, "")
 
 
 async def handle_undock_req(ctx):
     from aiohttp import web
     from web.routes_control import run_reserved_bridge_op
-    if (bk := undock_backend_blocked_err()) is not None:
+    if (bk := undock_backend_blocked_err(ctx["mgr"])) is not None:
         return web.json_response({"success": False, "message": bk["message"]}, status=bk.get("_status", 409))
     return await run_reserved_bridge_op(ctx, "undock", lambda: ctx["mgr"].call_driver("POST", "/internal/undock", None, 35.0))
 

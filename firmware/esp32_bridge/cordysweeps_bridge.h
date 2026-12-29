@@ -1303,7 +1303,8 @@ inline void clear_interlocked_cmd_state(const std::string &cmd) {
   if (aux_has_wheel_activate(cmd)) {
     rear_clear_until_ms = 0;
     rear_clear_recovery_cmd.clear();
-    if (!aux_queue_has_wheel_activate() && ctrl_mode == MODE_IDLE) {
+    if (!aux_queue_has_wheel_activate() && ctrl_mode == MODE_IDLE &&
+        !wheels_moving && !pending_stop_wheels) {
       clear_wheels_after_stop();
     }
     emit_frame("#E MOTOR_INTERLOCK wheels\x1A");
@@ -4878,7 +4879,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       ctrl_mode = MODE_VEL;
       side_graze_until_ms = 0;
       move_allow_rear_touch = false;
-      pending_stop_wheels = false;
+      if (v != 0.0f || w != 0.0f) pending_stop_wheels = false;
       rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear();
       retract_hold_until_ms = 0;
       cliff_retract_hold_until_ms = 0;
@@ -5315,6 +5316,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       emit_frame("#E MOTOR_INTERLOCK raw\x1A");
       return;
     }
+    if (managed_mode && wheel_act && reject_if_analog_refresh_pending()) return;
     bool no_desired_clean = (desired_vac_pct == 0 && desired_brush_rpm == 0 && desired_side_brush_pct == 0);
     bool is_wheel_stop = has_wheel_ctrl && !wheel_nz && !activates;
     if (managed_mode) {

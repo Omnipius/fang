@@ -18,39 +18,28 @@ from driver.localization_helpers import (
     guard_scan_too_fast, has_motion_transport, is_drift_or_pending, is_stationary_vel, is_stopped_odom,
     is_tier2_large_step, live_env_mode_for, mapping_feed_vel, odom_kw_dict,
     rear_impact_metrics_ok, rear_impact_ok, recent_bumper_mask_if_fresh,
-    reloc_missing_map_reason, reloc_rejected_payload, scan_odom_valid, stationary_skip_due,
-    stop_ev_is_set, stop_wheels_for_guard, terrain_hazard_eligible, tier1_gains, trip_terrain_hazard, turret_extent_rear_m,
+    reloc_missing_map_reason, reloc_rejected_payload, run_spin_sweeps, scan_odom_valid, spin_alive, stationary_skip_due,
+    stop_ev_is_set, stop_wheels_for_guard, terrain_hazard_eligible, tier1_gains, trip_terrain_hazard, turret_extent_rear_m, wait_spin_ev,
 )
 
 
 class LocalizationMixin:
     def _try_back_for_spin(self) -> bool:
         lo, hi = float(getattr(self, "lds_min_range_m", 0.16)), float(getattr(self, "lds_max_range_m", 5.05))
-        t_rear = turret_extent_rear_m(getattr(self, "kinematics", None)) + 0.095
-        if not self._rear_spin_clear(lo, hi, t_rear):
+        if not self._rear_spin_clear(lo, hi, turret_extent_rear_m(getattr(self, "kinematics", None)) + 0.095):
             self.get_logger().info("Skipping spin relocalize: boxed in around D-corners")
-            self._clear_costmaps()
-            return False
+            self._clear_costmaps(); return False
         self.get_logger().info("D-corner tight before spin relocalize -> backing 90mm first")
-        self.move_done_ev.clear()
-        self._send_line("#MOVE -90 70")
-        self.move_done_ev.wait(timeout=4.0)
+        self.move_done_ev.clear(); self._send_line("#MOVE -90 70")
+        if not wait_spin_ev(self, self.move_done_ev, 4.0): return False
         self._wait_fresh_scan(timeout=2.0)
-        return True
+        return spin_alive(self)
 
     def _spin_relocalize(self):
         """Perform small +/-0.60 rad sweeps with fresh scans to refresh AMCL and clear costmaps."""
-        if not can_spin_relocalize(self.engaged, self.auto_mode, self.sock, self.wheel_drops):
-            return
-        if self._front_corner_tight(None) and not self._try_back_for_spin():
-            return
+        if not spin_alive(self) or (self._front_corner_tight(None) and not self._try_back_for_spin()): return
         self.get_logger().info("Recovery spin relocalization (+/-0.60 rad)")
-        for ang in (0.60, -0.60):
-            self.rotate_done_ev.clear()
-            self._send_line(f"#ROTATE_REL {ang:.4f}")
-            self.rotate_done_ev.wait(timeout=5.0)
-            self._wait_fresh_scan(timeout=2.5)
-        self._clear_costmaps()
+        run_spin_sweeps(self)
 
     def _pose_from_scan_odom(self, scan_odom) -> tuple:
         if scan_odom is None:

@@ -54,9 +54,16 @@ def default_suction_preset() -> str:
     return raw if raw in ("eco", "normal", "turbo") else "normal"
 
 
+def _store_corrupt_bridge_override(ov_h):
+    from robot_tuning_env import active_robot_backend_state
+    return (ov_h or "", "") if active_robot_backend_state()[1] else None
+
+
 def _resolved_bridge_target(mgr=None) -> tuple:
     from robot_profiles_helpers import active_target_override
     ov_h, _ov_p, ov_sw = active_target_override(mgr)
+    if ov_sw is None and (bad := _store_corrupt_bridge_override(ov_h)) is not None:
+        return bad
     return (ov_h or ROBOT_HOST), (BRIDGE_SWITCH if ov_sw is None else ov_sw)
 
 

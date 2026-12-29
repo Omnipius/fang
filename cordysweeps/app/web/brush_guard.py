@@ -146,15 +146,12 @@ def _wait_nav_settled(runner, max_s: float = 0.6):
 
 
 def _profile_stall_rpm():
-    try:
-        from robot_profiles_helpers import has_robots_file
-        if not has_robots_file():
-            return None
-        from robot_profiles import get_active_robot
-        val = (get_active_robot().get("tuning") or {}).get("brush_stall_rpm")
-        return None if val is None else int(val)
-    except Exception:
+    from robot_profiles_helpers import has_robots_file
+    if not has_robots_file():
         return None
+    from robot_profiles import get_active_robot
+    val = (get_active_robot().get("tuning") or {}).get("brush_stall_rpm")
+    return None if val is None else int(val)
 
 
 def _resolve_stall_rpm(stall_rpm, fallback: int) -> int:

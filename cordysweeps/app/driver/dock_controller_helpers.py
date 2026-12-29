@@ -211,9 +211,17 @@ def apply_telem_power_and_drops(node, wd: bool, ep: int, mode: int = 0, vx_s: fl
     maybe_snap_docked_pose_on_ext_pwr(node, streak, mode, vx_s)
 
 
-def undock_move_aborted(drv) -> str:
+def _undock_interlock_tripped(drv) -> bool:
     cancel_ev = getattr(drv, "goal_cancel_ev", None)
-    if getattr(drv, "wheel_drops", False) or (cancel_ev is not None and cancel_ev.is_set()):
+    return bool(getattr(drv, "wheel_drops", False) or (cancel_ev is not None and cancel_ev.is_set()) or getattr(drv, "dock_result", None) in ("WHEEL_DROP", "MOTOR_INTERLOCK", "WATCHDOG"))
+
+
+def _undock_link_lost(drv) -> bool:
+    return (not getattr(drv, "engaged", True)) or getattr(drv, "sock", object()) is None
+
+
+def undock_move_aborted(drv) -> str:
+    if _undock_interlock_tripped(drv) or _undock_link_lost(drv):
         return f"Undock aborted: {getattr(drv, 'last_error', '') or 'safety interlock'}"
     return ""
 
@@ -224,8 +232,12 @@ def prepare_undock_wait(drv) -> None:
     drv.move_done_ev.clear()
 
 
+def _on_dock_pwr(drv) -> bool:
+    return drv.ext_pwr != 0 or float(getattr(drv, "vext_v", 0.0) or 0.0) >= 10.0
+
+
 def _undock_ext_pwr_still_on(drv) -> bool:
-    return drv.ext_pwr != 0 and not undock_move_aborted(drv)
+    return _on_dock_pwr(drv) and not undock_move_aborted(drv)
 
 
 def wait_undock_ext_pwr_clear(drv, timeout_s: float = 4.5) -> str:
@@ -234,4 +246,14 @@ def wait_undock_ext_pwr_clear(drv, timeout_s: float = 4.5) -> str:
         time.sleep(0.20)
     if (abort_msg := undock_move_aborted(drv)):
         return abort_msg
-    return f"Undock failed: robot still on external power (ext_pwr={drv.ext_pwr}, vext={drv.vext_v:.2f}V)" if drv.ext_pwr != 0 else ""
+    return f"Undock failed: robot still on external power (ext_pwr={drv.ext_pwr}, vext={drv.vext_v:.2f}V)" if _on_dock_pwr(drv) else ""
+
+
+def dock_recover_rotate(drv, dyaw: float) -> None:
+    if abs(dyaw) <= 0.15:
+        return
+    drv.rotate_done_ev.clear()
+    drv._send_line(f"#ROTATE_REL {dyaw:.4f}")
+    ok = drv._wait_dock_step_ev(drv.rotate_done_ev, 6.0) if hasattr(drv, "_wait_dock_step_ev") else drv.rotate_done_ev.wait(timeout=6.0)
+    if ok and drv._dock_alive():
+        time.sleep(0.2)

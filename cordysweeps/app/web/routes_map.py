@@ -334,7 +334,7 @@ def _map_start_precheck_locked(mgr):
     return {"success": False, "message": "Stop active docking before starting mapping", "_status": 409} if _dock_only_busy(mgr) else None
 def _map_start_precheck_err(mgr):
     from web.routes_control import _BRIDGE_OP_LOCK; from web.standby_helpers import backend_op_blocked_err
-    if (bk := backend_op_blocked_err("Mapping")) is not None: return bk
+    if (bk := backend_op_blocked_err("Mapping", mgr=mgr)) is not None: return bk
     with _BRIDGE_OP_LOCK: return _map_start_precheck_locked(mgr)
 def _start_quiet_remap_locked(mgr, mission, data: dict) -> dict:
     pre = _map_start_precheck_err(mgr)

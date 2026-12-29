@@ -4890,16 +4890,51 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   vm.runInContext(`robotsData = { active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d3_d7' }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', group: 'driving', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }; tuningBusy = true; tuningLoaded = true;`, fbCtx.sandbox);
   fbCtx.sandbox.applySingleTuningReset('unknown_key', { max_linear_vel: 0.2 });
   assert.deepEqual([fbInp.disabled, fbRst.disabled], [true, true]);
-  // commitRobotsData updates robotsLoadPromise so pending refreshRobotsForTuning resolves true
+  // commitRobotsData does not discard newer in-flight loadRobots promise
   let holdCommitGet;
   const cmCtx = loadAppSandbox((url) => {
-    if (url === 'api/robots') return new Promise((r) => { holdCommitGet = () => r({ ok: true, json: async () => ({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d3_d7' }], tuning_schema: [] }) }); });
+    if (url === 'api/robots') return new Promise((r) => { holdCommitGet = () => r({ ok: true, json: async () => ({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'Fresh A', model: 'neato_d3_d7' }], tuning_schema: [] }) }); });
     return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
   });
   const cmRefresh = cmCtx.sandbox.refreshRobotsForTuning();
-  cmCtx.sandbox.commitRobotsData({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d3_d7' }], tuning_schema: [] }, false);
+  cmCtx.sandbox.commitRobotsData({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'Stale A', model: 'neato_d3_d7' }], tuning_schema: [] }, false);
   holdCommitGet();
   assert.equal(await cmRefresh, true);
+  assert.equal(vm.runInContext('robotsData.robots[0].name', cmCtx.sandbox), 'Fresh A');
+  // finishResyncTarget preserves toast on robot change and avoids rendering another robot's tuning on failure
+  const frCtx = loadAppSandbox(() => Promise.resolve({ ok: true, json: async () => ({ success: true }) }));
+  vm.runInContext(`robotsData = { active_robot: 'bot_b', robots: [{ id: 'bot_a', name: 'Alpha', model: 'neato_d3_d7', tuning: { max_linear_vel: 0.2 } }, { id: 'bot_b', name: 'Beta', model: 'neato_d3_d7', tuning: { max_linear_vel: 0.35 } }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', group: 'driving', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }; tuningModalEpoch = 1;`, frCtx.sandbox);
+  frCtx.sandbox.finishResyncTarget(true, 'bot_a', 1, 'Tuning saved.');
+  assert.match(frCtx.getEl('toast_txt').innerText, /Alpha: Tuning saved\. Active robot changed\./);
+  frCtx.sandbox.finishResyncTarget(false, 'bot_a', 1, 'Tuning saved.');
+  assert.match(frCtx.getEl('toast_txt').innerText, /Alpha: Tuning saved\. Could not refresh robot list\./);
+  // resyncOutsideActiveTuning does not overwrite Unable to load robot profiles on failed reopen
+  let failReopenRobots;
+  const roCtx = loadAppSandbox((url) => {
+    if (url === 'api/robots') return new Promise((r) => { failReopenRobots = () => r({ ok: false, status: 500, json: async () => ({ error: 'down' }) }); });
+    return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
+  });
+  const roOpen = roCtx.sandbox.openTuningModal();
+  const roResync = roCtx.sandbox.resyncInvalidatedTuning('bot_a', 'Tuning saved.');
+  failReopenRobots();
+  await Promise.all([roOpen, roResync]);
+  assert.equal(roCtx.getEl('toast_txt').innerText, 'Unable to load robot profiles.');
+  // openTuningModal sets tuning_title to robot name and fetchAndApplyTuning surfaces 409 error text
+  const ttCtx = loadAppSandbox((url) => {
+    if (url === 'api/robots') return Promise.resolve({ ok: true, json: async () => ({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'Kitchen Bot', model: 'neato_d3_d7' }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', group: 'driving', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }) });
+    if (url.endsWith('/tuning')) return Promise.resolve({ ok: false, status: 409, json: async () => ({ message: 'robots.json corrupt' }) });
+    return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
+  });
+  await ttCtx.sandbox.openTuningModal();
+  assert.equal(ttCtx.getEl('tuning_title').textContent, 'Tuning: Kitchen Bot');
+  assert.match(ttCtx.getEl('tuning_status').innerText, /robots\.json corrupt/);
+  // restoreMenuModalFocus moves focus from body to #menu_robot > summary
+  let menuSumFocused = false;
+  const fcCtx = loadAppSandbox(() => Promise.resolve({ ok: true, json: async () => ({ success: true }) }));
+  fcCtx.doc.activeElement = fcCtx.doc.body;
+  fcCtx.doc.querySelector = (sel) => (sel === '#menu_robot > summary' ? { focus: () => { menuSumFocused = true; } } : null);
+  fcCtx.sandbox.restoreMenuModalFocus();
+  assert.equal(menuSumFocused, true);
   // openTuningModal waits on superseding loadRobots promise when robotsData starts empty
   const opResolvers = [];
   const opCtx = loadAppSandbox((url) => {

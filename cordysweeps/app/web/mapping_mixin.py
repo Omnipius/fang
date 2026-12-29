@@ -209,7 +209,7 @@ class MappingManagerMixin:
 
     def _mapping_start_blocked(self):
         from web.standby_helpers import backend_op_blocked_err
-        if (bk := backend_op_blocked_err("Mapping")) is not None:
+        if (bk := backend_op_blocked_err("Mapping", mgr=self)) is not None:
             return bk
         if self.is_running():
             self.stop_stack()
@@ -265,7 +265,7 @@ class MappingManagerMixin:
 
     def _remap_start_blocked(self):
         from web.standby_helpers import backend_op_blocked_err
-        if (bk := backend_op_blocked_err("Mapping")) is not None:
+        if (bk := backend_op_blocked_err("Mapping", mgr=self)) is not None:
             return bk
         ko_err = self._compile_remap_keepout()
         if ko_err is not None:

@@ -240,10 +240,7 @@ def active_robot_env(data_dir: str = None) -> dict:
 def active_plan_kwargs(kin: dict = None, lane_override=None, data_dir: str = None) -> dict:
     """Return plan_coverage kwargs converting active robot margin tunings to radii."""
     eff_kin = load_kinematics() if kin is None else kin
-    try:
-        tuning = get_active_robot(data_dir).get("tuning") or {} if has_robots_file(data_dir) else {}
-    except Exception:
-        tuning = {}
+    tuning = get_active_robot(data_dir).get("tuning") or {} if has_robots_file(data_dir) else {}
     return build_plan_kwargs(tuning, eff_kin, lane_override=lane_override)
 
 
