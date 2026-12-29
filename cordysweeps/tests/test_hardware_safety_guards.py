@@ -135,3 +135,63 @@ class HardwareSafetyGuardsTests(unittest.TestCase):
         ds.srv_engage(None, res)
         self.assertFalse(res.success)
         self.assertEqual(cmds, ["#STOP", "#AUTO OFF", "SetLDSRotation Off", "TestMode Off", "DISCONNECT"])
+
+    def test_tier2_recovery_and_abort_verify_sensors_before_wheels_and_teardown(self):
+        from driver.dock_controller_helpers import abort_tier2_restore
+        from driver.esp_transport import EspTransportMixin
+        cmds = []
+        drv = SimpleNamespace(
+            uart_fault_ev=MagicMock(is_set=lambda: False), uart_dead_ev=MagicMock(is_set=lambda: False),
+            goal_cancel_ev=MagicMock(is_set=lambda: False),
+            wheel_drops=False, cliff_active=False, busy_maneuver=None, sock=object(),
+            _handshake_cmd=lambda cmd, **_kw: (cmds.append(cmd), "#PONG")[1],
+            _send_geom_config=lambda: cmds.append("GEOM"),
+            _verify_tier2_charger=lambda: True, _verify_tier2_digital=lambda: False,
+        )
+        drv._assert_tier2_auto_on = lambda: EspTransportMixin._assert_tier2_auto_on(drv)
+        with self.assertRaises(RuntimeError):
+            EspTransportMixin._run_tier2_handshake(drv)
+        self.assertNotIn("SetMotor LWheelEnable RWheelEnable", cmds)
+        ab_cmds = []
+        ab_drv = SimpleNamespace(
+            sock=object(), vacuum_on=True, brush_on=True, side_brush_on=True,
+            _send_line=lambda line: ab_cmds.append(line),
+            _handshake_cmd=lambda cmd, **_kw: ab_cmds.append(cmd),
+            _handle_disconnect=lambda: ab_cmds.append("DISCONNECT"),
+        )
+        self.assertFalse(abort_tier2_restore(ab_drv))
+        self.assertEqual(ab_cmds, ["#STOP", "#AUTO OFF", "SetLDSRotation Off", "TestMode Off", "DISCONNECT"])
+
+    def test_mapping_start_and_manual_reconnect_failure_run_teardown(self):
+        from driver.mapping_controller import MappingControllerMixin
+        import threading
+        mc = MappingControllerMixin.__new__(MappingControllerMixin)
+        cmds = []
+        mc.ctrl_lock, mc.rx_stop_ev = threading.Lock(), threading.Event()
+        mc._last_disconnect_ts, mc.sock, mc.passive_mapping = 0.0, object(), True
+        mc.ext_pwr, mc.vext_v, mc.wheel_drops, mc.cliff_active = 0, 0.0, True, False
+        mc.get_logger = lambda: MagicMock()
+        mc._send_line = lambda line: cmds.append(line)
+        mc._handshake_cmd = lambda cmd, **_kw: (cmds.append(cmd), "#ACK PASSIVE_ON")[1]
+        mc._handle_disconnect = lambda: cmds.append("DISCONNECT")
+        mc._close_sock_quiet = lambda: (setattr(mc, "sock", None), cmds.append("CLOSE"))
+        mc._reset_mapping_session_state = lambda: None
+        mc.scan_ev = MagicMock(wait=lambda **_kw: False)
+        import driver.mapping_controller as mc_mod
+        orig_op, orig_disp = mc_mod.open_and_ping_mapping, mc_mod.dispatch_mapping_mode
+        try:
+            mc_mod.open_and_ping_mapping = lambda *_a: None
+            mc_mod.dispatch_mapping_mode = lambda *_a: mc._start_stock_mapping()
+            res = mc.start_mapping(mode="stock_clean")
+            self.assertFalse(res["success"])
+            self.assertFalse(mc.passive_mapping)
+            self.assertEqual(cmds, ["#PASSIVE ON", "Clean Stop", "#PASSIVE OFF", "CLOSE", "DISCONNECT"])
+            cmds.clear()
+            mc.sock = object()
+            mc.wheel_drops = False
+            mc._reconnect_safe_to_engage = lambda: True
+            mc._try_reconnect_manual_inner = MagicMock(side_effect=RuntimeError("boom"))
+            self.assertFalse(mc._reconnect_manual_mapping_once())
+            self.assertEqual(cmds, ["#STOP", "#AUTO OFF", "SetLDSRotation Off", "TestMode Off", "CLOSE"])
+        finally:
+            mc_mod.open_and_ping_mapping, mc_mod.dispatch_mapping_mode = orig_op, orig_disp

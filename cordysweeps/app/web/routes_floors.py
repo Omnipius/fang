@@ -332,13 +332,24 @@ def _snapshot_mgr_floor(mgr, mission=None) -> tuple:
     )
 
 
+def _restored_stopped_state(val, running: bool):
+    return val if (running or val in (None, "error", "standby")) else "standby"
+
+
+def _clear_persisted_diag_error(mgr) -> None:
+    diag = getattr(mgr, "diag", None)
+    if diag is not None and callable(getattr(diag, "clear_error", None)):
+        diag.clear_error()
+
+
 def _restore_mgr_error_fields(mgr, snap: tuple) -> None:
     if len(snap) <= 17:
         return
+    running = _mgr_is_running(mgr)
     if snap[15] is not None:
-        mgr.stack_mode = snap[15]
+        mgr.stack_mode = _restored_stopped_state(snap[15], running)
     if snap[16] is not None:
-        mgr.nav_state = snap[16]
+        mgr.nav_state = _restored_stopped_state(snap[16], running)
     mgr.last_motion_summary = snap[17]
 
 
@@ -398,6 +409,7 @@ def _activate_floor_locked(mgr, mission, floor_id: str) -> tuple:
     try:
         res = activate_floor(floor_id)
         meta = _reload_mgr_for_floor(mgr, floor_paths(res["active_floor"]), mission=mission, floor_id=res["active_floor"])
+        _clear_persisted_diag_error(mgr)
     except KeyError:
         _rollback_active_floor(prev_floor)
         _restore_mgr_floor(mgr, snap, mission)

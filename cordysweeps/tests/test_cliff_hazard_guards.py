@@ -332,11 +332,11 @@ class CliffHazardGuardsTests(unittest.TestCase):
         self.assertIn("power", clean_motor_ready_err(_cliff_driver(cliff_active=False, ext_pwr=1)))
         self.assertIn("power", clean_motor_ready_err(_cliff_driver(cliff_active=False, vext_v=19.0)))
         sent, disc = [], []
-        drv_t = _cliff_driver(cliff_active=True, _send_line=lambda c: (sent.append(c), True)[1], _handle_disconnect=lambda: disc.append(True))
+        drv_t = _cliff_driver(cliff_active=True, _send_line=lambda c: (sent.append(c), True)[1], _handshake_cmd=lambda c, **_kw: (sent.append(c), "")[1], _handle_disconnect=lambda: disc.append(True))
         drv_t.uart_fault_ev, drv_t.uart_fault_active = threading.Event(), True
         drv_t.uart_fault_ev.set()
         self.assertFalse(EspTransportMixin._finish_tier2_restore(drv_t, True, True, "clean", [0, 0, 0], False))
-        self.assertEqual((sent, disc, drv_t.uart_fault_ev.is_set(), drv_t.uart_fault_active), (["#STOP", "#AUTO OFF"], [True], True, True))
+        self.assertEqual((sent, disc, drv_t.uart_fault_ev.is_set(), drv_t.uart_fault_active), (["#STOP", "#AUTO OFF", "SetLDSRotation Off", "TestMode Off"], [True], True, True))
         drv_c = _cliff_driver(cliff_active=False)
         drv_c.goal_cancel_ev.set()
         drv_c._handshake_cmd = lambda *_a, **_kw: "#PONG"
@@ -424,7 +424,8 @@ class CliffHazardGuardsTests(unittest.TestCase):
         drv_t._verify_tier2_charger = lambda: False
         drv_t._verify_tier2_digital = lambda: (dig_called.append(True), True)[1]
         drv_t._assert_tier2_auto_on = lambda: None
-        EspTransportMixin._run_tier2_handshake(drv_t)
+        with self.assertRaises(RuntimeError):
+            EspTransportMixin._run_tier2_handshake(drv_t)
         self.assertEqual((dig_called, drv_t._tier2_sensors_verified), ([True], False))
         mgr_v = SimpleNamespace(latest_status={"ext_pwr": 0, "vext_v": 19.0}, get_live_state=lambda force=True: {"status": {"ext_pwr": 0, "vext_v": 19.0}})
         with patch("web.standby_helpers._is_ros2_cmd_vel_backend", return_value=False), patch("web.standby_helpers.undock_backend_blocked_err", return_value=None):

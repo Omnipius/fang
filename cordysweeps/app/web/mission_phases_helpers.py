@@ -207,10 +207,9 @@ def ensure_edge_engaged_impl(runner, rs: dict, cur: dict, zname: str):
         return None, runner._abort(rs, "fault", f"Stopped edging {zname} ({haz})", capture_snap=True)
     if cur.get("engaged"):
         return cur, True
-    if not runner._recover_disconnect(f"edging {zname}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="edge"):
-        if abort_or_pause_recovery_fail(runner, rs, "edge", f"Cancelled edging {zname}", f"Stopped edging {zname} ({edge_fault_reason(runner.mgr)})") != "paused":
-            return None, False
-    return runner.mgr.get_live_state(force=True)["status"], True
+    if runner._recover_disconnect(f"edging {zname}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="edge"):
+        return runner.mgr.get_live_state(force=True)["status"], True
+    return recover_fail_or_verify_resumed(runner, rs, "edge", f"Cancelled edging {zname}", f"Stopped edging {zname} ({edge_fault_reason(runner.mgr)})", f"edging {zname}")
 
 
 def reverse_payload(wpt: dict) -> dict:
@@ -381,9 +380,32 @@ def run_corner_action_impl(runner, rs: dict, act: str, wp: dict, label: str, pro
     return _corner_post_exec_outcome(runner, rs, act, wp, label, profile, res, pause_ev)
 
 
-def _recovery_hazard_active(runner) -> bool:
-    st = getattr(getattr(runner, "mgr", None), "latest_status", None)
+def _status_has_hazard(st) -> bool:
     return isinstance(st, dict) and bool(pre_zone_hazard_reason(st))
+
+def _recovery_hazard_active(runner) -> bool:
+    if _status_has_hazard(getattr(getattr(runner, "mgr", None), "latest_status", None)): return True
+    cur, is_stale = _runner_live_snapshot(runner)
+    return is_stale or _status_has_hazard(cur)
+
+def _resumed_fault_reason(cur: dict, is_stale: bool) -> str:
+    return "offline" if is_stale else (pre_zone_hazard_reason(cur) or ("" if cur.get("engaged") else "offline"))
+
+def can_restore_after_pause(runner) -> bool:
+    if not runner.mgr.is_running(): return False
+    cur, is_stale = _runner_live_snapshot(runner)
+    return (not is_stale) and cur.get("engaged", True) and not pre_zone_hazard_reason(cur)
+
+def verify_resumed_engaged(runner, rs: dict, ctx_label: str):
+    cur, is_stale = _runner_live_snapshot(runner)
+    if (reason := _resumed_fault_reason(cur, is_stale)):
+        return None, runner._abort(rs, "fault", f"Stopped {ctx_label} ({reason})", capture_snap=True)
+    return cur, True
+
+def recover_fail_or_verify_resumed(runner, rs: dict, profile: str, cancel_msg: str, fault_msg: str, ctx_label: str, pre_snap=None) -> tuple:
+    if abort_or_pause_recovery_fail(runner, rs, profile, cancel_msg, fault_msg, pre_snap=pre_snap) != "paused":
+        return None, False
+    return verify_resumed_engaged(runner, rs, ctx_label)
 
 def _abort_recovery_fault(runner, rs: dict, fault_msg: str, pre_snap) -> str:
     if pre_snap is not None: rs["fault_snapshot"] = pre_snap
@@ -426,11 +448,9 @@ def _corner_recover_fail_outcome(runner, rs: dict, profile: str) -> str:
 
 def _corner_retry_outcome(runner, rs: dict, profile: str, res, pause_ev) -> str:
     cur = _runner_live_status(runner)
-    if _corner_hard_fault(res, cur):
-        return "cancelled" if runner.cancel_ev.is_set() else "fault"
+    if _corner_hard_fault(res, cur): return "cancelled" if runner.cancel_ev.is_set() else "fault"
     st = corner_recovery_status(runner.cancel_ev, res, pause_ev)
     return _corner_pause_outcome(runner, rs, profile, retry_on_resume=True) if st == "paused" else st
-
 
 def recover_corner_action_impl(runner, rs: dict, act: str, wp: dict, label: str, profile: str) -> str:
     pause_ev = getattr(runner, "pause_ev", None)
@@ -438,12 +458,9 @@ def recover_corner_action_impl(runner, rs: dict, act: str, wp: dict, label: str,
         return _corner_recover_fail_outcome(runner, rs, profile)
     return _corner_retry_outcome(runner, rs, profile, runner._exec_corner_action(rs, act, wp, label), pause_ev)
 
-
 def _resume_paused_quick_step(runner, rs, fl: list, zname: str, wi: int) -> tuple:
-    if rs is None or not callable(getattr(runner, "resume_from_pause", None)):
-        return "paused", wi
-    if not runner.resume_from_pause(rs, profile="edge"):
-        return "cancelled", wi
+    if rs is None or not callable(getattr(runner, "resume_from_pause", None)): return "paused", wi
+    if not runner.resume_from_pause(rs, profile="edge"): return "cancelled", wi
     return runner._quick_edge_precheck(rs, fl[wi:], zname), wi
 
 

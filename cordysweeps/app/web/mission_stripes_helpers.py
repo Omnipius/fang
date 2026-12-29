@@ -173,10 +173,23 @@ def _record_dock_reengage_failed(mgr, rs: dict, remap_save_fn) -> None:
         rs["final_msg"] = "Clean finished but dock failed: unable to re-engage robot"
 
 
-def dock_cancelled_without_hazard(runner) -> bool:
+def _dock_result_has_hazard(dr) -> bool:
+    low = str((dr or {}).get("message") or "").lower()
+    return any(k in low for k in ("cliff", "wheel_drop", "wheel drop", "hazard"))
+
+
+def _dock_live_hazard_or_stale(runner) -> bool:
     from web.config import status_hazard_active
+    from web.mission_phases_helpers import _runner_live_snapshot
+    cur, is_stale = _runner_live_snapshot(runner)
+    return is_stale or status_hazard_active(cur) or status_hazard_active(getattr(runner.mgr, "latest_status", None))
+
+
+def dock_cancelled_without_hazard(runner, dr=None) -> bool:
     ce = getattr(runner, "cancel_ev", None)
-    return bool(ce is not None and ce.is_set() and not status_hazard_active(runner.mgr.latest_status))
+    if ce is None or not ce.is_set() or _dock_result_has_hazard(dr):
+        return False
+    return not _dock_live_hazard_or_stale(runner)
 
 
 def record_dock_cancelled(mgr, rs: dict) -> None:
@@ -386,15 +399,15 @@ def _furn_hazard_abort(runner, rs: dict, cur: dict, zname: str) -> bool:
 
 
 def _ensure_furn_engaged(runner, rs: dict, cur: dict, did_rc: bool, zname: str) -> tuple:
-    from web.mission_phases_helpers import abort_or_pause_recovery_fail
+    from web.mission_phases_helpers import recover_fail_or_verify_resumed
     if not _furn_hazard_abort(runner, rs, cur, zname):
         return None, False, False
     if cur.get("engaged"):
         return cur, did_rc, True
-    if not runner._recover_disconnect(f"edging {zname} furniture", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="edge"):
-        if abort_or_pause_recovery_fail(runner, rs, "edge", f"Cancelled edging {zname} furniture", _furn_offline_msg(runner.mgr, zname)) != "paused":
-            return None, False, False
-    return runner.mgr.get_live_state(force=True)["status"], did_rc, True
+    if runner._recover_disconnect(f"edging {zname} furniture", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="edge"):
+        return runner.mgr.get_live_state(force=True)["status"], did_rc, True
+    fresh, ok = recover_fail_or_verify_resumed(runner, rs, "edge", f"Cancelled edging {zname} furniture", _furn_offline_msg(runner.mgr, zname), f"edging {zname} furniture")
+    return (fresh, did_rc, True) if ok else (None, False, False)
 
 
 def prepare_furn_step_impl(runner, rs: dict, wp: dict, zname: str) -> tuple:
@@ -406,14 +419,14 @@ def prepare_furn_step_impl(runner, rs: dict, wp: dict, zname: str) -> tuple:
 
 
 def ensure_stripe_engaged_impl(runner, rs: dict, cur: dict, idx: int, zname: str) -> bool:
-    from web.mission_phases_helpers import abort_or_pause_recovery_fail, edge_fault_reason, pre_zone_hazard_reason
+    from web.mission_phases_helpers import edge_fault_reason, pre_zone_hazard_reason, recover_fail_or_verify_resumed
     if (haz := pre_zone_hazard_reason(cur)):
         return runner._abort(rs, "fault", f"Stopped during {zname} ({haz})", capture_snap=True)
     if cur.get("engaged"):
         return True
     if runner._recover_disconnect(f"cleaning {zname} stripe {idx + 1}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="clean"):
         return True
-    return abort_or_pause_recovery_fail(runner, rs, "clean", f"Stopped during {zname} (cancelled)", f"Stopped during {zname} ({edge_fault_reason(runner.mgr)})") == "paused"
+    return recover_fail_or_verify_resumed(runner, rs, "clean", f"Stopped during {zname} (cancelled)", f"Stopped during {zname} ({edge_fault_reason(runner.mgr)})", f"during {zname}")[1]
 
 
 def _wrap_angle(a: float) -> float:

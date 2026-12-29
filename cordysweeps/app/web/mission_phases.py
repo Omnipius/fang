@@ -20,7 +20,7 @@ from web.mission_phases_helpers import (
     end_segment_record, ensure_edge_engaged_impl, enter_first_candidate, entry_abort_msg, entry_fault_terminal_status, fallback_anchor,
     finish_edge_goal_status_impl, handle_quick_loop_result, is_edge_drive_skip, maybe_set_replan_sig, non_fault_outcome,
     plain_edge_indices, pre_zone_hazard_reason, pre_zone_replan_apply, prepare_edge_step_impl, prev_wp_allows_replan,
-    quick_edge_precheck_impl, quick_wp_live_status, record_local_edge_patch, recover_corner_action_impl, restore_clean_profile, resume_fault_msg, reverse_payload, ring_entry_terminal,
+    quick_edge_precheck_impl, quick_wp_live_status, record_local_edge_patch, recover_corner_action_impl, recover_fail_or_verify_resumed, restore_clean_profile, resume_fault_msg, reverse_payload, ring_entry_terminal,
     run_corner_action_impl, run_quick_edge_loop_body, run_quick_loops_iter, scaled_wp_clr, set_wp_index_msg, spliced_tail_ok,
     stamp_env_ver, stripe_entry_cands, zone_needs_replan_msg,
 )
@@ -148,7 +148,7 @@ class MissionPhasesMixin:
         if cur.get("engaged"): return True
         pre_snap = self.mgr.capture_snapshot()
         if self._ensure_engaged(max_tries=2): return True
-        return abort_or_pause_recovery_fail(self, rs, "transit", f"Cancelled before {zname}", f"Stopped before {zname} ({edge_fault_reason(self.mgr)})", pre_snap=pre_snap) == "paused"
+        return recover_fail_or_verify_resumed(self, rs, "transit", f"Cancelled before {zname}", f"Stopped before {zname} ({edge_fault_reason(self.mgr)})", f"before {zname}", pre_snap=pre_snap)[1]
 
     def _pre_zone_prepare(self, rs: dict, zp: dict, z_idx: int) -> tuple:
         zname = zp["zone_name"]

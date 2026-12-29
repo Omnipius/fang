@@ -426,14 +426,12 @@ class EspTransportMixin:
         if not ok: return False
         self.wheel_drops = dropped; return True
     def _run_tier2_handshake(self):
-        from driver.dock_controller_helpers import raise_if_uart_aborted
+        from driver.dock_controller_helpers import raise_if_uart_aborted, verify_tier2_sensors_and_enable_wheels
         self._tier2_sensors_verified = False
         if "#PONG" not in (pong := self._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")): raise RuntimeError(f"Unexpected PING after bridge bounce: {pong!r}")
         raise_if_uart_aborted(self)
-        for cmd, wt in (("TestMode On", 3.0), ("SetLDSRotation On", 2.5), ("SetMotor LWheelEnable RWheelEnable", 2.5)): self._handshake_cmd(cmd, wait_s=wt)
-        time.sleep(3.0); self._send_geom_config()
-        chg_ok, dig_ok = self._verify_tier2_charger(), self._verify_tier2_digital()
-        self._tier2_sensors_verified = bool(chg_ok and dig_ok); self._assert_tier2_auto_on()
+        for cmd, wt in (("TestMode On", 3.0), ("SetLDSRotation On", 2.5)): self._handshake_cmd(cmd, wait_s=wt)
+        verify_tier2_sensors_and_enable_wheels(self); self._assert_tier2_auto_on()
     def _assert_tier2_auto_on(self):
         from driver.dock_controller_helpers import raise_if_uart_aborted; raise_if_uart_aborted(self)
         if not getattr(self, "_tier2_sensors_verified", True): raise RuntimeError("Tier-2 handshake blocked: sensors unreadable")
@@ -485,7 +483,8 @@ class EspTransportMixin:
                 if ok: self.get_logger().info("[UART_RECOVER] Tier-2 reconnect succeeded")
                 return ok
             except Exception as exc:
-                self.last_error = f"UART link unrecoverable: {exc}"; self.get_logger().error(self.last_error); self._handle_disconnect(); return False
+                from driver.mapping_lifecycle_helpers import teardown_failed_engage
+                self.last_error = f"UART link unrecoverable: {exc}"; self.get_logger().error(self.last_error); teardown_failed_engage(self); return False
     def _recover_uart_link(self, request_esp: bool = False) -> bool:
         """Gracefully recover mainboard UART sync via Tier-1 ESP resync or Tier-2 bridge reconnect."""
         from driver.dock_controller_helpers import uart_recover_aborted, uart_recover_blocked_msg

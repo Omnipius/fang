@@ -308,6 +308,23 @@ def teardown_failed_engage(drv) -> None:
     drv._handle_disconnect()
 
 
+def _teardown_failed_mapping_cmds(ctrl) -> None:
+    if not getattr(ctrl, "sock", None):
+        return
+    try:
+        send_passive_teardown(ctrl) if getattr(ctrl, "passive_mapping", False) else send_auto_teardown(ctrl)
+    except Exception:
+        pass
+
+
+def teardown_failed_mapping(ctrl, disconnect: bool = True) -> None:
+    _teardown_failed_mapping_cmds(ctrl)
+    ctrl.passive_mapping = False
+    fn = getattr(ctrl, "_handle_disconnect" if disconnect else "_close_sock_quiet", None)
+    if callable(fn):
+        fn()
+
+
 def send_mapping_teardown(ctrl) -> None:
     if not ctrl.sock:
         return

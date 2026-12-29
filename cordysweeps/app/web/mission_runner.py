@@ -138,12 +138,10 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         return not self.cancel_ev.is_set()
 
     def _restore_after_pause(self, rs: dict, profile: str = None) -> None:
-        if not self.mgr.is_running():
-            return
-        if profile:
-            self.mgr.call_driver("POST", "/internal/profile", {"profile": profile}, timeout=5.0)
-        if self._motors_desired_on and rs:
-            self._set_clean_motors(True, rs.get("vacuum", True), rs.get("brush", True), reason="resume", force=True)
+        from web.mission_phases_helpers import can_restore_after_pause
+        if not can_restore_after_pause(self): return
+        if profile: self.mgr.call_driver("POST", "/internal/profile", {"profile": profile}, timeout=5.0)
+        if self._motors_desired_on and rs: self._set_clean_motors(True, rs.get("vacuum", True), rs.get("brush", True), reason="resume", force=True)
 
     def resume_from_pause(self, rs: dict, profile: str = None) -> bool:
         if not self.wait_if_paused():

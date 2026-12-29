@@ -293,23 +293,24 @@ def raise_if_uart_aborted(drv) -> None:
         raise RuntimeError("Tier-2 handshake blocked by safety hazard or cancel")
 
 
-def _send_abort_quiet(drv, cmd: str) -> None:
-    send = getattr(drv, "_send_line", None)
-    if callable(send):
-        try:
-            send(cmd)
-        except Exception:
-            pass
+def verify_tier2_sensors_and_enable_wheels(drv) -> None:
+    chg_ok, dig_ok = drv._verify_tier2_charger(), drv._verify_tier2_digital()
+    drv._tier2_sensors_verified = bool(chg_ok and dig_ok)
+    raise_if_uart_aborted(drv)
+    if not drv._tier2_sensors_verified:
+        raise RuntimeError("Tier-2 handshake blocked: sensors unreadable")
+    drv._handshake_cmd("SetMotor LWheelEnable RWheelEnable", wait_s=2.5)
+    time.sleep(3.0)
+    drv._send_geom_config()
 
 
 def abort_tier2_restore(drv) -> bool:
+    from driver.mapping_lifecycle_helpers import _teardown_failed_engage_cmds, teardown_failed_engage
     drv.vacuum_on = drv.brush_on = drv.side_brush_on = False
-    if getattr(drv, "sock", None):
-        _send_abort_quiet(drv, "#STOP")
-        _send_abort_quiet(drv, "#AUTO OFF")
-    disc = getattr(drv, "_handle_disconnect", None)
-    if callable(disc):
-        disc()
+    if callable(getattr(drv, "_handle_disconnect", None)):
+        teardown_failed_engage(drv)
+    else:
+        _teardown_failed_engage_cmds(drv)
     return False
 
 

@@ -31,6 +31,7 @@ from driver.mapping_lifecycle_helpers import (
     save_mapping_targets,
     send_mapping_teardown,
     start_rx_thread,
+    teardown_failed_mapping,
 )
 from driver.map_persistence import (
     build_raw_map_from_msg,
@@ -198,7 +199,7 @@ class MappingControllerMixin:
                 return self._try_reconnect_manual_inner()
             except Exception as exc:
                 self.get_logger().warning(f"[MANUAL_RECONNECT] Attempt failed: {exc}")
-                self._close_sock_quiet()
+                teardown_failed_mapping(self, disconnect=False)
                 return False
             finally:
                 self._engage_handshake_active = False
@@ -215,7 +216,8 @@ class MappingControllerMixin:
             raise RuntimeError(f"Failed to enter #PASSIVE ON: {ack!r}")
         self.passive_mapping = True; self.scan_ev.clear(); self._capture_dock_calib_on_start()
         from driver.dock_controller_helpers import dock_hazard_active
-        if dock_hazard_active(self): self.passive_mapping = False; raise RuntimeError("Mapping blocked by safety hazard")
+        if dock_hazard_active(self):
+            teardown_failed_mapping(self, disconnect=False); raise RuntimeError("Mapping blocked by safety hazard")
         self._send_line("Clean House")
         return {"success": True, "mode": "stock_clean", "slam_active": self.is_slam_active(), "message": "Mapping started (stock Clean House + slam_toolbox)"}
 
@@ -254,7 +256,7 @@ class MappingControllerMixin:
                 return dispatch_mapping_mode(self, mode, auto_save, auto_calibrate)
             except Exception as exc:
                 self.last_error = str(exc)
-                self._handle_disconnect()
+                teardown_failed_mapping(self)
                 return {"success": False, "message": f"Mapping start failed: {exc}"}
 
     def render_live_map_png(self):

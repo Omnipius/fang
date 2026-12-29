@@ -5427,7 +5427,8 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.match(stylesCss, /dialog\.modal-dlg\[data-fallback-open="1"\]\{position:fixed;inset:0;margin:auto/);
   assert.doesNotMatch(stylesCss, /dialog\.modal-dlg\[data-fallback-open="1"\][^}]*transform:/);
   assert.match(stylesCss, /body\.fallback-modal-open::before/);
-  assert.match(stylesCss, /dialog\.modal-dlg\[data-fallback-open="1"\]\[inert\]\{filter:brightness\(0\.55\)\}/);
+  assert.match(stylesCss, /dialog\.modal-dlg\[data-fallback-open="1"\]\[inert\]\{filter:brightness\(0\.55\);pointer-events:none\}/);
+  assert.match(stylesCss, /#calib_summary\{overflow-wrap:anywhere\}/);
   // #sec_cal_adv toggle listener syncs C++ snippet tabindex; onRobotModalClose respects fallback-open state
   const indexHtml = fs.readFileSync(path.join(path.dirname(appJsPath), 'index.html'), 'utf8');
   assert.match(indexHtml, /<details id="sec_cal_adv" class="adv-box">/);

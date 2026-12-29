@@ -185,3 +185,61 @@ class MissionDockAndRecoveryGuardsTests(unittest.TestCase):
         self.assertFalse(_corner_pause_only_blocked(r_miss))
         r_ok, _ = _make_recovery_runner(live_raw={"status": {"engaged": True}}, paused=True)
         self.assertTrue(_corner_pause_only_blocked(r_ok))
+
+    def test_final_dock_cancel_checks_live_hazard_stale_and_result_message(self):
+        from web.mission_stripes_helpers import dock_cancelled_without_hazard
+        r_hz, _ = _make_recovery_runner(latest_status={"engaged": False}, live_raw={"status": {"engaged": False, "cliff_active": True}}, cancelled=True)
+        self.assertFalse(dock_cancelled_without_hazard(r_hz, {"success": False, "message": "cancelled"}))
+        r_st, _ = _make_recovery_runner(latest_status={"engaged": False}, live_raw={"status": {"engaged": False}, "stale": True}, cancelled=True)
+        self.assertFalse(dock_cancelled_without_hazard(r_st, {"success": False, "message": "cancelled"}))
+        r_msg, _ = _make_recovery_runner(latest_status={"engaged": False}, live_raw={"status": {"engaged": False}}, cancelled=True)
+        self.assertFalse(dock_cancelled_without_hazard(r_msg, {"success": False, "message": "Cliff hazard active"}))
+        self.assertTrue(dock_cancelled_without_hazard(r_msg, {"success": False, "message": "cancelled"}))
+
+    def test_floor_rollback_guards_stopped_stack_and_clears_diag_only_on_success(self):
+        from web.routes_floors import _activate_floor_locked, _restore_mgr_error_fields
+        import web.routes_floors as rf
+        mgr = SimpleNamespace(stack_mode="standby", nav_state="standby", last_motion_summary=None, is_running=lambda: False)
+        snap_nav = (None,) * 15 + ("nav", "idle", {"stops": 1})
+        _restore_mgr_error_fields(mgr, snap_nav)
+        self.assertEqual((mgr.stack_mode, mgr.nav_state, mgr.last_motion_summary), ("standby", "standby", {"stops": 1}))
+        mgr.diag = MagicMock()
+        orig_act, orig_rel, orig_pre, orig_stop = rf.activate_floor, rf._reload_mgr_for_floor, rf._precheck_floor_switch, rf._stop_stack_if_running
+        try:
+            rf._precheck_floor_switch = lambda *_a: ("f1", None)
+            rf._stop_stack_if_running = lambda *_a: True
+            rf.activate_floor = lambda fid: {"active_floor": fid}
+            rf._reload_mgr_for_floor = lambda *_a, **_kw: (_ for _ in ()).throw(OSError("boom"))
+            mgr.latest_status, mgr.zones_mgr, mgr.meta = {}, None, {}
+            mgr.last_amcl, mgr.has_known_pose, mgr.last_preview = [0.0, 0.0, 0.0], False, {}
+            mgr._last_pose_save_ts, mgr._last_saved_pose, mgr.zones_version = 0.0, None, 0
+            mgr.error_state, mgr.keepout_sync_ok, mgr.keepout_sync_msg, mgr._keepout_sync_local_err = {"code": "E1"}, True, "", False
+            mgr._dock_snap_ext_pwr = None
+            self.assertEqual(_activate_floor_locked(mgr, None, "f2")[1], 500)
+            mgr.diag.clear_error.assert_not_called()
+            rf._reload_mgr_for_floor = lambda *_a, **_kw: {"ok": True}
+            self.assertEqual(_activate_floor_locked(mgr, None, "f2")[1], 200)
+            mgr.diag.clear_error.assert_called_once()
+        finally:
+            rf.activate_floor, rf._reload_mgr_for_floor, rf._precheck_floor_switch, rf._stop_stack_if_running = orig_act, orig_rel, orig_pre, orig_stop
+
+    def test_recovery_hazard_refreshes_live_and_post_resume_rechecks_engaged(self):
+        from web.mission_phases_helpers import _recovery_hazard_active, can_restore_after_pause, ensure_edge_engaged_impl
+        from web.mission_runner import CleanMissionRunner
+        r_live, rs_live = _make_recovery_runner(latest_status={"engaged": True}, live_raw={"status": {"engaged": True, "cliff_active": True}}, cancelled=True)
+        self.assertTrue(_recovery_hazard_active(r_live))
+        self.assertEqual(abort_or_pause_recovery_fail(r_live, rs_live, "edge", "c", "f"), "fault")
+        r_stale, _ = _make_recovery_runner(latest_status={"engaged": True}, live_raw={"status": {"engaged": True}, "stale": True}, cancelled=True)
+        self.assertTrue(_recovery_hazard_active(r_stale))
+        self.assertFalse(can_restore_after_pause(r_stale))
+        calls = [({"status": {"engaged": True}},), ({"status": {"engaged": False, "cliff_active": True}},)]
+        idx = [0]
+        r_p, rs_p = _make_recovery_runner(paused=True)
+        r_p.mgr.get_live_state = lambda **_kw: calls[min(idx[0], 1)][0] if not (idx.__setitem__(0, idx[0] + 1)) else None
+        self.assertEqual(ensure_edge_engaged_impl(r_p, rs_p, {"engaged": False}, "Den"), (None, False))
+        self.assertEqual(rs_p["final_state"], "fault")
+        runner = CleanMissionRunner.__new__(CleanMissionRunner)
+        runner.mgr, runner._motors_desired_on = r_stale.mgr, True
+        runner._set_clean_motors = MagicMock()
+        runner._restore_after_pause({"vacuum": True, "brush": True}, profile="edge")
+        runner._set_clean_motors.assert_not_called()
