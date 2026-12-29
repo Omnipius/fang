@@ -216,9 +216,9 @@ class MappingControllerMixin:
         ack = self._handshake_cmd("#PASSIVE ON", wait_s=2.0, expect="#ACK PASSIVE_ON")
         if "PASSIVE_ON" not in ack:
             raise RuntimeError(f"Failed to enter #PASSIVE ON: {ack!r}")
-        self.passive_mapping = True
-        self.scan_ev.clear()
-        self._capture_dock_calib_on_start()
+        self.passive_mapping = True; self.scan_ev.clear(); self._capture_dock_calib_on_start()
+        from driver.dock_controller_helpers import dock_hazard_active
+        if dock_hazard_active(self): raise RuntimeError("Mapping blocked by safety hazard")
         self._send_line("Clean House")
         return {"success": True, "mode": "stock_clean", "slam_active": self.is_slam_active(), "message": "Mapping started (stock Clean House + slam_toolbox)"}
 

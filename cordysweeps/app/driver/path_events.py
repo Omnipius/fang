@@ -45,11 +45,14 @@ class PathEventsMixin:
             res = self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"])
         return res is not False
 
+    def _send_fail_status(self):
+        return self._ev_abort_status() if self._path_send_blocked() else GoalStatus.STATUS_ABORTED
+
     def _send_or_abort_replan(self, ps: dict, pts2: list, is_ideal: bool, last_was_rejoin: bool, guard_edge_s: float, guard_other_s: float, abort_check=None):
         if self._path_send_blocked() or (abort_check is not None and abort_check()):
             return self._ev_abort_status()
         if not self._send_path_ps(pts2, ps):
-            return GoalStatus.STATUS_ABORTED
+            return self._send_fail_status()
         self._reset_after_replan(ps, pts2, is_ideal, last_was_rejoin, guard_edge_s, guard_other_s)
         return None
 
@@ -225,7 +228,7 @@ class PathEventsMixin:
         if self._path_send_blocked() or abort_check():
             return self._ev_abort_status()
         if not self._send_edge_hold_if_due() or not self._send_path_ps(pts2, ps):
-            return GoalStatus.STATUS_ABORTED
+            return self._send_fail_status()
         self._reset_after_replan(ps, pts2, is_ideal, False, 1.0, 8.5)
         return None
 
@@ -358,7 +361,7 @@ class PathEventsMixin:
 
     def _proactive_resume_if_needed(self, ps: dict, st, cont: bool, was_moving: bool):
         if self._should_resume_proactive(ps, st, cont, was_moving) and not self._send_path_ps(ps["pts"], ps):
-            return (self._ev_abort_status() if self._path_send_blocked() else GoalStatus.STATUS_ABORTED), True
+            return self._send_fail_status(), True
         return st, cont
 
     def _proactive_goal_occupied(self, ps: dict) -> bool:
@@ -423,7 +426,7 @@ class PathEventsMixin:
 
     def _send_proactive_pts(self, ps: dict, pts2: list, abort_check):
         if self._path_send_blocked() or abort_check(): return self._ev_abort_status(), True
-        if not self._send_path_ps(pts2, ps): return GoalStatus.STATUS_ABORTED, True
+        if not self._send_path_ps(pts2, ps): return self._send_fail_status(), True
         old_anchor = ps["progress_anchor"]
         self._reset_after_replan(ps, pts2, False, False, 1.0, 4.5); ps["progress_anchor"] = old_anchor
         return None, True

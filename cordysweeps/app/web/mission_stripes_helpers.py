@@ -80,7 +80,7 @@ def furn_drive_dist(tw: dict, fl_line, c_pose) -> float:
 
 
 def q_loop_failed(q_st: str) -> bool:
-    return q_st in ("cancelled", "fault", "partial_low_batt", "error")
+    return q_st in ("cancelled", "fault", "partial_low_batt", "error", "paused")
 
 
 def empty_replan_candidates(blocked: bool, rem_st, new_fl) -> bool:

@@ -106,7 +106,7 @@ def cancel_or_ok(cancel_ev) -> str:
     return "cancelled" if cancel_ev.is_set() else "ok"
 
 
-def _res_is_fault(res) -> bool:
+def res_is_fault(res) -> bool:
     if not isinstance(res, dict):
         return False
     return res.get("status") == "fault" or (res.get("success") is False and "status" not in res)
@@ -115,7 +115,7 @@ def _res_is_fault(res) -> bool:
 def quick_wp_call_status(cancel_ev, res) -> str:
     if cancel_ev.is_set():
         return "cancelled"
-    return "fault" if _res_is_fault(res) else "ok"
+    return "fault" if res_is_fault(res) else "ok"
 
 
 def _quick_loop_stop(st: str) -> bool:
@@ -242,7 +242,7 @@ def corner_action_req(act: str, wp: dict) -> tuple:
 def corner_recovery_status(cancel_ev, res: dict) -> str:
     if cancel_ev.is_set():
         return "cancelled"
-    return "fault" if res.get("status") == "fault" else "ok"
+    return "fault" if res_is_fault(res) else "ok"
 
 
 def fallback_anchor(recent_corners: list, c_xy: tuple):
@@ -291,13 +291,24 @@ def enter_first_candidate(runner, rs: dict, wps: list, cands: list, zname: str, 
     return (None, True) if res is None else res
 
 
+def _resume_paused_quick_step(runner, rs, wi: int) -> tuple:
+    if rs is None or not callable(getattr(runner, "resume_from_pause", None)):
+        return "paused", wi
+    return ("ok", wi) if runner.resume_from_pause(rs, profile="edge") else ("cancelled", wi)
+
+
+def _step_quick_loop_or_pause(runner, fl: list, wi: int, zname: str, tracker, vacuum: bool, brush: bool, rs) -> tuple:
+    st, nxt = step_quick_wp_checked(runner, fl, wi, zname, tracker, vacuum, brush)
+    return _resume_paused_quick_step(runner, rs, wi) if st == "paused" else (st, nxt)
+
+
 def run_quick_edge_loop_body(runner, fl: list, zname: str, tracker, vacuum: bool, brush: bool, rs) -> str:
     pre = runner._quick_edge_precheck(rs, fl, zname)
     if pre != "ok":
         return pre
     st, wi = "ok", 0
     while wi < len(fl) and not _quick_loop_stop(st):
-        st, wi = step_quick_wp_checked(runner, fl, wi, zname, tracker, vacuum, brush)
+        st, wi = _step_quick_loop_or_pause(runner, fl, wi, zname, tracker, vacuum, brush, rs)
     return st if _quick_loop_stop(st) else "ok"
 
 

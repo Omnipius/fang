@@ -12,7 +12,7 @@ from web.paths import active_paths as _ap
 from web.mission_eco import pause_motors_for_replan, wp_already_passed_or_covered
 from web.mission_phase_helpers import can_final_dock, next_drive_wp
 from web.mission_phases import _line_start_for_wp
-from web.mission_phases_helpers import scaled_wp_clr
+from web.mission_phases_helpers import res_is_fault, scaled_wp_clr
 from web.mission_stripes_helpers import (
     build_mission_run_record, check_stripe_pre_hazard, classify_mission_fault_code, empty_replan_candidates, ensure_dock_engaged_impl,
     ensure_stripe_engaged_impl, finalize_remap_auto_save, finalize_remap_no_save,
@@ -408,7 +408,7 @@ class MissionStripesMixin:
         stopped = self._post_rotate_stop_check(rs, zname)
         if stopped is not None:
             return stopped
-        if not rr.get("success") and rr.get("status") == "fault":
+        if res_is_fault(rr):
             return self._handle_stripe_rotate_fault(rs, ctx, zname)
         ctx["rec_tries"], ctx["snag_tries"], ctx["idx"] = 0, 0, ctx["idx"] + 1
         return True

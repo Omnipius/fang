@@ -5273,19 +5273,44 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   ccBtn.focus = () => { focused = true; };
   apCtx.sandbox.showCalibDialog(dlg);
   assert.equal(focused, true);
+  assert.equal(dlg.getAttribute('role'), 'dialog');
+  assert.equal(dlg.getAttribute('aria-modal'), 'true');
+  // syncToastHost keeps toast_box on document.body for fallback-opened dialog
+  const tb = apCtx.getEl('toast_box');
+  tb.parentElement = apCtx.sandbox.document.body;
+  assert.equal(apCtx.sandbox.toastHostEl(), apCtx.sandbox.document.body);
+  // trapFallbackModalTab wraps Shift+Tab from first element to last element
+  let tabWrapped = false;
+  const lastBtn = apCtx.getEl('btn_calib_cancel');
+  dlg.querySelectorAll = () => [ccBtn, lastBtn];
+  dlg.contains = () => true;
+  apCtx.sandbox.document.activeElement = ccBtn;
+  lastBtn.focus = () => { tabWrapped = true; };
+  apCtx.sandbox.trapFallbackModalTab({ key: 'Tab', shiftKey: true, preventDefault: () => {} }, dlg);
+  assert.equal(tabWrapped, true);
   apCtx.sandbox.hideCalibDialog(dlg);
-  assert.deepEqual(removedAttrs, ['data-fallback-open']);
+  assert.deepEqual(removedAttrs, ['data-fallback-open', 'role', 'aria-modal']);
   assert.equal(dlg.style.display, 'none');
   const stylesCss = fs.readFileSync(path.join(path.dirname(appJsPath), 'styles.css'), 'utf8');
-  assert.match(stylesCss, /dialog\.modal-dlg\[data-fallback-open="1"\]\{position:fixed/);
+  assert.match(stylesCss, /dialog\.modal-dlg\[data-fallback-open="1"\]\{position:fixed;inset:0;margin:auto/);
+  assert.doesNotMatch(stylesCss, /dialog\.modal-dlg\[data-fallback-open="1"\][^}]*transform:/);
+  assert.match(stylesCss, /body\.fallback-modal-open::before/);
   // renderCalibData keeps preserved status when auto_cal_active === true and preserveStatus: true
   apCtx.getEl('calib_status').innerText = 'Saved message';
-  apCtx.sandbox.renderCalibData({ active: false, auto_cal_active: true, auto_cal: { active: true, message: 'Running' }, draft: {}, saved: {}, preview: {} }, { preserveStatus: true });
+  apCtx.sandbox.renderCalibData({ active: false, auto_cal_active: true, auto_cal: { message: 'Running' }, draft: {}, saved: {}, preview: {} }, { preserveStatus: true });
   assert.equal(apCtx.getEl('calib_status').innerText, 'Saved message');
-  // finishAutoCalStatus clears activeCalibFlag alongside autoCalActive
+  assert.equal(vm.runInContext('activeCalibFlag', apCtx.sandbox), true);
+  // applyAutoCalStatusText clears calibPreserveStatus/calibPreserveWasBlocked on live non-error update
+  vm.runInContext(`calibCancelPending = false; calibPreserveStatus = true; calibPreserveWasBlocked = true; calibPreserveErr = false;`, apCtx.sandbox);
+  apCtx.sandbox.applyAutoCalStatusText({ active: true, message: 'Step 2' }, 'Step 2', false, false);
+  assert.equal(vm.runInContext('calibPreserveStatus', apCtx.sandbox), false);
+  assert.equal(vm.runInContext('calibPreserveWasBlocked', apCtx.sandbox), false);
+  // finishAutoCalStatus clears activeCalibFlag and clears #cal_auto_msg when empty
+  apCtx.getEl('cal_auto_msg').innerText = 'Old running text';
   vm.runInContext(`autoCalActive = true; activeCalibFlag = true;`, apCtx.sandbox);
-  apCtx.sandbox.finishAutoCalStatus({ active: false, message: 'Done' });
+  apCtx.sandbox.finishAutoCalStatus({ active: false });
   assert.equal(vm.runInContext('activeCalibFlag', apCtx.sandbox), false);
+  assert.equal(apCtx.getEl('cal_auto_msg').innerText, '');
   // Divider and zone delete buttons use multiplication sign (WCAG 2.5.3)
   assert.equal(tzRowOn.children[3].textContent, '\u00d7');
   assert.equal(fdCtx.sandbox.makeDividerRow({ id: 'd1', name: 'Hall', points: [[0, 0], [1, 0]] }, 0).children[1].textContent, '\u00d7');

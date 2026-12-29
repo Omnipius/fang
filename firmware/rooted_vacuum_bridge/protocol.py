@@ -43,6 +43,11 @@ except ImportError:
     )
 
 FRAME_DELIM = "\x1A"
+_MAX_UNDOCK_MOVE_M = 0.60
+
+
+def _is_bounded_undock_move(kind: str, dist: float) -> bool:
+    return kind == "move" and 0.0 < float(dist) <= _MAX_UNDOCK_MOVE_M
 
 
 def _parse_speed_mms(parts: list, idx: int, default_mps: float, lo: float, hi: float) -> float:
@@ -169,7 +174,7 @@ class BridgeProtocolSession:
         self._prev_bmask = bmask
 
     def _is_undock_move(self) -> bool:
-        return isinstance(self._motion, dict) and self._motion.get("kind") == "move" and float(self._motion.get("target", 0.0)) > 0.0
+        return isinstance(self._motion, dict) and _is_bounded_undock_move(self._motion.get("kind", ""), self._motion.get("target", 0.0))
 
     def _stop_docked_motors(self, events: list) -> None:
         if not self._active_motors: return
@@ -257,22 +262,10 @@ class BridgeProtocolSession:
         exact = self._exact_handlers.get(line)
         return exact() if exact is not None else self._dispatch_prefix_cmd(line)
 
-    def _cmd_test_on(self) -> list:
-        self.test_mode = True
-        return ["#ACK TEST_ON"]
-
-    def _cmd_test_off(self) -> list:
-        self.test_mode = False
-        self.on_disconnect()
-        return ["#ACK TEST_OFF"]
-
-    def _cmd_lds_on(self) -> list:
-        self.adapter.set_lidar_running(True)
-        return ["#ACK LDS_ON"]
-
-    def _cmd_lds_off(self) -> list:
-        self.adapter.set_lidar_running(False)
-        return ["#ACK LDS_OFF"]
+    def _cmd_test_on(self) -> list: self.test_mode = True; return ["#ACK TEST_ON"]
+    def _cmd_test_off(self) -> list: self.test_mode = False; self.on_disconnect(); return ["#ACK TEST_OFF"]
+    def _cmd_lds_on(self) -> list: self.adapter.set_lidar_running(True); return ["#ACK LDS_ON"]
+    def _cmd_lds_off(self) -> list: self.adapter.set_lidar_running(False); return ["#ACK LDS_OFF"]
 
     def _cmd_auto_on(self) -> list:
         self.auto_mode = True
@@ -382,7 +375,7 @@ class BridgeProtocolSession:
 
     def _move_cmd_blocked(self, kind: str, dist: float) -> list:
         if (haz := self._hazard_active()): return [haz]
-        if self._docked_power_active() and not (kind == "move" and dist > 0.0): return self._finish_motion("#E DOCKED")
+        if self._docked_power_active() and not _is_bounded_undock_move(kind, dist): return self._finish_motion("#E DOCKED")
         return []
 
     def _start_move_cmd(self, kind: str, dist: float, speed: float, mode: int, extra: dict = None) -> list:

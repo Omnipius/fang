@@ -20,7 +20,7 @@ from web.mission_phases_helpers import (
     end_segment_record, ensure_edge_engaged_impl, enter_first_candidate, entry_abort_msg, fallback_anchor,
     handle_quick_loop_result, is_edge_drive_skip, maybe_set_replan_sig, non_fault_outcome,
     plain_edge_indices, pre_zone_hazard_reason, pre_zone_replan_apply, prepare_edge_step_impl, prev_wp_allows_replan,
-    quick_edge_precheck_impl, quick_wp_call_status, record_local_edge_patch, restore_clean_profile, resume_fault_msg, reverse_payload, ring_entry_terminal,
+    quick_edge_precheck_impl, quick_wp_call_status, record_local_edge_patch, res_is_fault, restore_clean_profile, resume_fault_msg, reverse_payload, ring_entry_terminal,
     run_quick_edge_loop_body, run_quick_loops_iter, scaled_wp_clr, set_wp_index_msg, spliced_tail_ok,
     stamp_env_ver, stripe_entry_cands, zone_needs_replan_msg,
 )
@@ -370,7 +370,7 @@ class MissionPhasesMixin:
         if self.cancel_ev.is_set():
             return "cancelled"
         engaged = self.mgr.get_live_state().get("status", {}).get("engaged", True)
-        return self._recover_corner_action(rs, act, wp, label, profile) if (res.get("status") == "fault" or not engaged) else "ok"
+        return self._recover_corner_action(rs, act, wp, label, profile) if (res_is_fault(res) or not engaged) else "ok"
 
     def _pick_edge_drive_target(self, ring: list, ei: int, c_pose, consec_skips: int):
         if consec_skips > 0 or math.hypot(float(ring[ei]["x"]) - float(c_pose[0]), float(ring[ei]["y"]) - float(c_pose[1])) > 0.45:

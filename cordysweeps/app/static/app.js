@@ -119,9 +119,14 @@ function openDialogModalEl() {
 function restoreToastFocus(box, hadFocus) {
   if (hadFocus) document.getElementById('btn_toast_close')?.focus?.();
 }
+function toastHostEl() {
+  const dlg = openDialogModalEl();
+  if (!dlg || dlg.getAttribute?.('data-fallback-open') === '1') return document.body;
+  return dlg;
+}
 function syncToastHost(box) {
   const hadFocus = !!box.contains?.(document.activeElement);
-  const host = openDialogModalEl() || document.body;
+  const host = toastHostEl() || document.body;
   if (!host || typeof host.appendChild !== 'function' || box.parentElement === host) return { moved: false, hadFocus };
   host.appendChild(box);
   return { moved: true, hadFocus };
@@ -3667,11 +3672,41 @@ function captureCalibOpener() {
   const act = document.activeElement;
   return (act && act !== document.body && !act.closest?.('#menu_robot') && !act.closest?.('#calib_modal')) ? act : null;
 }
+function setElInert(el, active) {
+  el.inert = active;
+  if (active) el.setAttribute?.('aria-hidden', 'true');
+  else el.removeAttribute?.('aria-hidden');
+}
+function setFallbackModalInert(active) {
+  document.body?.classList?.toggle?.('fallback-modal-open', active);
+  for (const el of (document.querySelectorAll?.('header, main') || [])) setElInert(el, active);
+}
+function isFallbackCalibOpen() {
+  return document.getElementById('calib_modal')?.getAttribute?.('data-fallback-open') === '1';
+}
+function fallbackFocusableEls(dlg) {
+  const els = Array.from(dlg?.querySelectorAll?.('button,input,select,textarea,a[href],[tabindex]:not([tabindex="-1"])') || []);
+  return els.filter(isFocusableEl);
+}
+function fallbackTabTarget(ev, els, inside) {
+  const first = els[0], last = els[els.length - 1], act = document.activeElement;
+  if (ev.shiftKey) return (!inside || act === first) ? last : null;
+  return (!inside || act === last) ? first : null;
+}
+function trapFallbackModalTab(ev, dlg) {
+  const els = fallbackFocusableEls(dlg);
+  if (!els.length) { ev.preventDefault?.(); return; }
+  const target = fallbackTabTarget(ev, els, !!dlg?.contains?.(document.activeElement));
+  if (target) { ev.preventDefault?.(); target.focus?.(); }
+}
 function showCalibDialog(dlg) {
   if (!dlg) return;
   if (typeof dlg.showModal === 'function') { if (!dlg.open) dlg.showModal(); return; }
   dlg.style.display = 'block';
   dlg.setAttribute?.('data-fallback-open', '1');
+  dlg.setAttribute?.('role', 'dialog');
+  dlg.setAttribute?.('aria-modal', 'true');
+  setFallbackModalInert(true);
   document.getElementById('btn_calib_close')?.focus?.();
 }
 function hideCalibDialog(dlg) {
@@ -3679,6 +3714,9 @@ function hideCalibDialog(dlg) {
   if (typeof dlg.close === 'function' && dlg.getAttribute?.('data-fallback-open') !== '1') { dlg.close(); return; }
   dlg.style.display = 'none';
   dlg.removeAttribute?.('data-fallback-open');
+  dlg.removeAttribute?.('role');
+  dlg.removeAttribute?.('aria-modal');
+  setFallbackModalInert(false);
   restoreToastHost();
 }
 function openCalib() {
@@ -4922,7 +4960,7 @@ function syncAutoCalFromCalibRes(c, keepStatus = false) {
   autoCalActive = true;
   activeCalibFlag = true;
   if (!keepStatus) { calibPreserveStatus = false; calibPreserveWasBlocked = false; }
-  renderAutoCalStatus(c.auto_cal || { active: true }, keepStatus);
+  renderAutoCalStatus(c.auto_cal ? { active: true, ...c.auto_cal } : { active: true }, keepStatus);
 }
 function syncCalibPreserveStatus(c, opts) {
   calibPreserveStatus = !(c.error || calibPreserveErr) && !!opts.preserveStatus;
@@ -4949,10 +4987,14 @@ function renderCalibData(c, opts = {}) {
 function isAutoCalCancelling(data) {
   return calibCancelPending && data?.active === true;
 }
+function writeAutoCalStatus(msg, hasErr) {
+  if (!hasErr) { calibPreserveStatus = false; calibPreserveWasBlocked = false; }
+  setCalibStatusText(msg, hasErr);
+}
 function applyAutoCalStatusText(data, msg, wasPollErr, keepStatus = false) {
   const hasErr = !!data?.error;
   if ((calibPreserveErr || keepStatus) && !hasErr) return;
-  if (hasErr || !isAutoCalCancelling(data)) { setCalibStatusText(msg, hasErr); return; }
+  if (hasErr || !isAutoCalCancelling(data)) { writeAutoCalStatus(msg, hasErr); return; }
   if (wasPollErr) setCalibStatusText('Cancelling calibration...', false);
 }
 function renderAutoCalStatus(data, keepStatus = false) {
@@ -4985,7 +5027,7 @@ function finishAutoCalStatus(data) {
   calibCancelPending = false;
   const msg = data?.error || data?.message || '';
   const el = document.getElementById('cal_auto_msg');
-  if (el && msg) el.innerText = msg;
+  if (el) el.innerText = msg;
   if (msg) {
     const isErr = !!data?.error || data?.phase === 'error';
     calibPreserveErr = isErr;
@@ -5427,8 +5469,14 @@ function closeFallbackModalOnEsc(ev) {
 function anyModalVisible() {
   return Boolean(calibModalVisible() || document.getElementById('ui_dialog')?.open || document.getElementById('tuning_modal')?.open || document.getElementById('robot_modal')?.open);
 }
+function maybeTrapFallbackTab(ev) {
+  if (ev.key !== 'Tab' || !isFallbackCalibOpen()) return false;
+  trapFallbackModalTab(ev, document.getElementById('calib_modal'));
+  return true;
+}
 function handleKeydown(ev) {
   if (ev.key === 'Escape' && closeFallbackModalOnEsc(ev)) return;
+  if (maybeTrapFallbackTab(ev)) return;
   if (anyModalVisible()) return;
   if (ev.key === 'Escape') { handleEscapeKey(); return; }
   if (isDrawMode(mode)) handleDrawKey(ev);
