@@ -384,13 +384,44 @@ def _keepout_fail_resp(msg: str) -> dict:
     return {"success": False, "keepout_sync_ok": False, "nav2_reload_ok": False, "keepout_sync_msg": msg, "message": msg}
 
 
+def compile_keepout_before_launch(mgr):
+    """Compile keepout mask before spawning; fail closed on corrupt zones without clearing live errors."""
+    from web.paths import active_paths
+    ap = active_paths()
+    compiled = mgr.zones_mgr.compile_keepout_mask(mgr.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
+    if isinstance(compiled, dict) and compiled.get("skipped_corrupt"):
+        msg = "Keepout sync skipped (corrupt zones.json)"
+        set_keepout_sync_state(mgr, False, msg, True)
+        return _keepout_fail_resp(msg)
+    return None
+
+
+def _proc_running_locked(mgr) -> bool:
+    proc = getattr(mgr, "proc", None)
+    return proc is not None and proc.poll() is None
+
+
+def _write_standby_keepout(mgr, cnt: int) -> dict:
+    msg = f"Standby ({cnt} active)"
+    set_keepout_sync_state(mgr, True, msg, False)
+    return {"nav2_reload_ok": True, "result": 0, "enabled_keepouts": cnt, "message": msg, "standby": True}
+
+
+def apply_standby_keepout_if_stopped(mgr, cnt: int):
+    """Atomically confirm proc is stopped under _proc_lock before writing Standby keepout state."""
+    lock = getattr(mgr, "_proc_lock", None)
+    if lock is None:
+        return _write_standby_keepout(mgr, cnt)
+    with lock:
+        return None if _proc_running_locked(mgr) else _write_standby_keepout(mgr, cnt)
+
+
 def _eval_standby_or_exit(mgr, stack_label: str, keep_stack_on_fail: bool) -> dict:
-    if not keep_stack_on_fail:
-        mgr.stop_stack()
     if not _nav_stack_exited(mgr):
         msg = f"{stack_label} missed keepout mask sync"
         set_keepout_sync_state(mgr, False, msg, True)
         return _keepout_fail_resp(msg)
+    _stop_stack_unless_kept(mgr, keep_stack_on_fail)
     return {"success": False, "message": f"{stack_label} exited before keepout mask sync"}
 
 

@@ -3147,10 +3147,21 @@ inline void sniff_standalone_interlocks(esphome::uart::UARTComponent *uart, cons
 
 inline bool is_standalone_sensor_frame(const std::string &payload) {
   return payload.find("ExtPwrPresent") != std::string::npos ||
+         payload.find("FuelPercent") != std::string::npos ||
+         payload.find("VExtV") != std::string::npos ||
          payload.find("SNSR_LEFT_WHEEL_EXTENDED") != std::string::npos ||
+         payload.find("SNSR_RIGHT_WHEEL_EXTENDED") != std::string::npos ||
+         payload.find("LFRONTBIT") != std::string::npos ||
          payload.find("AngleInDegrees") != std::string::npos ||
          payload.find("LeftWheel_PositionInMM") != std::string::npos ||
-         payload.find("ExternalVoltage") != std::string::npos;
+         payload.find("ExternalVoltage") != std::string::npos ||
+         payload.find("BatteryVoltage") != std::string::npos ||
+         payload.find("DropSensorLeft") != std::string::npos ||
+         payload.find("LeftDropInMM") != std::string::npos ||
+         payload.find("DropSensorRight") != std::string::npos ||
+         payload.find("RightDropInMM") != std::string::npos ||
+         payload.find("WallSensor") != std::string::npos ||
+         payload.find("PitchInDegrees") != std::string::npos;
 }
 
 inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::string &payload) {

@@ -200,6 +200,7 @@ class Nav2Manager(MappingManagerMixin):
         self.proc = subprocess.Popen(["ros2", "launch", app_script_path("nav2_launch.py")], start_new_session=True, env=build_launch_env())
         with self._state_lock:
             self.last_activity_ts, self.stack_mode = time.monotonic(), "nav"
+            self.keepout_sync_ok, self.keepout_sync_msg, self._keepout_sync_local_err = False, "Pending startup sync", False
             self._state_cache_val, self._state_cache_ts = None, 0.0
 
     def _launch_nav_stack_locked(self):
@@ -279,7 +280,8 @@ class Nav2Manager(MappingManagerMixin):
             return True
 
     def disengage(self) -> dict:
-        need_switch_off = self._send_disengage_rpc() if self.is_running() else False
+        was_active = getattr(self, "stack_mode", "standby") not in ("standby", "error")
+        need_switch_off = self._send_disengage_rpc() if self.is_running() else was_active
         self.stop_stack()
         if need_switch_off:
             _turn_bridge_switch_off(self.logger, self)

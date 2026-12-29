@@ -118,11 +118,17 @@ def _fetch_ha_standby_vals(mgr) -> tuple:
     return raw_fuel, bool(pwr_ent), pwr_val, bool(chg_ent), chg_val
 
 
+def _clear_stale_unpowered_if_charging(mgr, charging_now: bool) -> None:
+    if charging_now and getattr(mgr, "last_known_ext_pwr", None) == 0:
+        mgr.last_known_ext_pwr = None
+
+
 def _apply_ha_charging(mgr, has_pwr: bool, pwr_val, has_chg: bool, chg_val) -> None:
     if has_pwr and pwr_val == 0:
         mgr.last_known_charging = 0
-    else:
-        mgr.last_known_charging = chg_val if has_chg else None
+        return
+    mgr.last_known_charging = chg_val if has_chg else None
+    _clear_stale_unpowered_if_charging(mgr, bool(has_chg and chg_val == 1))
 
 
 def _refresh_ha_locked(mgr, now: float) -> None:
@@ -176,6 +182,8 @@ def _apply_tcp_flag(mgr, kv: dict, key: str, attr: str) -> None:
 def _clear_charging_if_unpowered(mgr, kv: dict) -> None:
     if "ExtPwrPresent" in kv and getattr(mgr, "last_known_ext_pwr", None) == 0:
         mgr.last_known_charging = 0
+    else:
+        _clear_stale_unpowered_if_charging(mgr, "ExtPwrPresent" not in kv and getattr(mgr, "last_known_charging", None) == 1)
 
 
 def _refresh_tcp_standby(mgr, now: float) -> None:

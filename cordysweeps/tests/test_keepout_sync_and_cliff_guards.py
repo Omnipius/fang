@@ -48,6 +48,8 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         self.assertIn("else if (seen_left && seen_right)", p20)
         self.assertIn("if (ext_pwr == 0) vext_v = 0.0f;", p20)
         self.assertIn("inline bool is_standalone_sensor_frame(", p20)
+        for key in ("FuelPercent", "SNSR_RIGHT_WHEEL_EXTENDED", "PitchInDegrees", "DropSensorLeft", "WallSensor", "VExtV"):
+            self.assertIn(key, p20[p20.index("inline bool is_standalone_sensor_frame("):p20.index("inline void on_uart_rx_body(")])
         self.assertIn("standalone_suppress_replies--;", p20)
         p40 = _read_part("40_tcp_protocol.h")
         self.assertIn("if (managed_wheel_stop && !cliff_retr)", p40)
@@ -65,9 +67,13 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         self.assertNotIn("keepout_sync_ok", res)
         stop_mock.assert_called_once()
         restarted = SimpleNamespace(_state_lock=threading.Lock(), keepout_sync_ok=True, keepout_sync_msg="", _keepout_sync_local_err=False, _state_cache_val=None, _state_cache_ts=0.0, sync_keepout_mask=lambda: {"nav2_reload_ok": True, "standby": True}, is_running=lambda: True, stop_stack=MagicMock())
-        r2 = rmh.finish_nav_ensure_started(restarted, keep_stack_on_fail=True)
+        r2 = rmh.finish_nav_ensure_started(restarted, keep_stack_on_fail=False)
         self.assertFalse(r2["success"])
         self.assertFalse(restarted.keepout_sync_ok)
+        restarted.stop_stack.assert_not_called()
+        restarted._proc_lock = threading.Lock()
+        restarted.proc = SimpleNamespace(poll=lambda: None)
+        self.assertIsNone(rmh.apply_standby_keepout_if_stopped(restarted, 1))
 
     def test_quiet_remap_fails_closed_on_corrupt_and_reload_failure(self):
         from web.mapping_mixin import MappingManagerMixin
@@ -105,8 +111,11 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         self.assertFalse(res["success"])
         self.assertEqual(res["keepout_sync_msg"], "bad mask")
         runner.mgr.sync_keepout_mask = lambda: {"nav2_reload_ok": True, "standby": True}
-        self.assertFalse(runner._start_locked(None, True, True, True)["success"])
+        r_toctou = runner._start_locked(None, True, True, True)
+        self.assertFalse(r_toctou["success"])
         self.assertFalse(runner.mgr.keepout_sync_ok)
+        self.assertFalse(r_toctou["keepout_sync"]["nav2_reload_ok"])
+        self.assertFalse(r_toctou["keepout_sync"]["standby"])
         order = []
         runner.mgr.is_running = lambda: False
         runner.mgr.error_state = {"code": "old"}
@@ -128,21 +137,40 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         self.assertTrue(Nav2Manager._send_disengage_rpc(mgr))
         mgr._http_json = lambda *_a, **_kw: {"success": True}
         self.assertFalse(Nav2Manager._send_disengage_rpc(mgr))
+        crashed = SimpleNamespace(stack_mode="nav", is_running=lambda: False, stop_stack=MagicMock(), logger=MagicMock())
+        standby = SimpleNamespace(stack_mode="standby", is_running=lambda: False, stop_stack=MagicMock(), logger=MagicMock())
+        with patch("web.nav2_manager._turn_bridge_switch_off") as sw_off:
+            Nav2Manager.disengage(crashed)
+            Nav2Manager.disengage(standby)
+        sw_off.assert_called_once_with(crashed.logger, crashed)
 
     def test_standby_ha_and_tcp_only_clear_charging_on_fresh_zero(self):
         mgr = SimpleNamespace(_standby_gen=0, last_known_ext_pwr=0, last_known_charging=0, last_known_fuel_pct=None, last_known_raw_fuel_pct=None, _robot_target_synced=True, robot_host="10.0.0.2", robot_port=9100, bridge_switch_entity="")
         with patch.object(sh, "_fetch_ha_standby_vals", return_value=(None, True, None, True, 1)):
             sh._refresh_ha_locked(mgr, 100.0)
-        self.assertEqual(mgr.last_known_charging, 1)
+        self.assertEqual((mgr.last_known_ext_pwr, mgr.last_known_charging), (None, 1))
+        mgr.last_known_ext_pwr = 0
         with patch.object(sh, "_fetch_ha_standby_vals", return_value=(None, True, 0, True, 1)):
             sh._refresh_ha_locked(mgr, 101.0)
         self.assertEqual((mgr.last_known_ext_pwr, mgr.last_known_charging), (0, 0))
         with patch("web.mission_helpers_ops.poll_charger_via_tcp", return_value={"ChargingActive": "1"}):
             sh._refresh_tcp_standby(mgr, 200.0)
-        self.assertEqual(mgr.last_known_charging, 1)
+        self.assertEqual((mgr.last_known_ext_pwr, mgr.last_known_charging), (None, 1))
         with patch("web.mission_helpers_ops.poll_charger_via_tcp", return_value={"ExtPwrPresent": "0", "ChargingActive": "1"}):
             sh._refresh_tcp_standby(mgr, 201.0)
         self.assertEqual((mgr.last_known_ext_pwr, mgr.last_known_charging), (0, 0))
+
+    def test_spawn_resets_keepout_and_valid_remap_preserves_live_error(self):
+        from web.mapping_mixin import MappingManagerMixin
+        from web.nav2_manager import Nav2Manager
+        nm = SimpleNamespace(_state_lock=threading.Lock(), logger=MagicMock(), proc=None, stack_mode="standby", keepout_sync_ok=True, keepout_sync_msg="Standby", _keepout_sync_local_err=False, _state_cache_val=None, _state_cache_ts=0.0)
+        with patch("web.nav2_manager.subprocess.Popen", return_value=SimpleNamespace(poll=lambda: None)), patch("web.nav2_manager_helpers.build_launch_env", return_value={}):
+            Nav2Manager._spawn_nav_proc(nm)
+        self.assertEqual((nm.keepout_sync_ok, nm.keepout_sync_msg), (False, "Pending startup sync"))
+        self.assertFalse(Nav2Manager._nav_stack_warm_and_synced(nm))
+        mm = SimpleNamespace(_state_lock=threading.Lock(), meta={}, keepout_sync_ok=False, keepout_sync_msg="live err", _keepout_sync_local_err=True, zones_mgr=SimpleNamespace(compile_keepout_mask=MagicMock(return_value={"enabled_keepouts": 1})))
+        self.assertIsNone(MappingManagerMixin._compile_remap_keepout(mm))
+        self.assertEqual((mm.keepout_sync_ok, mm.keepout_sync_msg, mm._keepout_sync_local_err), (False, "live err", True))
 
     def test_mqtt_robot_name_saved_before_bridge_init(self):
         from mqtt_bridge import MqttBridge

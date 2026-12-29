@@ -3,13 +3,7 @@
 """Pure helpers for Nav2Manager HTTP, startup, and dock reconnect logic."""
 
 from datetime import datetime, timezone
-import json
-import math
-import os
-import signal
-import subprocess
-import threading
-import time
+import json, math, os, signal, subprocess, threading, time
 
 
 _POSE_WRITE_LOCK = threading.Lock()
@@ -421,9 +415,9 @@ def _remap_nav_state(mgr, allow_remap: bool):
 def _warm_or_launch_nav(mgr, allow_remap: bool) -> tuple:
     if mgr.is_running() and mgr._nav_stack_warm_and_synced(allow_remap=allow_remap):
         return "warm", None
-    from web.paths import active_paths
-    ap = active_paths()
-    mgr.zones_mgr.compile_keepout_mask(mgr.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
+    from web.routes_map_helpers import compile_keepout_before_launch
+    ko_err = compile_keepout_before_launch(mgr)
+    if ko_err is not None: return "err", ko_err
     mgr._launch_nav_stack_locked()
     return "launched", None
 
@@ -494,7 +488,9 @@ def sync_keepout_mask_locked(mgr, active_paths_fn) -> dict:
             return _apply_keepout_result(mgr, False, "Keepout sync skipped (corrupt zones.json)", -1, 0, skipped=True)
         cnt = compiled["enabled_keepouts"]
         if not mgr.is_running():
-            return _apply_keepout_result(mgr, True, f"Standby ({cnt} active)", 0, cnt, standby=True)
+            from web.routes_map_helpers import apply_standby_keepout_if_stopped
+            sr = apply_standby_keepout_if_stopped(mgr, cnt)
+            if sr is not None: return sr
         if active_paths_fn()["floor_id"] != ap["floor_id"]:
             return _apply_keepout_result(mgr, False, "Keepout sync aborted (active floor changed)", -1, cnt)
         return _reload_driver_keepout(mgr, ap, cnt)

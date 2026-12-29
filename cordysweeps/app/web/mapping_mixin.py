@@ -25,6 +25,8 @@ class MappingManagerMixin:
             with self._state_lock:
                 self.last_activity_ts = time.monotonic()
                 self.stack_mode = stack_mode
+                if stack_mode != "mapping":
+                    self.keepout_sync_ok, self.keepout_sync_msg, self._keepout_sync_local_err = False, "Pending startup sync", False
                 self._state_cache_val = None
                 self._state_cache_ts = 0.0
         return True
@@ -85,12 +87,8 @@ class MappingManagerMixin:
         return {"success": True, "mode": "quiet_remap", "stack_mode": self.stack_mode, "message": "Quiet remap stack active (Nav2 + slam_toolbox)"}
 
     def _compile_remap_keepout(self):
-        ap = active_paths()
-        compiled = self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
-        self._apply_standby_keepout_status(compiled)
-        if isinstance(compiled, dict) and compiled.get("skipped_corrupt"):
-            return {"success": False, "keepout_sync_ok": False, "nav2_reload_ok": False, "keepout_sync_msg": self.keepout_sync_msg, "message": self.keepout_sync_msg}
-        return None
+        from web.routes_map_helpers import compile_keepout_before_launch
+        return compile_keepout_before_launch(self)
 
     def start_quiet_remap(self, timeout_s: float = 50.0) -> dict:
         """Launch Nav2 + isolated parallel slam_toolbox for quiet brushless 2 cm auto-remapping."""
