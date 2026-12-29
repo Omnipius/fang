@@ -9,8 +9,8 @@ from web.paths import active_paths as _ap
 from web.mission_eco import pause_motors_for_replan, wp_already_passed_or_covered
 from web.mission_phase_helpers import (
     edge_goal_yaw, edge_replan_max_len, is_near_any as _is_near_any, is_safe_splice_anchor,
-    line_start_for_wp as _line_start_for_wp, next_drive_wp, recent_corner_xys as _recent_corner_xys,
-    recharge_abort_info, rotate_ring_to_entry as _rotate_ring_to_entry,
+    line_start_for_wp as _line_start_for_wp, next_drive_wp, post_recover_fresh_status, recent_corner_xys as _recent_corner_xys,
+    recharge_abort_info, rotate_ring_to_entry as _rotate_ring_to_entry, runner_fresh_status,
     tail_repeats_recent_corner as _tail_repeats_recent_corner,
 )
 from web.mission_phases_helpers import (
@@ -111,14 +111,11 @@ class MissionPhasesMixin:
     def _check_recharge_and_resume(self, rs: dict, cur: dict, wp: dict, zname: str, seg_kind: str, seg_label: str, restore_profile: str):
         rc_st, rc_val, did_rc = self._maybe_recharge(cur, rs["leg_start_ts"], rs["dock_after"], rs["room_metrics"], rs["vacuum"], rs["brush"], seg_kind=seg_kind, seg_label=seg_label, remap_mode=bool(rs.get("remap_mode")))
         abort = recharge_abort_info(rc_st, rc_val, zname)
-        if abort is not None:
-            return False, False, self._abort(rs, abort[0], abort[1], capture_snap=abort[2])
-        if not did_rc:
-            return True, False, cur
+        if abort is not None: return False, False, self._abort(rs, abort[0], abort[1], capture_snap=abort[2])
+        if not did_rc: return True, False, cur
         rs["recharge_cycles"], rs["leg_start_ts"] = rs["recharge_cycles"] + 1, rc_val
-        if not self._resume_after_recharge(rs, wp, zname, restore_profile):
-            return False, True, False
-        return True, True, self.mgr.get_live_state(force=True)["status"]
+        if not self._resume_after_recharge(rs, wp, zname, restore_profile): return False, True, False
+        cur, ok = post_recover_fresh_status(self, rs, f"resuming {zname}"); return (True, True, cur) if ok else (False, True, False)
 
     def _stamp_zone_env(self, zp: dict, cur_env_ver: int, sig: str):
         stamp_env_ver(zp, cur_env_ver, sig, ENV_SIG_UNAVAILABLE)
@@ -237,7 +234,8 @@ class MissionPhasesMixin:
         return wp_already_passed_or_covered(live_st.get("amcl") or live_st.get("odom"), target_wp, None, rs.get("tracker"), is_corner=(not mid_goal))
 
     def _retry_edge_goal_live_map_checked(self, rs: dict, target_wp: dict, st: str, timeout_s: float, label: str, mid_goal: bool):
-        live_st = self.mgr.get_live_state()["status"] or {}
+        live_st, is_stale = runner_fresh_status(self, force=False)
+        if is_stale: return "fault", self._abort(rs, "fault", f"Stopped {label} (stale live state)", capture_snap=True)
         if self._edge_wp_retry_covered(live_st, target_wp, rs, mid_goal):
             self.mgr.get_logger().info(f"[EDGE_ALREADY_COVERED] Skipping retry for {label} ({target_wp['x']:.2f},{target_wp['y']:.2f}) (already close/covered)")
             return "done:4", True
@@ -433,8 +431,9 @@ class MissionPhasesMixin:
         return prepare_edge_step_impl(self, rs, ring, ei, zname)
 
     def _refresh_after_edge_replan(self, rs: dict, zname: str, c_pose):
-        cur, ok = self._ensure_edge_engaged(rs, self.mgr.get_live_state(force=True)["status"], zname)
-        return (None, c_pose, False) if not ok else (cur, (cur.get("amcl") or cur.get("odom") or c_pose), True)
+        cur, is_stale = runner_fresh_status(self, force=True)
+        if is_stale: return None, c_pose, self._abort(rs, "fault", f"Stopped edging {zname} (stale live state)", capture_snap=True)
+        cur, ok = self._ensure_edge_engaged(rs, cur, zname); return (None, c_pose, False) if not ok else (cur, (cur.get("amcl") or cur.get("odom") or c_pose), True)
 
     def _apply_edge_replan_if_any(self, rs: dict, ectx: dict, ring: list, ei: int, cur: dict, zid: str, z_idx: int, zname: str, zone_poly: list, c_pose, floops: list, stripes: list):
         ring, new_zp = self._maybe_replan_edge_step(rs, ectx, ring, ei, cur, zid, z_idx, zone_poly, c_pose)

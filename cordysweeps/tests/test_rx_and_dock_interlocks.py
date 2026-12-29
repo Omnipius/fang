@@ -100,7 +100,7 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         self.assertIn('if (is_docked_power()) { emit_frame("#E BLOCKED docked\\x1A"); return; }', proto)
         self.assertIn("if ((v != 0.0f || w != 0.0f) && is_docked_power())", proto)
         self.assertGreaterEqual(proto.count('if (is_docked_power()) { emit_frame("#E BLOCKED docked\\x1A"); return; }'), 3)
-        self.assertIn("if (!dock_forward_undock && (ctrl_mode != MODE_IDLE || wheels_moving))", sensors)
+        self.assertIn("if (!dock_drive && (ctrl_mode != MODE_IDLE || wheels_moving))", sensors)
         self.assertIn("inline bool is_bounded_undock_move()", sensors)
         self.assertIn('emit_frame("#E BLOCKED docked\\x1A");', sensors)
         self.assertIn("if (is_docked_power() && !dock_drive_allowed)", motion)
@@ -193,3 +193,110 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         self.assertFalse(fe.vacuum_on or fe.brush_on or fe.side_brush_on)
         self.assertIn("docked", fe.last_error)
         fe._wake_motion_interlock.assert_called_once()
+
+    def test_esp32_dock_uart_and_standalone_wheel_interlocks(self):
+        root = pathlib.Path(__file__).resolve().parents[2]
+        fw_dir = root / "firmware" / "esp32_bridge"
+        parts = sorted((fw_dir / "parts").glob("*.h"))
+        fw20 = (fw_dir / "parts" / "20_uart_and_sensors.h").read_text(encoding="utf-8")
+        fw40 = (fw_dir / "parts" / "40_tcp_protocol.h").read_text(encoding="utf-8")
+        self.assertEqual((fw_dir / "cordysweeps_bridge.h").read_bytes(), b"".join(p.read_bytes() for p in parts))
+        self.assertNotIn("if (ctrl_mode == MODE_DOCK_BACK) return;", fw20)
+        self.assertIn("if ((raw_wheel_drop || wheel_drops || is_docked_power()) && wheels_moving)", fw20)
+        self.assertIn("desired_vac_pct = 0;\n      desired_brush_rpm = 0;\n      desired_side_brush_pct = 0;\n      raw_clean_motor_mask = 0;\n      clear_aux();", fw20)
+        self.assertIn("inline bool reject_if_uart_fault()", fw40)
+        self.assertIn("stop_clean_motors_for_dock(uart);", fw40)
+        self.assertGreaterEqual(fw40.count("ctrl_mode == MODE_DOCK_BACK || uart_recovering || uart_dead"), 3)
+        self.assertIn("uart_recovering || uart_dead || (managed_mode && final_on_mask != 0 && ctrl_mode == MODE_DOCK_BACK)", fw40)
+
+    def test_rooted_bridge_dock_steer_cap_and_bumper_dock_miss(self):
+        import sys
+        root = pathlib.Path(__file__).resolve().parents[2]
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        from firmware.rooted_vacuum_bridge import BridgeProtocolSession, LoopbackSimAdapter
+        ad = LoopbackSimAdapter(ext_pwr=0, fuel_pct=85.0)
+        sess = BridgeProtocolSession(ad)
+        self.assertEqual(sess.handle_line("#DOCK_BACK 50000 25 20"), ["#ACK DOCK_BACK"])
+        self.assertEqual(sess._motion["target"], -1.50)
+        x0, y0 = sess._motion["x0"], sess._motion["y0"]
+        ad.odom_x = x0 - 0.50
+        sess.handle_line("#DOCK_STEER 0 25 5000")
+        self.assertEqual((sess._motion["x0"], sess._motion["y0"]), (x0, y0))
+        self.assertEqual(sess._motion["target"], -1.50)
+        ad.sensors["bmask"] = 2
+        ev = sess.tick_motion(0.05)
+        self.assertIn("#E BUMPER 2", ev)
+        self.assertIn("#E DOCK_MISS", ev)
+
+    def test_ir_falloff_poll_uart_fault_and_timeout_stops_wheels(self):
+        from driver.motion_primitives import MotionPrimitivesMixin
+        mp = MotionPrimitivesMixin.__new__(MotionPrimitivesMixin)
+        mp.engaged, mp.wheel_drops, mp.cliff_active = True, False, False
+        mp.ext_pwr, mp.vext_v, mp.sock = 0, 0.0, object()
+        mp.wall_sensor_mm = 20.0
+        mp.goal_cancel_ev, mp.stalled_ev, mp.snag_ev, mp.move_done_ev, mp.uart_fault_ev = (threading.Event() for _ in range(5))
+        sent = []
+        mp._send_line = lambda line: (sent.append(line), True)[1]
+        mp._wait_motion_cond = lambda _t: None
+        mp._wait_uart_during_motion = MagicMock(return_value="uart_recovered")
+        mp.uart_fault_ev.set()
+        self.assertEqual(mp._ir_falloff_poll(125.0), "uart_recovered")
+        mp._wait_uart_during_motion.assert_called_once_with(allow_dock_power=False)
+        mp.uart_fault_ev.clear()
+        self.assertEqual(mp._wait_ir_falloff_loop(0.0, 125.0), "timeout")
+        self.assertEqual(sent, ["#STOP_WHEELS"])
+
+    def test_stale_live_state_aborts_edge_furn_stripe_and_recovery_loops(self):
+        from web.mission_phase_helpers import post_recover_fresh_status, runner_fresh_status
+        from web.mission_phases import MissionPhasesMixin
+        from web.mission_phases_helpers import ensure_edge_engaged_impl, prepare_edge_step_impl, quick_edge_precheck_impl
+        from web.mission_stripes import MissionStripesMixin
+        from web.mission_stripes_helpers import _ensure_furn_engaged, ensure_stripe_engaged_impl, prepare_furn_step_impl
+        aborts = []
+        stale_mgr = SimpleNamespace(get_live_state=lambda **_kw: {"status": {"engaged": True}, "stale": True})
+        runner = SimpleNamespace(
+            mgr=stale_mgr, cancel_ev=threading.Event(),
+            _abort=lambda _rs, st, msg, **_kw: (aborts.append((st, msg)), False)[1],
+            _recover_disconnect=lambda *_a, **_kw: True,
+            _resume_after_recharge=lambda *_a, **_kw: True,
+            _check_recharge_and_resume=lambda *_a, **_kw: (True, False, {"engaged": True}),
+            _maybe_recharge=lambda *_a, **_kw: ("ok", 1.0, True),
+        )
+        rs = {"vacuum": True, "brush": True, "leg_start_ts": 0.0, "dock_after": False, "room_metrics": [], "recharge_cycles": 0, "step_done": 0, "total_steps": 1}
+        self.assertEqual(runner_fresh_status(runner), ({"engaged": True}, True))
+        self.assertEqual(post_recover_fresh_status(runner, rs, "ctx"), (None, False))
+        self.assertEqual(quick_edge_precheck_impl(runner, rs, [], "Kitchen"), "fault")
+        self.assertFalse(prepare_edge_step_impl(runner, rs, [{"x": 0, "y": 0}], 0, "Kitchen")[2])
+        self.assertFalse(ensure_edge_engaged_impl(runner, rs, {"engaged": False}, "Kitchen")[1])
+        self.assertFalse(prepare_furn_step_impl(runner, rs, {"x": 0, "y": 0}, "Kitchen")[2])
+        self.assertFalse(_ensure_furn_engaged(runner, rs, {"engaged": False}, False, "Kitchen")[2])
+        self.assertFalse(ensure_stripe_engaged_impl(runner, rs, {"engaged": False}, 0, "Kitchen"))
+        self.assertFalse(MissionStripesMixin._step_stripe_loop_iter(runner, rs, {"idx": 0}, [{"x": 0, "y": 0}], "z1", "Kitchen", 0, [])[1])
+        self.assertFalse(MissionPhasesMixin._check_recharge_and_resume(runner, rs, {"x": 0, "y": 0}, "Kitchen", "edge", "Kitchen", "edge", "edge")[0])
+        self.assertEqual(MissionPhasesMixin._retry_edge_goal_live_map_checked(runner, rs, {"x": 0, "y": 0}, "fail", 5.0, "edge", False), ("fault", False))
+        self.assertFalse(MissionPhasesMixin._refresh_after_edge_replan(runner, rs, "Kitchen", (0.0, 0.0, 0.0))[2])
+        self.assertGreaterEqual(len(aborts), 10)
+
+    def test_mid_mission_recharge_ros2_requires_dock_and_undock_and_shared_floor_reset(self):
+        from unittest.mock import patch
+        from web.mission_phase_helpers import can_mid_mission_recharge
+        from web.routes_floors import reset_shared_floor_robot_state
+        with patch("web.standby_helpers._is_ros2_cmd_vel_backend", return_value=True):
+            with patch("driver.robot_backend_ros2.ros2_dock_service_configured", return_value=True):
+                with patch("driver.robot_backend_ros2.ros2_undock_service_configured", return_value=True):
+                    self.assertTrue(can_mid_mission_recharge(SimpleNamespace(), True))
+                with patch("driver.robot_backend_ros2.ros2_undock_service_configured", return_value=False):
+                    self.assertFalse(can_mid_mission_recharge(SimpleNamespace(), True))
+        self.assertFalse(can_mid_mission_recharge(SimpleNamespace(), False))
+        mgr = SimpleNamespace(
+            preview_gen=1, last_preview={"w": 1}, error_state="boom", last_motion_summary="bad",
+            stack_mode="error", nav_state="error", last_amcl=[1.0, 2.0, 0.5], has_known_pose=True,
+            _last_pose_save_ts=5.0, _last_saved_pose=[1.0, 2.0, 0.5], _dock_snap_ext_pwr=1,
+            _state_cache_val={"x": 1}, _state_cache_ts=9.0, latest_status={"amcl": [1.0, 2.0, 0.5]},
+            is_running=lambda: False,
+        )
+        mission = SimpleNamespace(state="fault", message="err", active_tracker=None, completed_zones=set(), active_zones=[], active_zone_id=None, active_phase="", wp_index=0, wp_total=0)
+        reset_shared_floor_robot_state(mgr, mission, {"id": "a"}, {"id": "b"}, switched=False)
+        self.assertIsNone(mgr.error_state)
+        self.assertEqual((mgr.stack_mode, mgr.nav_state, mgr.has_known_pose, mission.state), ("standby", "standby", False, "idle"))

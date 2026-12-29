@@ -5597,3 +5597,56 @@ test('Failed map image load retries after throttle window and clears on recovery
   ctx.sandbox.refreshMapImgAt('api/map.png?t=50000', 50000);
   assert.equal(vm.runInContext('lastMapRefresh', ctx.sandbox), 50000);
 });
+
+test('robot-switch asset recovery, mapping refresh ordering, cleaned abort, and dirty floor single-fetch', async () => {
+  let metaCalls = 0, floorCalls = 0, metaFail = false, floorFail = false;
+  const createdImgs = [];
+  const ctx = loadAppSandbox((url) => {
+    if (url === 'api/meta') {
+      metaCalls++;
+      return metaFail ? Promise.reject(new Error('meta-down')) : Promise.resolve({ ok: true, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [-2, -2, 0] }) });
+    }
+    if (url === 'api/floors') {
+      floorCalls++;
+      return floorFail ? Promise.reject(new Error('floors-down')) : Promise.resolve({ ok: true, json: async () => ({ active_floor: 'f1', floors: [{ id: 'f1', name: 'Main' }] }) });
+    }
+    return Promise.resolve({ ok: true, json: async () => ({}) });
+  });
+  ctx.sandbox.Image = function MockImage() { this.src = ''; this.onload = null; this.onerror = null; createdImgs.push(this); };
+  const foot = ctx.getEl('foot');
+  // Dirty floor recovery clears robot-switch Map metadata refresh failed:, while clean poll preserves saveMap() error
+  foot.innerText = 'Map metadata refresh failed: HTTP 500';
+  ctx.sandbox.clearRecoveredPollErr(false);
+  assert.equal(foot.innerText, 'Map metadata refresh failed: HTTP 500');
+  ctx.sandbox.clearRecoveredPollErr(true);
+  assert.notEqual(foot.innerText, 'Map metadata refresh failed: HTTP 500');
+  // syncCleanedFromState aborts in-flight cleaned image request when cleaned_version resets to 0
+  vm.runInContext(`lastCleanedVer = 0;`, ctx.sandbox);
+  ctx.sandbox.syncCleanedFromState({ cleaned_version: 3 });
+  const cImg = vm.runInContext(`activeCleanedImgReq`, ctx.sandbox);
+  assert.ok(cImg && cImg.src);
+  ctx.sandbox.syncCleanedFromState({ cleaned_version: 0 });
+  assert.equal(vm.runInContext(`activeCleanedImgReq`, ctx.sandbox), null);
+  assert.equal(cImg.src, '');
+  // refreshMappingMap does not abort a newer user-triggered map load started during api/meta await
+  vm.runInContext(`mapLoadInFlight = false; mapLoadStartedAt = 0; lastMapRefresh = 0;`, ctx.sandbox);
+  const pMap = ctx.sandbox.refreshMappingMap(10000, vm.runInContext('pollEpoch', ctx.sandbox));
+  ctx.sandbox.refreshMapImgAt('api/map.png?t=10300', 10300);
+  const userImg = vm.runInContext('activeMapImgReq', ctx.sandbox);
+  await pMap;
+  assert.equal(vm.runInContext('activeMapImgReq', ctx.sandbox), userImg);
+  assert.match(userImg.src, /t=10300/);
+  // floorReloadDirty && !floorsLoaded fetches api/floors once and does not set startupLoadError or flicker #foot
+  vm.runInContext(`floorReloadDirty = true; floorsLoaded = false; metaLoaded = false; zonesLoaded = false; startupLoadError = ''; pollLoadError = '';`, ctx.sandbox);
+  floorCalls = 0; floorFail = true;
+  await ctx.sandbox.ensureOptionalStartupLists();
+  assert.equal(floorCalls, 0);
+  await ctx.sandbox.loadFloors();
+  assert.equal(floorCalls, 1);
+  assert.equal(vm.runInContext('startupLoadError', ctx.sandbox), '');
+  assert.match(vm.runInContext('pollLoadError', ctx.sandbox), /^Floor list refresh failed:/);
+  floorFail = false; metaFail = true; foot.innerText = 'Floor list refresh failed: floors-down';
+  await ctx.sandbox.loadFloors();
+  assert.equal(foot.innerText, 'Floor list refresh failed: floors-down');
+  assert.ok(metaCalls >= 0);
+});

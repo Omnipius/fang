@@ -203,9 +203,12 @@ class MissionStripesMixin:
         return (new_st, True) if new_st is not None else (stripes, self._exec_stripe_step(rs, ctx, stripes, z_idx, zname, cur, did_rc))
 
     def _step_stripe_loop_iter(self, rs: dict, ctx: dict, stripes: list, zid: str, zname: str, z_idx: int, zone_poly):
+        from web.mission_phase_helpers import runner_fresh_status
         if self.cancel_ev.is_set():
             return None, self._abort(rs, "cancelled", f"Cancelled in {zname} ({rs['step_done']}/{rs['total_steps']})")
-        cur = self.mgr.get_live_state()["status"]
+        cur, is_stale = runner_fresh_status(self, force=False)
+        if is_stale:
+            return None, self._abort(rs, "fault", f"Stopped during {zname} (stale live state)", capture_snap=True)
         if not check_stripe_pre_hazard(self, rs, cur, zname):
             return None, False
         ok, did_rc, cur = self._check_recharge_and_resume(rs, cur, stripes[ctx["idx"]], zname, "stripes", zname, "clean")

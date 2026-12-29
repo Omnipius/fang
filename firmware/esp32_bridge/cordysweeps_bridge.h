@@ -2647,21 +2647,22 @@ inline void handle_dock_power_check(esphome::uart::UARTComponent *uart) {
 }
 
 inline void maybe_stop_clean_motors_on_pwr() {
-  if (ctrl_mode == MODE_DOCK_BACK) return;
   if (!(ext_pwr == 1 || vext_v >= 10.0f)) return;
-  bool dock_forward_undock = is_bounded_undock_move();
-  if (!dock_forward_undock && (ctrl_mode != MODE_IDLE || wheels_moving)) {
+  bool dock_drive = (ctrl_mode == MODE_DOCK_BACK) || is_bounded_undock_move();
+  if (!dock_drive && (ctrl_mode != MODE_IDLE || wheels_moving)) {
     ctrl_mode = MODE_IDLE;
     path_len = 0;
     path_idx = 0;
     pending_stop_wheels = true;
     emit_frame("#E BLOCKED docked\x1A");
   }
-  clear_aux_wheel_cmds();
-  rear_clear_until_ms = 0;
-  rear_clear_recovery_cmd.clear();
-  analog_refresh_pending = false;
-  analog_refresh_until_ms = 0;
+  if (ctrl_mode != MODE_DOCK_BACK) {
+    clear_aux_wheel_cmds();
+    rear_clear_until_ms = 0;
+    rear_clear_recovery_cmd.clear();
+    analog_refresh_pending = false;
+    analog_refresh_until_ms = 0;
+  }
   bool any_vac = (desired_vac_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_VAC) != 0);
   bool any_brush = (desired_brush_rpm > 0) || ((raw_clean_motor_mask & RAW_CLEAN_BRUSH) != 0);
   bool any_side = (desired_side_brush_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_SIDE) != 0);
@@ -3375,7 +3376,7 @@ inline void sniff_standalone_interlocks(esphome::uart::UARTComponent *uart, cons
   }
   if (uart && (raw_wheel_drop || wheel_drops || is_docked_power())) {
     uint8_t injected = 0;
-    if ((raw_wheel_drop || wheel_drops) && wheels_moving) {
+    if ((raw_wheel_drop || wheel_drops || is_docked_power()) && wheels_moving) {
       stop_wheels_only(uart);
       injected++;
     }
@@ -3508,6 +3509,18 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
       clean_motor_rearm_ms = 0;
       last_motion_ms = esphome::millis();
       last_telem_ms = last_motion_ms;
+      ctrl_mode = MODE_IDLE;
+      path_len = 0;
+      path_idx = 0;
+      vel_target_v = 0.0f;
+      vel_target_w = 0.0f;
+      desired_vac_pct = 0;
+      desired_brush_rpm = 0;
+      desired_side_brush_pct = 0;
+      raw_clean_motor_mask = 0;
+      clear_aux();
+      motors_active = false;
+      wheels_moving = false;
       ESP_LOGI(TAG, "UART link recovered cleanly");
       emit_frame("#E UART_RECOVERED\x1A");
       return;
@@ -4541,6 +4554,32 @@ inline bool reject_if_cliff_hold() {
   return true;
 }
 
+inline bool reject_if_uart_fault() {
+  if (!uart_recovering && !uart_dead) return false;
+  emit_frame("#E BLOCKED uart_fault\x1A");
+  return true;
+}
+
+inline void stop_clean_motors_for_dock(esphome::uart::UARTComponent *uart) {
+  bool any_vac = (desired_vac_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_VAC) != 0);
+  bool any_brush = (desired_brush_rpm > 0) || ((raw_clean_motor_mask & RAW_CLEAN_BRUSH) != 0);
+  bool any_side = (desired_side_brush_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_SIDE) != 0);
+  desired_vac_pct = 0; desired_brush_rpm = 0; desired_side_brush_pct = 0;
+  vac_rearm_cnt = 0; brush_rearm_cnt = 0; side_brush_rearm_cnt = 0;
+  if (!any_vac && !any_brush && !any_side) return;
+  if (auto_mode || passive_mode) {
+    clear_aux();
+    disable_clean_motors_queue();
+  } else {
+    if (any_vac) stop_clean_motor(uart, RAW_CLEAN_VAC, "Vacuum", "SetMotor VacuumOff");
+    if (any_brush) stop_clean_motor(uart, RAW_CLEAN_BRUSH, "Brush", "SetMotor BrushDisable", "SideBrush");
+    if (any_side) stop_clean_motor(uart, RAW_CLEAN_SIDE, "SideBrush", "SetMotor SideBrushDisable");
+  }
+  if (any_vac) emit_frame("#E MOTOR_INTERLOCK vac\x1A");
+  if (any_brush) emit_frame("#E MOTOR_INTERLOCK brush\x1A");
+  if (any_side) emit_frame("#E MOTOR_INTERLOCK side_brush\x1A");
+}
+
 inline void flush_standalone_rejected_stops(esphome::uart::UARTComponent *uart, uint8_t off_mask, bool stop_wheels) {
   if (!uart) return;
   uint8_t injected = 0;
@@ -4829,6 +4868,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     return;
   }
   if (starts_with(line, "#PATH ")) {
+    if (reject_if_uart_fault()) return;
     if (reject_if_cliff_hold()) return;
     if (reject_if_analog_refresh_pending()) return;
     if (is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
@@ -4893,6 +4933,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     float v = 0.0f, w = 0.0f;
     if (sscanf(line.c_str() + 5, "%f %f", &v, &w) == 2 &&
         std::isfinite(v) && std::isfinite(w)) {
+      if ((v != 0.0f || w != 0.0f) && reject_if_uart_fault()) return;
       if ((v != 0.0f || w != 0.0f) && reject_if_analog_refresh_pending()) return;
       if ((v != 0.0f || w != 0.0f) && is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
       if (v == 0.0f && w == 0.0f && is_docked_power()) {
@@ -4919,6 +4960,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     return;
   }
   if (starts_with(line, "#MOVE ")) {
+    if (reject_if_uart_fault()) return;
     if (reject_if_cliff_hold()) return;
     if (reject_if_analog_refresh_pending()) return;
     float dist_mm = 0.0f, spd_mms = 140.0f;
@@ -4950,6 +4992,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     return;
   }
   if (starts_with(line, "#ROTATE_REL ")) {
+    if (reject_if_uart_fault()) return;
     if (reject_if_cliff_hold()) return;
     if (reject_if_analog_refresh_pending()) return;
     if (is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
@@ -4978,6 +5021,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     return;
   }
   if (starts_with(line, "#ROTATE ")) {
+    if (reject_if_uart_fault()) return;
     if (reject_if_cliff_hold()) return;
     if (reject_if_analog_refresh_pending()) return;
     if (is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
@@ -5006,8 +5050,21 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     return;
   }
   if (starts_with(line, "#DOCK_BACK ")) {
+    if (reject_if_uart_fault()) return;
     if (reject_if_cliff_hold()) return;
     if (reject_if_analog_refresh_pending()) return;
+    stop_clean_motors_for_dock(uart);
+    if (is_docked_power()) {
+      ctrl_mode = MODE_IDLE;
+      dock_seat_stage = 0;
+      dock_rock_start_ms = 0;
+      pending_stop_wheels = true;
+      clear_aux_wheel_cmds();
+      motors_active = false;
+      emit_telemetry();
+      emit_frame("#E DOCKED\x1A");
+      return;
+    }
     float max_mm = 650.0f, spd_mms = 25.0f, wig_mm = -1.0f;
     int parsed = sscanf(line.c_str() + 11, "%f %f %f", &max_mm, &spd_mms, &wig_mm);
     if (parsed >= 1 && std::isfinite(max_mm) && std::isfinite(spd_mms) && std::isfinite(wig_mm)) {
@@ -5049,6 +5106,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     return;
   }
   if (starts_with(line, "#DOCK_STEER ")) {
+    if (reject_if_uart_fault()) return;
     if (ctrl_mode == MODE_DOCK_BACK && dock_seat_stage == 0) {
       float dyaw = 0.0f, spd_mms = -1.0f, rem_mm = -1.0f;
       int parsed = sscanf(line.c_str() + 12, "%f %f %f", &dyaw, &spd_mms, &rem_mm);
@@ -5078,7 +5136,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       vac_rearm_cnt = 0;
       desired_vac_pct = 0;
       stop_clean_motor(uart, RAW_CLEAN_VAC, "Vacuum", "SetMotor VacuumOff");
-    } else if (wheel_drops || raw_wheel_drop || is_docked_power()) {
+    } else if (wheel_drops || raw_wheel_drop || is_docked_power() || ctrl_mode == MODE_DOCK_BACK || uart_recovering || uart_dead) {
       bool was_on = (raw_clean_motor_mask & RAW_CLEAN_VAC) || desired_vac_pct > 0;
       desired_vac_pct = 0;
       vac_rearm_cnt = 0;
@@ -5116,7 +5174,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       brush_rearm_cnt = 0;
       desired_brush_rpm = 0;
       stop_clean_motor(uart, RAW_CLEAN_BRUSH, "Brush", "SetMotor BrushDisable", "SideBrush");
-    } else if (wheel_drops || raw_wheel_drop || is_docked_power()) {
+    } else if (wheel_drops || raw_wheel_drop || is_docked_power() || ctrl_mode == MODE_DOCK_BACK || uart_recovering || uart_dead) {
       bool was_on = (raw_clean_motor_mask & RAW_CLEAN_BRUSH) || desired_brush_rpm > 0;
       desired_brush_rpm = 0;
       brush_rearm_cnt = 0;
@@ -5157,7 +5215,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       side_brush_rearm_cnt = 0;
       desired_side_brush_pct = 0;
       stop_clean_motor(uart, RAW_CLEAN_SIDE, "SideBrush", "SetMotor SideBrushDisable");
-    } else if (wheel_drops || raw_wheel_drop || is_docked_power()) {
+    } else if (wheel_drops || raw_wheel_drop || is_docked_power() || ctrl_mode == MODE_DOCK_BACK || uart_recovering || uart_dead) {
       bool was_on = (raw_clean_motor_mask & RAW_CLEAN_SIDE) || desired_side_brush_pct > 0 || side_brush_needs_disable();
       desired_side_brush_pct = 0;
       side_brush_rearm_cnt = 0;
@@ -5338,7 +5396,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       emit_frame("#E CAP_DISABLED side_brush\x1A");
       return;
     }
-    if (activates && (wheel_drops || raw_wheel_drop || is_docked_power())) {
+    if (activates && (wheel_drops || raw_wheel_drop || is_docked_power() || uart_recovering || uart_dead || (managed_mode && final_on_mask != 0 && ctrl_mode == MODE_DOCK_BACK))) {
       if (!managed_mode) flush_standalone_rejected_stops(uart, final_off_mask, has_wheel_ctrl && !wheel_nz && !wheel_act && !cliff_retr);
       if (managed_wheel_stop && !cliff_retr) {
         rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear();

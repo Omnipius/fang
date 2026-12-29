@@ -159,6 +159,11 @@ def step_rotate_move(session, m: dict, odom: tuple) -> list:
     return []
 
 
+def clamp_dock_steer_target(backed: float, rem_m: float, init_max_m: float) -> float:
+    hard_cap = min(float(init_max_m) + 0.12, 1.50)
+    return -clamp(backed + rem_m, min(backed + 0.06, hard_cap), hard_cap)
+
+
 def step_dock_back(session, m: dict, odom: tuple) -> list:
     if session._docked_power_active():
         session._halt_on_hazard()

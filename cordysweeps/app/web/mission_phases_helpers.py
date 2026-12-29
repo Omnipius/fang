@@ -181,10 +181,11 @@ def _recharge_precheck_status(rs: dict, ok: bool) -> str:
 
 
 def quick_edge_precheck_impl(runner, rs, fl: list, zname: str) -> str:
-    if rs is None:
-        return "ok"
-    cur = runner.mgr.get_live_state()["status"]
-    if (haz := pre_zone_hazard_reason(cur)):
+    if rs is None: return "ok"
+    from web.mission_phase_helpers import runner_fresh_status
+    cur, is_stale = runner_fresh_status(runner, force=False)
+    haz = "stale live state" if is_stale else pre_zone_hazard_reason(cur)
+    if haz:
         runner._abort(rs, "fault", f"Stopped during {zname} ({haz})", capture_snap=True)
         return "fault"
     ok, _, _ = runner._check_recharge_and_resume(rs, cur, fl[0] if fl else None, zname, "stripes", zname, "edge")
@@ -192,23 +193,24 @@ def quick_edge_precheck_impl(runner, rs, fl: list, zname: str) -> str:
 
 
 def prepare_edge_step_impl(runner, rs: dict, ring: list, ei: int, zname: str):
-    cur = runner.mgr.get_live_state()["status"]
-    if (haz := pre_zone_hazard_reason(cur)):
+    from web.mission_phase_helpers import runner_fresh_status
+    cur, is_stale = runner_fresh_status(runner, force=False)
+    haz = "stale live state" if is_stale else pre_zone_hazard_reason(cur)
+    if haz:
         return None, False, runner._abort(rs, "fault", f"Stopped edging {zname} ({haz})", capture_snap=True)
     ok, did_rc, cur = runner._check_recharge_and_resume(rs, cur, ring[ei], zname, "edge", zname, "edge")
-    if not ok:
-        return None, False, False
+    if not ok: return None, False, False
     cur, ok = runner._ensure_edge_engaged(rs, cur, zname)
     return cur, did_rc, ok
 
 
 def ensure_edge_engaged_impl(runner, rs: dict, cur: dict, zname: str):
+    from web.mission_phase_helpers import post_recover_fresh_status
     if (haz := pre_zone_hazard_reason(cur)):
         return None, runner._abort(rs, "fault", f"Stopped edging {zname} ({haz})", capture_snap=True)
-    if cur.get("engaged"):
-        return cur, True
+    if cur.get("engaged"): return cur, True
     if runner._recover_disconnect(f"edging {zname}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="edge"):
-        return runner.mgr.get_live_state(force=True)["status"], True
+        return post_recover_fresh_status(runner, rs, f"edging {zname}")
     return recover_fail_or_verify_resumed(runner, rs, "edge", f"Cancelled edging {zname}", f"Stopped edging {zname} ({edge_fault_reason(runner.mgr)})", f"edging {zname}")
 
 

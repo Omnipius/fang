@@ -246,3 +246,43 @@ def fresh_pre_zone_err(cur: dict, still_stale: bool, zname: str) -> str:
         return f"Stopped before {zname} ({haz})"
     return "" if cur.get("engaged") else f"Stopped before {zname} (disengaged)"
 
+
+def _call_get_live(fn, force: bool):
+    if not force:
+        return fn()
+    try:
+        return fn(force=True)
+    except TypeError:
+        return fn()
+
+
+def runner_fresh_status(runner, force: bool = False) -> tuple:
+    fn = getattr(getattr(runner, "mgr", None), "get_live_state", None)
+    raw = _call_get_live(fn, force) if callable(fn) else {}
+    if not isinstance(raw, dict):
+        return {}, True
+    st = raw.get("status")
+    return (st if isinstance(st, dict) else {}), bool(raw.get("stale"))
+
+
+def post_recover_fresh_status(runner, rs: dict, context: str) -> tuple:
+    from web.mission_phases_helpers import pre_zone_hazard_reason
+    cur, is_stale = runner_fresh_status(runner, force=True)
+    if is_stale:
+        return None, runner._abort(rs, "fault", f"Stopped {context} (stale live state)", capture_snap=True)
+    if (haz := pre_zone_hazard_reason(cur)):
+        return None, runner._abort(rs, "fault", f"Stopped {context} ({haz})", capture_snap=True)
+    if not cur.get("engaged"):
+        return None, runner._abort(rs, "fault", f"Stopped {context} (disengaged)", capture_snap=True)
+    return cur, True
+
+
+def can_mid_mission_recharge(mgr, dock_after: bool) -> bool:
+    from driver.robot_backend_ros2 import ros2_dock_service_configured, ros2_undock_service_configured
+    from web.standby_helpers import _is_ros2_cmd_vel_backend
+    if not dock_after:
+        return False
+    if not _is_ros2_cmd_vel_backend(mgr):
+        return True
+    return ros2_dock_service_configured() and ros2_undock_service_configured()
+

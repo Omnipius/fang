@@ -638,21 +638,22 @@ inline void handle_dock_power_check(esphome::uart::UARTComponent *uart) {
 }
 
 inline void maybe_stop_clean_motors_on_pwr() {
-  if (ctrl_mode == MODE_DOCK_BACK) return;
   if (!(ext_pwr == 1 || vext_v >= 10.0f)) return;
-  bool dock_forward_undock = is_bounded_undock_move();
-  if (!dock_forward_undock && (ctrl_mode != MODE_IDLE || wheels_moving)) {
+  bool dock_drive = (ctrl_mode == MODE_DOCK_BACK) || is_bounded_undock_move();
+  if (!dock_drive && (ctrl_mode != MODE_IDLE || wheels_moving)) {
     ctrl_mode = MODE_IDLE;
     path_len = 0;
     path_idx = 0;
     pending_stop_wheels = true;
     emit_frame("#E BLOCKED docked\x1A");
   }
-  clear_aux_wheel_cmds();
-  rear_clear_until_ms = 0;
-  rear_clear_recovery_cmd.clear();
-  analog_refresh_pending = false;
-  analog_refresh_until_ms = 0;
+  if (ctrl_mode != MODE_DOCK_BACK) {
+    clear_aux_wheel_cmds();
+    rear_clear_until_ms = 0;
+    rear_clear_recovery_cmd.clear();
+    analog_refresh_pending = false;
+    analog_refresh_until_ms = 0;
+  }
   bool any_vac = (desired_vac_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_VAC) != 0);
   bool any_brush = (desired_brush_rpm > 0) || ((raw_clean_motor_mask & RAW_CLEAN_BRUSH) != 0);
   bool any_side = (desired_side_brush_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_SIDE) != 0);
@@ -1366,7 +1367,7 @@ inline void sniff_standalone_interlocks(esphome::uart::UARTComponent *uart, cons
   }
   if (uart && (raw_wheel_drop || wheel_drops || is_docked_power())) {
     uint8_t injected = 0;
-    if ((raw_wheel_drop || wheel_drops) && wheels_moving) {
+    if ((raw_wheel_drop || wheel_drops || is_docked_power()) && wheels_moving) {
       stop_wheels_only(uart);
       injected++;
     }
@@ -1499,6 +1500,18 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
       clean_motor_rearm_ms = 0;
       last_motion_ms = esphome::millis();
       last_telem_ms = last_motion_ms;
+      ctrl_mode = MODE_IDLE;
+      path_len = 0;
+      path_idx = 0;
+      vel_target_v = 0.0f;
+      vel_target_w = 0.0f;
+      desired_vac_pct = 0;
+      desired_brush_rpm = 0;
+      desired_side_brush_pct = 0;
+      raw_clean_motor_mask = 0;
+      clear_aux();
+      motors_active = false;
+      wheels_moving = false;
       ESP_LOGI(TAG, "UART link recovered cleanly");
       emit_frame("#E UART_RECOVERED\x1A");
       return;

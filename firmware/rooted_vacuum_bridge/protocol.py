@@ -8,6 +8,7 @@ import time
 try:
     from .motion_stepper import (
         clamp,
+        clamp_dock_steer_target,
         format_caps_frame,
         format_charger_reply,
         format_digital_sensors_reply,
@@ -26,6 +27,7 @@ try:
 except ImportError:
     from motion_stepper import (
         clamp,
+        clamp_dock_steer_target,
         format_caps_frame,
         format_charger_reply,
         format_digital_sensors_reply,
@@ -164,11 +166,12 @@ class BridgeProtocolSession:
         events.append(event)
         return True
 
-    def _sync_bumper_hazard(self, sensors: dict, events: list) -> None:
+    def _sync_bumper_hazard(self, sensors: dict, events: list, was_dock: bool = False) -> None:
         bmask = max(0, min(63, int(sensors.get("bmask", 0))))
         if bmask & ~self._prev_bmask:
             self._halt_wheels_only()
             events.append(f"#E BUMPER {bmask}")
+            if was_dock and not self._docked_power_active(): events.append("#E DOCK_MISS")
         self._prev_bmask = bmask
 
     def _is_undock_move(self) -> bool:
@@ -192,7 +195,7 @@ class BridgeProtocolSession:
         if (ev := self._dock_stop_event(was_dock_back)): events.extend(self._finish_motion(ev))
     def _sync_hazards(self) -> list:
         sensors, events, was_dock = self.adapter.read_sensors(), [], self._in_dock_back_mode()
-        self._sync_bumper_hazard(sensors, events)
+        self._sync_bumper_hazard(sensors, events, was_dock)
         if self._sync_single_hazard(sensors, "cliff", "_cliff_hold", "#E CLIFF front 0", events): self._cliff_reported = True
         if self._sync_single_hazard(sensors, "wheel_drops", "_wheel_drop_hold", "#E WHEEL_DROP", events): self._wheel_drop_reported = True
         self._sync_dock_power_interlock(events, was_dock); return events
@@ -417,21 +420,19 @@ class BridgeProtocolSession:
         return [f"#ACK PATH {len(wps)}"]
 
     def _cmd_dock_back(self, arg: str) -> list:
-        self._stop_clean_motors()
-        parts = arg.split()
-        max_m = max(0.05, abs(safe_float(parts[0], 800.0)) / 1000.0) if parts else 0.80
+        self._stop_clean_motors(); parts = arg.split()
+        max_m = clamp(abs(safe_float(parts[0], 800.0)) / 1000.0, 0.10, 1.50) if parts else 0.80
         spd = _parse_speed_mms(parts, 1, 0.025, 0.015, 0.12)
         wiggle_m = (abs(safe_float(parts[2], 0.0)) / 1000.0) if len(parts) >= 3 else 0.0
-        return self._start_move_cmd("dock_back", -max_m, spd, 4, {"steer_ang": 0.0, "wiggle_m": wiggle_m})
+        return self._start_move_cmd("dock_back", -max_m, spd, 4, {"steer_ang": 0.0, "wiggle_m": wiggle_m, "init_max_m": max_m})
 
     def _apply_dock_steer_motion(self, dyaw: float, spd: float, rem_m: float) -> None:
-        if not (isinstance(self._motion, dict) and self._motion.get("kind") == "dock_back"):
-            return
+        if not self._in_dock_back_mode(): return
         ox, oy, _oth, _vx, _vth = self.adapter.read_odometry()
-        self._motion["steer_ang"] = dyaw
-        self._motion["speed"] = spd
-        if rem_m > 0.0:
-            self._motion["x0"], self._motion["y0"], self._motion["target"] = ox, oy, -rem_m
+        self._motion["steer_ang"], self._motion["speed"] = dyaw, spd
+        if rem_m >= 0.02:
+            backed = math.hypot(ox - self._motion["x0"], oy - self._motion["y0"])
+            self._motion["target"] = clamp_dock_steer_target(backed, rem_m, self._motion.get("init_max_m", 1.50))
 
     def _in_dock_back_mode(self) -> bool:
         return isinstance(self._motion, dict) and self._motion.get("kind") == "dock_back"

@@ -293,11 +293,12 @@ def _run_floor_switch(mgr, mission, want: str) -> tuple:
     from web.routes_floors import _activate_floor_locked
     if not _needs_floor_switch(want): return False, ""
     return _floor_switch_result(_activate_floor_locked(mgr, mission, want))
-def _switch_floor_or_rollback(mgr, mission, calibrator, prev_robot: dict, robot: dict) -> None:
-    want = str(robot.get("default_floor") or "").strip()
+def _switch_floor_or_rollback(mgr, mission, calibrator, prev_robot: dict, robot: dict) -> bool:
+    want = str(robot.get("default_floor") or "").strip(); switched = _needs_floor_switch(want)
     try: failed, msg = _run_floor_switch(mgr, mission, want)
     except Exception: _rollback_robot(mgr, calibrator, prev_robot); raise
     if failed: _rollback_robot(mgr, calibrator, prev_robot); raise RuntimeError(msg or f"Failed to switch to default floor '{want}'")
+    return switched
 
 
 def _mgr_active_or_dirty(mgr) -> bool: return _mgr_is_running(mgr) or getattr(mgr, "_bridge_switch_dirty", False) is True
@@ -331,12 +332,11 @@ def _activate_robot_locked(mgr, mission, calibrator, rid: str, switch_floor: boo
     try:
         if (busy := _activate_busy_msg(mgr, mission, calibrator)): raise RuntimeError(busy)
         if not robot_exists(rid): raise KeyError(f"Robot '{rid}' not found")
-        _precheck_target_floor(rid, switch_floor)
-        prev = get_active_robot(); _stop_stack_if_running(mgr); robot = activate_robot(rid)
+        _precheck_target_floor(rid, switch_floor); prev = get_active_robot(); _stop_stack_if_running(mgr); robot = activate_robot(rid)
         _sync_activated_robot(mgr, calibrator, prev, robot)
-        if switch_floor: _switch_floor_or_rollback(mgr, mission, calibrator, prev, robot)
-        _sync_calibrator_target(calibrator, robot, clear_draft=True)
-        return robot
+        from web.routes_floors import reset_shared_floor_robot_state
+        reset_shared_floor_robot_state(mgr, mission, prev, robot, _switch_floor_or_rollback(mgr, mission, calibrator, prev, robot) if switch_floor else False)
+        _sync_calibrator_target(calibrator, robot, clear_draft=True); return robot
     finally: _MAPPING_OP_LOCK.release()
 
 

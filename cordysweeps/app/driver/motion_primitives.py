@@ -156,7 +156,7 @@ class MotionPrimitivesMixin:
         self.bumper_ev.clear()
         self._send_move_m(d_m, spd)
         res_st = self._wait_ir_falloff_loop(max(3.5, abs(d_m) / spd + 2.5), zero + 125.0)
-        return {"success": res_st not in ("cancelled", "fault", "snag"), "status": res_st}
+        return {"success": res_st not in ("cancelled", "fault", "snag", "timeout"), "status": res_st}
 
     def _ir_snag_or_stall(self):
         if self.stalled_ev.is_set():
@@ -179,12 +179,11 @@ class MotionPrimitivesMixin:
         return None
 
     def _ir_falloff_poll(self, max_ws_mm: float):
-        if self._motion_fault_active(allow_dock_power=False):
-            self._stop_wheels_on_dock_fault(False)
-            return "fault"
-        if self.goal_cancel_ev.is_set():
-            self._send_line("#STOP_WHEELS")
-            return "cancelled"
+        if (ab := self._check_abort_flags(allow_dock_power=False)) is not None:
+            return ab
+        uf = getattr(self, "uart_fault_ev", None)
+        if uf is not None and uf.is_set():
+            return self._wait_uart_during_motion(allow_dock_power=False)
         return self._ir_wall_abort(max_ws_mm)
 
     def _ir_falloff_step(self, deadline: float, max_ws_mm: float):
@@ -204,7 +203,10 @@ class MotionPrimitivesMixin:
         if res not in (None, "expired"):
             return res
         res = self._ir_falloff_poll(max_ws_mm)
-        return res if res is not None else "done"
+        if res is not None:
+            return res
+        self._send_line("#STOP_WHEELS")
+        return "timeout"
 
     def _run_move_primitive_body(self, dist_m: float, speed_mps: float, stop_on_ir_falloff: bool, stop_on_obstacle: bool, allow_rear_touch: bool = False) -> dict:
         from chassis_geom import _opt_float

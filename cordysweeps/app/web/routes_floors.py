@@ -63,6 +63,16 @@ def _reset_floor_overlays(mgr, mission=None, pose_path: str = None, bump_zones: 
     _reset_mission_overlays(mission)
 
 
+def _same_robot_id(prev, robot) -> bool:
+    return isinstance(prev, dict) and isinstance(robot, dict) and prev.get("id") == robot.get("id")
+
+
+def reset_shared_floor_robot_state(mgr, mission, prev: dict, robot: dict, switched: bool) -> None:
+    if mgr is None or switched or _same_robot_id(prev, robot):
+        return
+    _reset_floor_overlays(mgr, mission=mission, pose_path=None, bump_zones=False)
+
+
 def _load_floor_meta(fp: dict, floor_id: str = "") -> tuple:
     from PIL import Image
     import os
