@@ -870,11 +870,14 @@ function syncDeleteOpLock() {
   if (!deleteOpInFlight) return;
   ['btn_clean_sel', 'btn_clean_all', 'btn_map_home', 'btn_quiet_remap', 'btn_onboard_map', 'draw_save_btn', 'btn_dock', 'btn_preview', 'btn_sim'].forEach((id) => setBtnDisabled(id, true));
 }
-function sleepBridgeBlocked(inMap, flags) {
-  return inMap || flags.active || flags.stopping || flags.docking || flags.calibOn || flags.navigating || floorSwitchInFlight || deleteOpInFlight || floorReloadDirty || bridgeOpBusy();
+function floorBlocksBridge(allowDirtyFloor) {
+  return floorSwitchInFlight || deleteOpInFlight || (!allowDirtyFloor && floorReloadDirty);
+}
+function sleepBridgeBlocked(inMap, flags, allowDirtyFloor = false) {
+  return inMap || flags.active || flags.stopping || flags.docking || flags.calibOn || flags.navigating || floorBlocksBridge(allowDirtyFloor) || bridgeOpBusy();
 }
 function canSleepIdleBridge(engaged, inMap, flags) {
-  if (sleepBridgeBlocked(inMap, flags)) return false;
+  if (sleepBridgeBlocked(inMap, flags, isBridgeSwitchDirtyStandby())) return false;
   return engaged || isCalibStackAwake() || !!st.bridge_switch_dirty;
 }
 function engageBtnTitle(engaged, blocked) {
@@ -892,7 +895,7 @@ function isBridgeSwitchDirtyStandby() {
 function disengageBtnTitle(canSleep, inMap, flags) {
   const retrySw = isBridgeSwitchDirtyStandby();
   if (canSleep) return retrySw ? 'Retry turning off the bridge switch' : 'Release Test Mode and return Nav2 to low-CPU standby';
-  if (sleepBridgeBlocked(inMap, flags)) return busyLockMsg(retrySw ? 'retrying switch off' : 'sleeping bridge');
+  if (sleepBridgeBlocked(inMap, flags, retrySw)) return busyLockMsg(retrySw ? 'retrying switch off' : 'sleeping bridge');
   return 'Bridge is already in standby';
 }
 function syncBridgeButtons(s, engaged, inMap, flags) {
@@ -1101,8 +1104,8 @@ function uiPromptRoom(msg, val, color) { return showUiDialog('Edit Room', msg, {
 async function loadMeta() {
   const mySeq = ++metaLoadSeq, myEp = pollEpoch;
   const m = await apiRequest('api/meta', null, 'GET');
-  if (!isValidMeta(m)) throw new Error('Invalid map metadata');
   if (mySeq !== metaLoadSeq || myEp !== pollEpoch) return false;
+  if (!isValidMeta(m)) throw new Error('Invalid map metadata');
   meta = m;
   metaLoaded = true;
   if (m.wall_sensor) calibWallSensor = String(m.wall_sensor).toLowerCase();
@@ -1441,8 +1444,8 @@ function syncZonesVerFromFetch(nextZones) {
 async function refreshZones() {
   const mySeq = ++zonesLoadSeq, myEp = pollEpoch;
   const nextZones = await apiRequest('api/zones', null, 'GET');
-  if (!isValidZonesPayload(nextZones)) throw new Error('Invalid zones payload');
   if (mySeq !== zonesLoadSeq || myEp !== pollEpoch) return false;
+  if (!isValidZonesPayload(nextZones)) throw new Error('Invalid zones payload');
   zones = normalizeZonesPayload(nextZones);
   syncZonesVerFromFetch(nextZones);
   zonesLoaded = true;
@@ -2827,14 +2830,38 @@ function makeSwitchWarnBtn() {
 function headerBadgeKey(statusTxt, statusCls, battTxt, koBad, koMsg, swDirty) {
   return `${statusTxt}|${statusCls}|${battTxt}|${koBad ? koMsg : ''}|${swDirty ? '1' : '0'}`;
 }
-function appendHeaderWarnBadges(host, nodes, koBad, koMsg, swDirty) {
-  if (koBad) {
-    const ko = makeBadgeSpan('Keepout Unsynced', 'warn');
-    ko.title = koMsg;
-    nodes.push(ko);
+function ensureStaticBadges(host) {
+  if (!host._statusBadge) { host._statusBadge = makeBadgeSpan('', ''); host.appendChild(host._statusBadge); }
+  if (!host._battBadge) { host._battBadge = makeBadgeSpan('', ''); host.appendChild(host._battBadge); }
+}
+function updateBadgeSpan(el, text, cls) {
+  el.textContent = text;
+  el.className = cls ? `badge ${cls}` : 'badge';
+}
+function appendKoBadge(host) {
+  const el = makeBadgeSpan('Keepout Unsynced', 'warn');
+  if (host._swBtn && typeof host.insertBefore === 'function') host.insertBefore(el, host._swBtn);
+  else host.appendChild(el);
+  return el;
+}
+function syncKoBadge(host, b) {
+  if (!b.koBad) {
+    if (host._koBadge) { host.removeChild(host._koBadge); host._koBadge = null; }
+    return;
   }
-  host._swBtn = swDirty ? (host._swBtn || makeSwitchWarnBtn()) : null;
-  if (host._swBtn) nodes.push(host._swBtn);
+  host._koBadge = host._koBadge || appendKoBadge(host);
+  host._koBadge.title = b.koMsg;
+}
+function syncSwitchBadge(host, swDirty) {
+  if (swDirty) {
+    if (!host._swBtn) { host._swBtn = makeSwitchWarnBtn(); host.appendChild(host._swBtn); }
+    return;
+  }
+  if (!host._swBtn) return;
+  const hadFocus = document.activeElement === host._swBtn;
+  host.removeChild(host._swBtn);
+  host._swBtn = null;
+  if (hadFocus) fallbackFocusEl()?.focus?.();
 }
 function headerBadgeState(s, err) {
   const [statusTxt, statusCls] = formatHeaderStatus(s, err);
@@ -2849,13 +2876,13 @@ function renderHeaderBadges(s, err) {
   const host = document.getElementById('badges');
   if (!host) return;
   const b = headerBadgeState(s, err);
-  if (host._badgeKey === b.key && host.children?.length > 0) return;
-  const hadSwFocus = !!(host._swBtn && document.activeElement === host._swBtn);
-  const nodes = [makeBadgeSpan(b.statusTxt, b.statusCls), makeBadgeSpan(b.battTxt)];
-  appendHeaderWarnBadges(host, nodes, b.koBad, b.koMsg, b.swDirty);
+  if (host._badgeKey === b.key && host._statusBadge) return;
+  ensureStaticBadges(host);
+  updateBadgeSpan(host._statusBadge, b.statusTxt, b.statusCls);
+  updateBadgeSpan(host._battBadge, b.battTxt, '');
+  syncKoBadge(host, b);
+  syncSwitchBadge(host, b.swDirty);
   host._badgeKey = b.key;
-  appendChildren(host, nodes);
-  if (hadSwFocus && host._swBtn) host._swBtn.focus?.();
 }
 function rawFuelBadgeText(s, rawPct) {
   const liveRaw = s.fuel_valid && isFiniteNum(s.raw_fuel_pct);

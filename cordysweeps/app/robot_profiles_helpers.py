@@ -243,7 +243,11 @@ def _explicit_d_shape(out: dict, raw: dict) -> bool:
 
 
 def _restore_dshape_blind_sectors(out: dict, raw: dict) -> None:
-    if _explicit_d_shape(out, raw) and raw.get("blind_sectors_deg") is None and out.get("blind_sectors_deg") == []:
+    if _is_valid_list_kin_val("blind_sectors_deg", raw.get("blind_sectors_deg")):
+        return
+    if out.get("chassis_shape") in ("round", "rect"):
+        out["blind_sectors_deg"] = []
+    elif _explicit_d_shape(out, raw) and out.get("blind_sectors_deg") == []:
         out["blind_sectors_deg"] = [[248, 258], [294, 302]]
 
 
@@ -260,7 +264,7 @@ def _is_valid_list_kin_val(k: str, val) -> bool:
     from kinematics_calibrator_helpers import _clean_blind_pairs
     if not isinstance(val, list):
         return False
-    return k != "blind_sectors_deg" or len(val) == 0 or len(_clean_blind_pairs(val)) > 0
+    return k != "blind_sectors_deg" or len(val) == 0 or len(_clean_blind_pairs(val)) == len(val)
 
 
 def is_valid_kin_update_val(k: str, val, default_val) -> bool:
@@ -300,7 +304,7 @@ def _reset_transition_lat_and_blind(out: dict, prev_shape: str, new_shape: str, 
     from kinematics_calibrator_helpers import coerce_float
     if coerce_float(updates.get("lds_lat_offset_m"), None) is None:
         out["lds_lat_offset_m"] = 0.0135 if new_shape == "d_shape" else 0.0
-    if not isinstance(updates.get("blind_sectors_deg"), list):
+    if not _is_valid_list_kin_val("blind_sectors_deg", updates.get("blind_sectors_deg")):
         out["blind_sectors_deg"] = _transition_blind_sectors(out, prev_shape, new_shape)
 
 

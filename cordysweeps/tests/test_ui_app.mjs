@@ -36,6 +36,8 @@ function makeElement(tag = 'div') {
     getAttribute(k) { return attrs.get(k); },
     replaceChildren(...nodes) { this.children = nodes; },
     appendChild(child) { this.children.push(child); return child; },
+    removeChild(child) { const i = this.children.indexOf(child); if (i >= 0) this.children.splice(i, 1); return child; },
+    insertBefore(child, ref) { const i = this.children.indexOf(ref); if (i >= 0) this.children.splice(i, 0, child); else this.children.push(child); return child; },
     addEventListener(name, fn) { listeners.set(name, fn); },
     _emit(name, ev = {}) { const fn = listeners.get(name); if (fn) return fn(ev); },
     showModal() { this.open = true; },
@@ -4333,13 +4335,14 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.equal(vm.runInContext('lastActiveFloor', sandbox), 'floor1');
   sandbox.reloadActiveFloorFromPoll = origReload;
   // applySyncedState aborts map sync when floorReloadDirty stays true, yet updates live fault/stop/banner UI
+  getEl('err_banner').style.display = 'none';
   let finishedSynced = false;
   vm.runInContext('floorReloadDirty = true; pollLoadError = ""; startupLoadError = ""; st = { version: "1", stack_mode: "nav", nav_state: "idle", active_floor: "floor2", error_state: { code: "E_TEST", message: "boom" }, mission: { state: "running" }, status: { engaged: true, fuel_valid: true, fuel_pct: 90, ext_pwr: 0 } }; syncActiveFloorFromPoll = async () => null;', sandbox);
   sandbox.finishSyncedState = async () => { finishedSynced = true; };
   await sandbox.applySyncedState(vm.runInContext('pollEpoch', sandbox));
   assert.equal(finishedSynced, false);
   assert.equal(getEl('btn_stop_clean').disabled, false);
-  assert.equal(getEl('err_banner').hidden, false);
+  assert.equal(getEl('err_banner').style.display, 'flex');
   assert.notEqual(vm.runInContext('pollLoadError', sandbox), '');
   // handleLoadFloorsError during floorReloadDirty sets pollLoadError and avoids identical toast spam
   let toastCount = 0;
@@ -4378,22 +4381,42 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.equal(getEl('menu_settings').open, true);
   assert.equal(getEl('sec_diag').open, true);
   assert.equal(disFocused, true);
-  // Badge stability preserves button node identity when unchanged and restores focus when battery updates
-  const swBtnSame = getEl('badges').children.find((n) => n.textContent === 'Switch Still On');
+  // Badge stability reconciles in place without detaching swBtn (even across battery & keepout changes)
+  const badgesHost = getEl('badges');
+  let detachCalls = 0;
+  const origRemove = badgesHost.removeChild.bind(badgesHost);
+  const origReplace = badgesHost.replaceChildren.bind(badgesHost);
+  badgesHost.removeChild = (c) => { if (c === swBtn) detachCalls++; return origRemove(c); };
+  badgesHost.replaceChildren = (...n) => { detachCalls++; return origReplace(...n); };
+  const swBtnSame = badgesHost.children.find((n) => n.textContent === 'Switch Still On');
   sandbox.renderHeaderBadges(vm.runInContext('st.status', sandbox), null);
-  assert.equal(getEl('badges').children.find((n) => n.textContent === 'Switch Still On'), swBtnSame);
+  assert.equal(badgesHost.children.find((n) => n.textContent === 'Switch Still On'), swBtnSame);
   sandbox.document.activeElement = swBtnSame;
-  let swRefocused = false;
-  swBtnSame.focus = () => { swRefocused = true; };
-  vm.runInContext('st.status.fuel_pct = 88;', sandbox);
+  vm.runInContext('st.status.fuel_pct = 88; st.keepout_sync = { ok: false, message: "ko err" };', sandbox);
   sandbox.renderHeaderBadges(vm.runInContext('st.status', sandbox), null);
-  assert.equal(swRefocused, true);
+  assert.equal(detachCalls, 0);
+  // Retry Switch Off remains enabled even when floorReloadDirty is stuck
+  vm.runInContext('floorReloadDirty = true;', sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_disengage').disabled, false);
+  assert.equal(getEl('btn_disengage').innerText, 'Retry Switch Off');
+  // Clearing swDirty while swBtn is focused restores focus to fallbackFocusEl
+  let fbFocused = false;
+  getEl('m_select').focus = () => { fbFocused = true; };
+  vm.runInContext('floorReloadDirty = false; st.bridge_switch_dirty = false; st.keepout_sync = { ok: true };', sandbox);
+  sandbox.renderHeaderBadges(vm.runInContext('st.status', sandbox), null);
+  assert.equal(fbFocused, true);
+  badgesHost.removeChild = origRemove;
+  badgesHost.replaceChildren = origReplace;
+  vm.runInContext('st.bridge_switch_dirty = true;', sandbox);
+  sandbox.renderHeaderBadges(vm.runInContext('st.status', sandbox), null);
   // Disabled btn_disengage falls back to focusing #sec_diag summary
   getEl('btn_disengage').disabled = true;
   sandbox.openSwitchRetryPanel({ stopPropagation: () => {} });
   assert.equal(secSumFocused, true);
   getEl('btn_disengage').disabled = false;
   // reloadActiveFloorFromPoll catches thrown loadMeta and applySyncedState runs applyDirtyFloorTelemetry
+  getEl('err_banner').style.display = 'none';
   sandbox.clearPollTimer?.();
   await new Promise((r) => setImmediate(r));
   vm.runInContext('pollInFlight = false; floorReloadDirty = false; metaLoaded = false; floorsLoaded = true; zonesLoaded = true; pollLoadError = ""; startupLoadError = ""; st.error_state = { code: "E_META", message: "meta err" }; st.mission = { state: "running" }; syncActiveFloorFromPoll = reloadActiveFloorFromPoll;', sandbox);
@@ -4402,12 +4425,21 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.match(vm.runInContext('pollLoadError', sandbox), /Floor asset reload failed: meta boom/);
   await sandbox.applySyncedState(vm.runInContext('pollEpoch', sandbox));
   assert.equal(getEl('btn_stop_clean').disabled, false);
-  assert.equal(getEl('err_banner').hidden, false);
+  assert.equal(getEl('err_banner').style.display, 'flex');
   vm.runInContext('st = { version: "1", stack_mode: "standby", nav_state: "standby", bridge_switch_dirty: true, keepout_sync: { ok: true }, mission: { state: "idle" }, status: { engaged: false, fuel_valid: true, fuel_pct: 88, ext_pwr: 1 } }; floorReloadDirty = false;', sandbox);
   // CSS contrast & badge alignment rules
   const cssTxt = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
   assert.match(cssTxt, /\.badges\{[^}]*align-items:center/);
-  assert.match(cssTxt, /button\.badge\.warn\{background:var\(--panel\);color:var\(--badge-warn-text\);border-color:var\(--warn-border\)\}/);
+  assert.match(cssTxt, /--badge-warn-btn-border:#b45309/);
+  assert.match(cssTxt, /button\.badge\.warn\{background:var\(--panel\);color:var\(--badge-warn-text\);border-color:var\(--badge-warn-btn-border\)\}/);
+  // Stale same-epoch loadMeta/refreshZones return false without throwing on invalid payload
+  const staleCtx = loadAppSandbox((url) => {
+    if (url.includes('api/meta')) { vm.runInContext('metaLoadSeq++;', staleCtx.sandbox); return { ok: true, status: 200, json: async () => ({ bad: true }) }; }
+    if (url.includes('api/zones')) { vm.runInContext('zonesLoadSeq++;', staleCtx.sandbox); return { ok: true, status: 200, json: async () => ({ bad: true }) }; }
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  assert.equal(await staleCtx.sandbox.loadMeta(), false);
+  assert.equal(await staleCtx.sandbox.refreshZones(), false);
   sandbox.renderDiagnosticBadges(vm.runInContext('st.status', sandbox), null);
   assert.ok(getEl('diag_badges').children.some((n) => n.textContent === 'Bridge: Switch Still On' && n.className === 'badge warn'));
   sandbox.updateSrStatus(vm.runInContext('st.status', sandbox), null);

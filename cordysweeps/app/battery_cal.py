@@ -209,10 +209,10 @@ def _present_wheel_drop_bits(kv: dict) -> list:
 
 
 def parse_wheel_drop_kv(kv) -> tuple:
-    """Return (valid, dropped) strictly requiring '0'/'1' for present wheel-drop sensor keys."""
+    """Return (valid, dropped) strictly requiring both wheel-drop keys with '0'/'1' values."""
     if not isinstance(kv, dict):
         return False, False
     bits = _present_wheel_drop_bits(kv)
-    if not bits or None in bits:
+    if len(bits) != 2 or None in bits:
         return False, False
     return True, 1 in bits

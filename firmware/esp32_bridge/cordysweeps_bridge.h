@@ -2115,7 +2115,7 @@ inline void emit_bumper_event(uint8_t bmask) {
 
 inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std::string &payload) {
   passive_last_dig_ms = esphome::millis();
-  bool seen_drop_key = false;
+  bool seen_left_drop = false, seen_right_drop = false;
   uint8_t bmask = 0;
   bool left_drop = false, right_drop = false;
   const char *p = payload.c_str();
@@ -2128,8 +2128,13 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
     const char *comma = (const char *) memchr(lp, ',', ll);
     if (comma) {
       size_t klen = (size_t) (comma - lp);
-      if (klen == 24 && memcmp(lp, "SNSR_LEFT_WHEEL_EXTENDED", 24) == 0) seen_drop_key = true;
-      else if (klen == 25 && memcmp(lp, "SNSR_RIGHT_WHEEL_EXTENDED", 25) == 0) seen_drop_key = true;
+      if (klen == 24 && memcmp(lp, "SNSR_LEFT_WHEEL_EXTENDED", 24) == 0) {
+        int iv = -1;
+        if (parse_strict_int(comma + 1, iv) && (iv == 0 || iv == 1)) { seen_left_drop = true; left_drop = (iv == 1); }
+      } else if (klen == 25 && memcmp(lp, "SNSR_RIGHT_WHEEL_EXTENDED", 25) == 0) {
+        int iv = -1;
+        if (parse_strict_int(comma + 1, iv) && (iv == 0 || iv == 1)) { seen_right_drop = true; right_drop = (iv == 1); }
+      }
       bool is_one = false;
       for (const char *q = comma + 1; q < lp + ll; ++q) {
         if (*q == '1') {
@@ -2146,8 +2151,6 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
         else if (klen == 8 && memcmp(lp, "RSIDEBIT", 8) == 0) bmask |= 8;
         else if (klen == 7 && memcmp(lp, "LLDSBIT", 7) == 0) bmask |= 16;
         else if (klen == 7 && memcmp(lp, "RLDSBIT", 7) == 0) bmask |= 32;
-        else if (klen == 24 && memcmp(lp, "SNSR_LEFT_WHEEL_EXTENDED", 24) == 0) left_drop = true;
-        else if (klen == 25 && memcmp(lp, "SNSR_RIGHT_WHEEL_EXTENDED", 25) == 0) right_drop = true;
       }
     }
     if (!nl) break;
@@ -2156,6 +2159,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
 
   last_bump_mask = bmask;
   bool raw_drop = left_drop || right_drop;
+  bool both_drops_seen = (seen_left_drop && seen_right_drop);
   uint32_t now_ms = esphome::millis();
 
   bool lf_on = (bmask & 2) != 0;
@@ -2173,9 +2177,11 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
     front_clear_ms = 0;
   }
 
-  if (seen_drop_key) {
+  if (both_drops_seen) {
     auto_digital_polled = true;
     raw_wheel_drop = raw_drop;
+  } else if (raw_drop) {
+    raw_wheel_drop = true;
   }
   if (rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms)) {
     if (left_drop && right_drop) {
@@ -2192,7 +2198,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
       emit_bumper_event(bmask);
       return;
     }
-    if (seen_drop_key && !raw_drop) {
+    if (both_drops_seen && !raw_drop) {
       wheel_drop_streak = 0;
       wheel_drop_start_ms = 0;
       wheel_drops = false;
@@ -2320,7 +2326,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
       }
     }
   } else {
-    if (seen_drop_key) {
+    if (both_drops_seen) {
       wheel_drop_streak = 0;
       wheel_drop_start_ms = 0;
       wheel_drops = false;
@@ -2509,7 +2515,7 @@ inline bool handle_cliff_sensor(esphome::uart::UARTComponent *uart, char side_ch
 
 inline void parse_passive_digital_sensors(esphome::uart::UARTComponent *uart, const std::string &payload) {
   passive_last_dig_ms = esphome::millis();
-  bool left_drop = false, right_drop = false, seen_drop_key = false;
+  bool left_drop = false, right_drop = false, seen_left_drop = false, seen_right_drop = false;
   const char *p = payload.c_str();
   while (*p) {
     const char *nl = strchr(p, '\n');
@@ -2520,29 +2526,28 @@ inline void parse_passive_digital_sensors(esphome::uart::UARTComponent *uart, co
     const char *comma = (const char *) memchr(lp, ',', ll);
     if (comma) {
       size_t klen = (size_t) (comma - lp);
-      if (klen == 24 && memcmp(lp, "SNSR_LEFT_WHEEL_EXTENDED", 24) == 0) seen_drop_key = true;
-      else if (klen == 25 && memcmp(lp, "SNSR_RIGHT_WHEEL_EXTENDED", 25) == 0) seen_drop_key = true;
-      bool is_one = false;
-      for (const char *q = comma + 1; q < lp + ll; ++q) {
-        if (*q == '1') { is_one = true; break; }
-        else if (*q != ' ' && *q != '\r') break;
-      }
-      if (is_one) {
-        if (klen == 24 && memcmp(lp, "SNSR_LEFT_WHEEL_EXTENDED", 24) == 0) left_drop = true;
-        else if (klen == 25 && memcmp(lp, "SNSR_RIGHT_WHEEL_EXTENDED", 25) == 0) right_drop = true;
+      if (klen == 24 && memcmp(lp, "SNSR_LEFT_WHEEL_EXTENDED", 24) == 0) {
+        int iv = -1;
+        if (parse_strict_int(comma + 1, iv) && (iv == 0 || iv == 1)) { seen_left_drop = true; left_drop = (iv == 1); }
+      } else if (klen == 25 && memcmp(lp, "SNSR_RIGHT_WHEEL_EXTENDED", 25) == 0) {
+        int iv = -1;
+        if (parse_strict_int(comma + 1, iv) && (iv == 0 || iv == 1)) { seen_right_drop = true; right_drop = (iv == 1); }
       }
     }
     if (!nl) break;
     p = nl + 1;
   }
-  if (!seen_drop_key) return;
-  auto_digital_polled = true;
-  bool any_drop = left_drop || right_drop;
-  raw_wheel_drop = any_drop;
-  wheel_drops = any_drop;
-  if (any_drop) {
+  bool both_drops_seen = (seen_left_drop && seen_right_drop);
+  if (left_drop || right_drop) {
+    raw_wheel_drop = true;
+    wheel_drops = true;
+    if (both_drops_seen) auto_digital_polled = true;
     if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) stop_wheels_only(uart);
     clear_activating_aux();
+  } else if (both_drops_seen) {
+    auto_digital_polled = true;
+    raw_wheel_drop = false;
+    wheel_drops = false;
   }
 }
 

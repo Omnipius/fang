@@ -384,9 +384,9 @@ class Nav2Manager(MappingManagerMixin):
 
     def _clear_via_tcp_standby(self, sw) -> bool:
         from web.config import BRIDGE_SWITCH
-        from web.standby_helpers import _tcp_session_busy
+        from web.standby_helpers import _tcp_standby_blocked
         eff_sw = BRIDGE_SWITCH if sw is None else sw
-        if eff_sw or _tcp_session_busy(self):
+        if eff_sw or _tcp_standby_blocked(self):
             return False
         from web.mission_helpers_ops import _robot_host_port, send_clear_err_via_tcp
         host, port = _robot_host_port(self)

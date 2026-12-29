@@ -52,9 +52,12 @@ def begin_dock_flag(mgr) -> None:
 
 def end_dock_flag(mgr) -> None:
     """Decrement the dock refcount and clear mgr.docking_active only when it reaches zero."""
+    from web.routes_control import clear_dock_pending
     with BRIDGE_OP_LOCK:
         bump_bridge_cnt(mgr, "_dock_cnt", -1)
         mgr.docking_active = int(getattr(mgr, "_dock_cnt", 0) or 0) > 0
+        if not mgr.docking_active:
+            clear_dock_pending()
 
 
 def bridge_startup_busy_msg_locked(mgr):

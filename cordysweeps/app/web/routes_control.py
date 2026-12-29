@@ -236,12 +236,11 @@ def _run_dock_job(mgr, mission, context: str, result_holder: list = None, cancel
 def _acquire_dock_thread(mgr, mission, context: str, expected_gen=None):
     with _DOCK_LOCK:
         cur_t, cur_h, _ev, cur_gen, _p, _c = _DOCK_STATE
-        _DOCK_STATE[4], _DOCK_STATE[5] = False, False
-        if expected_gen is not None and cur_gen != expected_gen: return None, None, False
-        if cur_t is not None and cur_t.is_alive(): return cur_t, cur_h, True
+        if expected_gen is not None and cur_gen != expected_gen: _DOCK_STATE[4] = False; return None, None, False
+        if cur_t is not None and cur_t.is_alive(): _DOCK_STATE[4] = False; return cur_t, cur_h, True
         holder, job_ev = [], threading.Event()
         wait_t = threading.Thread(target=_run_dock_job, args=(mgr, mission, context, holder, job_ev), daemon=True)
-        _DOCK_STATE[:3] = [wait_t, holder, job_ev]
+        _DOCK_STATE[:3], _DOCK_STATE[4], _DOCK_STATE[5] = [wait_t, holder, job_ev], False, False
         wait_t.start()
         return wait_t, holder, False
 
@@ -256,7 +255,7 @@ def _dock_or_mission_busy(ctx: dict, mgr) -> bool:
 
 
 def _release_dock_slot_if(mgr, cond: bool) -> None:
-    if cond: clear_dock_pending(); _end_dock_flag(mgr)
+    if cond: _end_dock_flag(mgr)
 
 
 def _cancel_and_acquire_dock(mgr, mission, context: str, reserved: bool, expected_gen=None):

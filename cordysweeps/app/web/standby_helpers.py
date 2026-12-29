@@ -180,6 +180,10 @@ def _standby_op_busy(mgr, check_map_lock: bool = True) -> bool:
     return bool(bridge_startup_busy_msg(mgr) is not None or dock_is_active(mgr) or _standby_cal_active(mgr))
 
 
+def _tcp_standby_blocked(mgr) -> bool:
+    return _is_ros2_cmd_vel_backend() or _tcp_session_busy(mgr)
+
+
 def _tcp_session_busy(mgr) -> bool:
     if _standby_op_busy(mgr, check_map_lock=True) or getattr(mgr, "stack_mode", "") in ("mapping", "remap"):
         return True

@@ -23,6 +23,7 @@
   --canvas-bg:#0d1016;
   --badge-ok-text:#4ade80;
   --badge-warn-text:#fbbf24;
+  --badge-warn-btn-border:#f59e0b;
   --map-max-h:70vh;
   --calib-ok:#86efac;
   --calib-warn:#fde68a;
@@ -51,6 +52,7 @@
     --canvas-bg:#e9eef4;
     --badge-ok-text:#166534;
     --badge-warn-text:#92400e;
+    --badge-warn-btn-border:#b45309;
     --calib-ok:#166534;
     --calib-warn:#92400e;
     --calib-err:#991b1b;
@@ -78,6 +80,7 @@
   --canvas-bg:#e9eef4;
   --badge-ok-text:#166534;
   --badge-warn-text:#92400e;
+  --badge-warn-btn-border:#b45309;
   --calib-ok:#166534;
   --calib-warn:#92400e;
   --calib-err:#991b1b;
@@ -94,7 +97,7 @@ h1,h2{margin:0;font-size:18px}
 .badge.ok{border-color:var(--ok-border);color:var(--badge-ok-text)}
 .badge.warn{border-color:var(--warn-border);color:var(--badge-warn-text)}
 .badge-btn{font-size:inherit;font-weight:600;line-height:1.2}
-button.badge.warn{background:var(--panel);color:var(--badge-warn-text);border-color:var(--warn-border)}
+button.badge.warn{background:var(--panel);color:var(--badge-warn-text);border-color:var(--badge-warn-btn-border)}
 button.badge.warn:hover:not(:disabled){background:var(--btn-hover);filter:none}
 .badge-xs{font-size:10px;padding:2px 7px}
 .banner{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;border-radius:10px;padding:9px 12px;margin-bottom:10px;font-size:12px}
