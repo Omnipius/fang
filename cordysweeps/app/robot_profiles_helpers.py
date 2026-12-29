@@ -220,14 +220,8 @@ def build_plan_kwargs(tuning: dict, kin: dict, lane_override=None) -> dict:
 
 def apply_env_shape_sensor_defaults(out: dict) -> None:
     """Zero Neato-specific LDS offsets and blind sectors for env-configured round/rect robots."""
-    raw_shape = os.environ.get("NEATO_CHASSIS_SHAPE", "").strip().lower()
-    if raw_shape not in ("round", "rect", "square", "rectangle"):
-        return
-    out["lds_lat_offset_m"] = 0.0
-    out["blind_sectors_deg"] = []
-    if raw_shape == "round":
-        out["laser_x_offset"] = 0.0
-        out["laser_y_offset"] = 0.0
+    from robot_tuning_env import apply_env_shape_defaults
+    apply_env_shape_defaults(out, os.environ.get("NEATO_CHASSIS_SHAPE", "").strip().lower())
 
 
 def _shape_lat_default(shape: str, raw: dict):

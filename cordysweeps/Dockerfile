@@ -29,6 +29,6 @@ RUN chmod +x /run.sh /app/*.py
 
 EXPOSE 8099
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8099/api/state', timeout=3)" || exit 1
+    CMD python3 -c "import os, urllib.request; p = os.environ.get('NEATO_WEB_PORT', '8099').strip() or '8099'; urllib.request.urlopen(f'http://127.0.0.1:{p}/api/state', timeout=3)" || exit 1
 
 ENTRYPOINT ["/run.sh"]

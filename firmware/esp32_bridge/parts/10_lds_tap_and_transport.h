@@ -580,6 +580,7 @@ inline void reset_auto_motion_for_raw_wheels() {
   v_cmd = 0.0f;
   w_cmd = 0.0f;
   edge_hold_rem_m = 0.0f;
+  side_graze_until_ms = 0;
   rotating_in_place = false;
   move_allow_rear_touch = false;
   pending_motor_update = false;
@@ -877,6 +878,7 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   raw_clean_motor_mask = 0;
   clear_aux();
   rear_clear_until_ms = 0;
+  side_graze_until_ms = 0;
   retract_hold_until_ms = 0;
   cliff_retract_hold_until_ms = 0;
   standalone_suppress_replies = 0;
@@ -896,6 +898,7 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   w_cmd = 0.0f;
   ctrl_mode = MODE_IDLE;
   edge_hold_rem_m = 0.0f;
+  side_graze_until_ms = 0;
   rotating_in_place = false;
   pending_motor_update = false;
   pending_stop_wheels = false;
@@ -975,6 +978,7 @@ inline void brake_and_retract(esphome::uart::UARTComponent *uart, int dL, int dR
   last_reverse_ms = 0;
   move_allow_rear_touch = false;
   edge_hold_rem_m = 0.0f;
+  side_graze_until_ms = 0;
   rotating_in_place = false;
   pending_motor_update = false;
   pending_stop_wheels = false;
@@ -1026,6 +1030,7 @@ inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char
   ctrl_mode = MODE_IDLE;
   last_reverse_ms = 0;
   edge_hold_rem_m = 0.0f;
+  side_graze_until_ms = 0;
   rotating_in_place = false;
   move_allow_rear_touch = false;
   pending_motor_update = false;

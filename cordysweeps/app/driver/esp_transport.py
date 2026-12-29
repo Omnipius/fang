@@ -171,7 +171,7 @@ class EspTransportMixin:
         was_passive = bool(getattr(self, "passive_mapping", False))
         self._last_disconnect_ts = time.monotonic()
         self._engage_handshake_active = False
-        self.engaged = False
+        self.engaged = self.vacuum_on = self.brush_on = self.side_brush_on = False
         self.auto_mode = False
         self.passive_mapping = False
         self.goal_cancel_ev.set()

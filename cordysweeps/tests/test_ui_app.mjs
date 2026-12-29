@@ -4580,4 +4580,41 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   await tnSaveP;
   assert.equal(vm.runInContext('tuningBusy', tnCtx.sandbox), false);
   assert.equal(tnCtx.getEl('btn_tuning_reset_all').disabled, false);
+  // Stale GET /tuning and failed loadRobots after close/reopen keep committed tuning & status; overlays stay scoped; detached focus rejected; finishAutoCalStatus polls
+  let resolveStaleGet, resolveSaveRace, failRobots = false;
+  const trCtx = loadAppSandbox((url, opt) => {
+    if (url.endsWith('/tuning') && opt?.method === 'PATCH') return new Promise((r) => { resolveSaveRace = r; });
+    if (url.endsWith('/tuning')) return new Promise((r) => { resolveStaleGet = r; });
+    if (url === 'api/robots') return failRobots ? Promise.reject(new Error('offline')) : Promise.resolve({ ok: true, json: async () => ({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d3_d7', tuning: { max_linear_vel: 0.18 } }, { id: 'bot_b', name: 'B', model: 'neato_d3_d7', tuning: { max_linear_vel: 0.22 } }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }) });
+    return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
+  });
+  const op1 = trCtx.sandbox.openTuningModal();
+  await new Promise((r) => setImmediate(r));
+  resolveStaleGet({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.18 } }) });
+  await op1;
+  trCtx.getEl('tn_max_linear_vel').value = '0.25';
+  const saveRaceP = trCtx.sandbox.saveTuningModal();
+  trCtx.sandbox.closeTuningModal();
+  failRobots = false;
+  const reopenP = trCtx.sandbox.openTuningModal();
+  await new Promise((r) => setImmediate(r));
+  const lateGet = resolveStaleGet;
+  failRobots = true;
+  resolveSaveRace({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.25 } }) });
+  await saveRaceP;
+  lateGet({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.18 } }) });
+  await reopenP;
+  assert.equal(vm.runInContext('lastTuningCommit.tuning.max_linear_vel', trCtx.sandbox), 0.25);
+  assert.equal(trCtx.getEl('tuning_status').innerText, 'Tuning saved.');
+  assert.equal(trCtx.sandbox.isFocusableEl({ isConnected: false, disabled: false, hidden: false, style: {} }), false);
+  // Active-robot overlay scoping: Robot A commit does not clear Robot B overlays
+  vm.runInContext('robotsData.active_robot = "bot_b"; previewPath = [[0,0],[1,1]];', trCtx.sandbox);
+  trCtx.sandbox.clearPlanOverlaysForRobot('bot_a');
+  assert.equal(vm.runInContext('previewPath.length', trCtx.sandbox), 2);
+  // finishAutoCalStatus triggers an immediate api/state poll
+  let statePolls = 0;
+  const poCtx = loadAppSandbox((url) => { if (String(url).startsWith('api/state')) statePolls++; return Promise.resolve({ ok: true, json: async () => ({ success: true, status: {} }) }); });
+  poCtx.sandbox.finishAutoCalStatus({ active: false, message: 'Done' });
+  await new Promise((r) => setImmediate(r));
+  assert.ok(statePolls >= 1);
 });

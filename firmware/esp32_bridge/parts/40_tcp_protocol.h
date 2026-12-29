@@ -258,6 +258,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       stop_wheels_only(uart);
     }
     ctrl_mode = MODE_IDLE;
+    side_graze_until_ms = 0;
     last_reverse_ms = 0;
     move_allow_rear_touch = false;
     edge_hold_rem_m = 0.0f;
@@ -331,6 +332,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
         edge_graze_cushion_m = 0.0f;
       }
       ctrl_mode = MODE_PATH;
+      side_graze_until_ms = 0;
       move_allow_rear_touch = false;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
@@ -358,6 +360,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       last_vel_ms = esphome::millis();
       last_motion_ms = last_vel_ms;
       ctrl_mode = MODE_VEL;
+      side_graze_until_ms = 0;
       move_allow_rear_touch = false;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
@@ -386,6 +389,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       move_dir = (dist_mm >= 0.0f) ? 1.0f : -1.0f;
       move_speed_mps = clampf(fabsf(spd_mms) * 0.001f, 0.05f, max_lin_vel_cfg);
       ctrl_mode = MODE_MOVE;
+      side_graze_until_ms = 0;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
       retract_hold_until_ms = 0;
@@ -410,6 +414,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       rot_back_ox = odom_x;
       rot_back_oy = odom_y;
       ctrl_mode = MODE_ROTATE;
+      side_graze_until_ms = 0;
       move_allow_rear_touch = false;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
@@ -435,6 +440,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       rot_back_ox = odom_x;
       rot_back_oy = odom_y;
       ctrl_mode = MODE_ROTATE;
+      side_graze_until_ms = 0;
       move_allow_rear_touch = false;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
@@ -473,6 +479,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       dock_seat_until_ms = 0;
       dock_rock_start_ms = 0;
       ctrl_mode = MODE_DOCK_BACK;
+      side_graze_until_ms = 0;
       move_allow_rear_touch = false;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;

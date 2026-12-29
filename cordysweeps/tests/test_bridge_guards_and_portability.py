@@ -359,7 +359,7 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         self.assertIn("if (aux_free_slots() >= 1) {", fw50)
         self.assertEqual(fw50.count("if (aux_free_slots() >= 2) {"), 2)
         # Passive wheel drop stops clean motors; obstacle cooldown rate-limits only frame emit; interlocks stop running motors
-        self.assertIn("if (had_clean) disable_clean_motors_queue();", fw20)
+        self.assertEqual(fw20.count("disable_clean_motors_with_interlock(any_vac, any_brush, any_side);"), 2)
         with open(os.path.join(fw_p, "35_motion_control.h"), encoding="utf-8") as f:
             fw35 = f.read()
         self.assertEqual(fw35.count("ctrl_mode = MODE_IDLE;\n                immediate_stop = true;\n                if (obstacle_cooldown_ms == 0 || (now_ms - obstacle_cooldown_ms > 2000)) {"), 2)
@@ -375,7 +375,13 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         EspTransportMixin._restore_tier2_motors(t2_blk, True, True, True)
         self.assertEqual((t2_blk.vacuum_on, t2_blk.brush_on, t2_blk.side_brush_on), (False, False, False))
         # Active dual-drop stop, standalone stop echo suppression, initial WAIT_CHARGER retry, Tier-1 flag clear
-        self.assertIn("if (!single_drop && had_clean) {\n      disable_clean_motors_queue();\n    }", fw20)
+        self.assertIn("if (!single_drop) {\n      disable_clean_motors_with_interlock(any_vac, any_brush, any_side);\n    }", fw20)
+        self.assertIn("disable_clean_motors_with_interlock(any_vac, any_brush, any_side);", fw20)
+        self.assertIn("ctrl_mode == MODE_PATH && !rotating_in_place && side_graze_until_ms > 0", fw20)
+        self.assertIn("bmask == side_graze_last_mask", fw20)
+        self.assertGreaterEqual(fw10.count("side_graze_until_ms = 0;"), 3)
+        self.assertGreaterEqual(fw40.count("side_graze_until_ms = 0;"), 7)
+        self.assertIn("if (is_single_drop_recovery && drop_clear_is_fwd && cap_analog && last_analog_ms == 0) {", fw50)
         self.assertIn("note_standalone_injected_stop(1);", fw10)
         self.assertIn("note_standalone_injected_stop(1);", fw40)
         self.assertIn("} else if (wait_state == WAIT_CHARGER && !auto_power_polled) {\n        last_chg_ms = 0;", fw50)
@@ -391,6 +397,34 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         got_t = rte.env_tuning_overrides({"NEATO_SUCTION_PRESET": "turbo", "NEATO_SIDE_BRUSH_ENABLED": "false", "NEATO_MAX_LIN": "0.18", "NEATO_BRUSH_STALL_RPM": "600", "NEATO_LDS_MAX_RANGE_M": "bad"})
         self.assertEqual(got_t, {"suction_preset": "turbo", "side_brush_enabled": False, "max_linear_vel": 0.18, "brush_stall_rpm": 600.0})
         self.assertEqual(rte.env_tuning_overrides({}), {})
+        # Disconnect & engage reset clear host motor flags; ros2_cmd_vel rejects mapping & raw calib steps
+        dc_s = SimpleNamespace(_last_disconnect_ts=0.0, _engage_handshake_active=True, engaged=True, auto_mode=True, passive_mapping=False, vacuum_on=True, brush_on=True, side_brush_on=True, goal_cancel_ev=MagicMock(), edge_done_ev=MagicMock(), _close_sock_quiet=MagicMock(), _should_spawn_passive_reconnect=lambda _w: False)
+        EspTransportMixin._handle_disconnect(dc_s)
+        self.assertEqual((dc_s.vacuum_on, dc_s.brush_on, dc_s.side_brush_on), (False, False, False))
+        rs_s = SimpleNamespace(_accumulate_slam_odom_before_reset=MagicMock(), _last_telem_ts=1.0, wheel_drops=True, vacuum_on=True, brush_on=True, side_brush_on=True, uart_fault_active=True, uart_fault_ev=MagicMock(), uart_dead_ev=MagicMock(), uart_recovered_ev=MagicMock(), last_error="e", nav_state="x", _bumper_lock=threading.Lock(), _bumper_hits=[1])
+        DriverServicesMixin._reset_engage_state(rs_s)
+        self.assertEqual((rs_s.vacuum_on, rs_s.brush_on, rs_s.side_brush_on), (False, False, False))
+        from driver.mapping_lifecycle_helpers import open_and_ping_mapping
+        from kinematics_calibrator import KinematicsCalibrator
+        with self.assertRaises(RuntimeError):
+            open_and_ping_mapping(SimpleNamespace(backend=SimpleNamespace(uses_nav2_controller=True)), False)
+        with patch.dict(os.environ, {"NEATO_ROBOT_BACKEND": "ros2_cmd_vel"}, clear=False):
+            with self.assertRaises(RuntimeError):
+                KinematicsCalibrator("h", 9100, "", "").start_step("right_wall")
+        # Env rect defaults match generic_rect while respecting explicit NEATO_WHEEL_BASE
+        from kinematics_calibrator_helpers import apply_env_kinematics_defaults
+        k_rect = {"chassis_shape": "d_shape", "wheel_base_m": 0.2555, "laser_x_offset": -0.0929, "laser_y_offset": -0.0007, "lds_lat_offset_m": 0.0135, "blind_sectors_deg": [[248, 258]]}
+        with patch.dict(os.environ, {"NEATO_CHASSIS_SHAPE": "rect", "NEATO_WHEEL_BASE": "0.28"}, clear=False):
+            apply_env_kinematics_defaults(k_rect)
+        self.assertEqual((k_rect["d_front_x"], k_rect["laser_x_offset"], k_rect["corner_r"], k_rect["wheel_base_m"]), (0.165, -0.06, 0.025, 0.28))
+        # Dockerfile HEALTHCHECK honors NEATO_WEB_PORT; calibrator initializes/syncs stop_dist_mm
+        with open(os.path.join(os.path.dirname(__file__), "..", "Dockerfile"), encoding="utf-8") as df:
+            self.assertIn("NEATO_WEB_PORT", df.read())
+        with patch.dict(os.environ, {"NEATO_STOP_DIST_MM": "0"}, clear=False):
+            cal_sd = KinematicsCalibrator("h", 9100, "", "")
+        self.assertEqual(cal_sd.stop_dist_mm, 0)
+        rte.sync_cal_stop_dist(cal_sd, {"stop_dist_mm": 3})
+        self.assertEqual(cal_sd.stop_dist_mm, 3)
 
 
 if __name__ == "__main__":

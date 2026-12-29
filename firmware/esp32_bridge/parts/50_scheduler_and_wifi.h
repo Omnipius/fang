@@ -43,6 +43,9 @@ inline bool drain_aux_if_safe(esphome::uart::UARTComponent *uart, uint32_t now_m
          rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms) &&
          !wheel_drops && !is_docked_power() && !cliff_hold_active(now_ms) &&
          !bump_blocks_recovery);
+    if (is_single_drop_recovery && drop_clear_is_fwd && cap_analog && last_analog_ms == 0) {
+      return false;
+    }
     if (wheel_drops || is_docked_power() || (raw_wheel_drop && !is_single_drop_recovery)) {
       cmd = aux_queue[aux_head];
       aux_head = (aux_head + 1) % AUX_CAP;

@@ -195,6 +195,7 @@ class KinematicsCalibrator:
         self.bridge_switch_entity = (bridge_switch_entity or "").strip()
         self.sup_token = (sup_token or "").strip()
         self.bridge_gen = self.default_bridge_gen = int(bridge_gen or 3)
+        self.stop_dist_mm = __import__("robot_tuning_env").env_stop_dist_mm()
         self.logger = logger
         self.lock = threading.RLock()
         self.active = False
@@ -336,6 +337,9 @@ class KinematicsCalibrator:
         return cand
 
     def start_step(self, step_name: str):
+        from web.standby_helpers import _is_ros2_cmd_vel_backend
+        if _is_ros2_cmd_vel_backend():
+            raise RuntimeError("Raw UART calibration steps are not supported on ros2_cmd_vel backend; use manual calibration values.")
         if step_name not in ("right_wall", "front_wall", "rear_wall", "spin"):
             raise ValueError(f"Unknown calibration step: {step_name}")
         with self.lock:

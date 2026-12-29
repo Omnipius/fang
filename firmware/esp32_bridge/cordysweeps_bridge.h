@@ -1107,6 +1107,7 @@ inline void reset_auto_motion_for_raw_wheels() {
   v_cmd = 0.0f;
   w_cmd = 0.0f;
   edge_hold_rem_m = 0.0f;
+  side_graze_until_ms = 0;
   rotating_in_place = false;
   move_allow_rear_touch = false;
   pending_motor_update = false;
@@ -1404,6 +1405,7 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   raw_clean_motor_mask = 0;
   clear_aux();
   rear_clear_until_ms = 0;
+  side_graze_until_ms = 0;
   retract_hold_until_ms = 0;
   cliff_retract_hold_until_ms = 0;
   standalone_suppress_replies = 0;
@@ -1423,6 +1425,7 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   w_cmd = 0.0f;
   ctrl_mode = MODE_IDLE;
   edge_hold_rem_m = 0.0f;
+  side_graze_until_ms = 0;
   rotating_in_place = false;
   pending_motor_update = false;
   pending_stop_wheels = false;
@@ -1502,6 +1505,7 @@ inline void brake_and_retract(esphome::uart::UARTComponent *uart, int dL, int dR
   last_reverse_ms = 0;
   move_allow_rear_touch = false;
   edge_hold_rem_m = 0.0f;
+  side_graze_until_ms = 0;
   rotating_in_place = false;
   pending_motor_update = false;
   pending_stop_wheels = false;
@@ -1553,6 +1557,7 @@ inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char
   ctrl_mode = MODE_IDLE;
   last_reverse_ms = 0;
   edge_hold_rem_m = 0.0f;
+  side_graze_until_ms = 0;
   rotating_in_place = false;
   move_allow_rear_touch = false;
   pending_motor_update = false;
@@ -2086,7 +2091,9 @@ inline void parse_motors(const std::string &payload) {
 }
 
 inline bool is_bumper_escape_mode(uint8_t bmask) {
-  if (side_graze_until_ms > 0 && ms_before(esphome::millis(), side_graze_until_ms) && (bmask == 1 || bmask == 8)) {
+  if (ctrl_mode == MODE_PATH && !rotating_in_place && side_graze_until_ms > 0 &&
+      ms_before(esphome::millis(), side_graze_until_ms) &&
+      (bmask == 1 || bmask == 8) && bmask == side_graze_last_mask) {
     return true;
   }
   if (bmask & 48) return false;
@@ -2137,6 +2144,7 @@ inline void emit_bumper_event(uint8_t bmask) {
 }
 
 inline void disable_clean_motors_queue();
+inline void disable_clean_motors_with_interlock(bool any_vac, bool any_brush, bool any_side);
 inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std::string &payload) {
   passive_last_dig_ms = esphome::millis();
   bool seen_left_drop = false, seen_right_drop = false;
@@ -2255,15 +2263,16 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
     }
     wheel_drop_clear_ms = 0;
     wheel_drop_streak++;
-    bool had_clean = (raw_clean_motor_mask != 0) || desired_vac_pct > 0 ||
-                     desired_brush_rpm > 0 || desired_side_brush_pct > 0;
+    bool any_vac = (desired_vac_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_VAC) != 0);
+    bool any_brush = (desired_brush_rpm > 0) || ((raw_clean_motor_mask & RAW_CLEAN_BRUSH) != 0);
+    bool any_side = (desired_side_brush_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_SIDE) != 0);
     if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) {
       stop_wheels_only(uart);
     }
     clear_activating_aux();
     bool single_drop = both_drops_seen && (left_drop != right_drop);
-    if (!single_drop && had_clean) {
-      disable_clean_motors_queue();
+    if (!single_drop) {
+      disable_clean_motors_with_interlock(any_vac, any_brush, any_side);
     }
     bool dock_seated_drop = wheel_drop_ctx_dock_back && (ext_pwr == 1 || vext_v >= 10.0f || dock_seat_stage == 2);
     if (wheel_drop_streak == 2 && wheel_drop_settle_tries < 2 && !cliff_hold_active(now_ms)) {
@@ -2476,6 +2485,14 @@ inline void disable_clean_motors_queue() {
   }
 }
 
+inline void disable_clean_motors_with_interlock(bool any_vac, bool any_brush, bool any_side) {
+  if (!(any_vac || any_brush || any_side)) return;
+  disable_clean_motors_queue();
+  if (any_vac) emit_frame("#E MOTOR_INTERLOCK vac\x1A");
+  if (any_brush) emit_frame("#E MOTOR_INTERLOCK brush\x1A");
+  if (any_side) emit_frame("#E MOTOR_INTERLOCK side_brush\x1A");
+}
+
 inline void handle_dock_power_check(esphome::uart::UARTComponent *uart) {
   if (ctrl_mode != MODE_DOCK_BACK) return;
   uint32_t now_ms = esphome::millis();
@@ -2580,14 +2597,15 @@ inline void parse_passive_digital_sensors(esphome::uart::UARTComponent *uart, co
   }
   bool both_drops_seen = (seen_left_drop && seen_right_drop);
   if (left_drop || right_drop) {
-    bool had_clean = (raw_clean_motor_mask != 0) || desired_vac_pct > 0 ||
-                     desired_brush_rpm > 0 || desired_side_brush_pct > 0;
+    bool any_vac = (desired_vac_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_VAC) != 0);
+    bool any_brush = (desired_brush_rpm > 0) || ((raw_clean_motor_mask & RAW_CLEAN_BRUSH) != 0);
+    bool any_side = (desired_side_brush_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_SIDE) != 0);
     raw_wheel_drop = true;
     wheel_drops = true;
     if (both_drops_seen) auto_digital_polled = true;
     if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) stop_wheels_only(uart);
     clear_activating_aux();
-    if (had_clean) disable_clean_motors_queue();
+    disable_clean_motors_with_interlock(any_vac, any_brush, any_side);
   } else if (both_drops_seen) {
     auto_digital_polled = true;
     raw_wheel_drop = false;
@@ -4615,6 +4633,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       stop_wheels_only(uart);
     }
     ctrl_mode = MODE_IDLE;
+    side_graze_until_ms = 0;
     last_reverse_ms = 0;
     move_allow_rear_touch = false;
     edge_hold_rem_m = 0.0f;
@@ -4688,6 +4707,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
         edge_graze_cushion_m = 0.0f;
       }
       ctrl_mode = MODE_PATH;
+      side_graze_until_ms = 0;
       move_allow_rear_touch = false;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
@@ -4715,6 +4735,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       last_vel_ms = esphome::millis();
       last_motion_ms = last_vel_ms;
       ctrl_mode = MODE_VEL;
+      side_graze_until_ms = 0;
       move_allow_rear_touch = false;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
@@ -4743,6 +4764,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       move_dir = (dist_mm >= 0.0f) ? 1.0f : -1.0f;
       move_speed_mps = clampf(fabsf(spd_mms) * 0.001f, 0.05f, max_lin_vel_cfg);
       ctrl_mode = MODE_MOVE;
+      side_graze_until_ms = 0;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
       retract_hold_until_ms = 0;
@@ -4767,6 +4789,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       rot_back_ox = odom_x;
       rot_back_oy = odom_y;
       ctrl_mode = MODE_ROTATE;
+      side_graze_until_ms = 0;
       move_allow_rear_touch = false;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
@@ -4792,6 +4815,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       rot_back_ox = odom_x;
       rot_back_oy = odom_y;
       ctrl_mode = MODE_ROTATE;
+      side_graze_until_ms = 0;
       move_allow_rear_touch = false;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
@@ -4830,6 +4854,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       dock_seat_until_ms = 0;
       dock_rock_start_ms = 0;
       ctrl_mode = MODE_DOCK_BACK;
+      side_graze_until_ms = 0;
       move_allow_rear_touch = false;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
@@ -5261,6 +5286,9 @@ inline bool drain_aux_if_safe(esphome::uart::UARTComponent *uart, uint32_t now_m
          rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms) &&
          !wheel_drops && !is_docked_power() && !cliff_hold_active(now_ms) &&
          !bump_blocks_recovery);
+    if (is_single_drop_recovery && drop_clear_is_fwd && cap_analog && last_analog_ms == 0) {
+      return false;
+    }
     if (wheel_drops || is_docked_power() || (raw_wheel_drop && !is_single_drop_recovery)) {
       cmd = aux_queue[aux_head];
       aux_head = (aux_head + 1) % AUX_CAP;

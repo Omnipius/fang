@@ -32,6 +32,7 @@ def _apply_cal_target_fields(calibrator, robot: dict, clear_draft: bool = False)
     gen = 2 if str(robot.get("model") or "").strip().lower() == "neato_xv" else 3
     calibrator.bridge_gen = gen
     calibrator.default_bridge_gen = gen
+    __import__("robot_tuning_env").sync_cal_stop_dist(calibrator, robot.get("tuning"))
     if clear_draft:
         _clear_calib_draft(calibrator)
 
@@ -377,7 +378,7 @@ def _run_tuning_op_locked(mgr, rid: str, fn, arg) -> dict:
     try:
         tuning = fn(rid, arg)
         if is_active_robot_id(rid):
-            _forward_suction_preset(mgr, (tuning or {}).get("suction_preset"))
+            _forward_suction_preset(mgr, (tuning or {}).get("suction_preset")); __import__("robot_tuning_env").sync_cal_stop_dist(getattr(mgr, "calibrator", None), tuning)
             _invalidate_preview(mgr)
         return tuning
     finally:

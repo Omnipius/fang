@@ -155,10 +155,10 @@ def _apply_env_choice(out: dict, env_name: str, key: str, allowed: tuple):
 
 def apply_env_kinematics_defaults(out: dict):
     """Apply optional env overrides for wheelbase, chassis shape/radius, brush, laser offsets, and wall sensor."""
-    apply_wheel_base_env(out)
     _apply_env_choice(out, "NEATO_CHASSIS_SHAPE", "chassis_shape", ("d_shape", "round", "rect", "square", "rectangle"))
     if out.get("chassis_shape") in ("square", "rectangle"): out["chassis_shape"] = "rect"
     from robot_profiles_helpers import apply_env_shape_sensor_defaults; apply_env_shape_sensor_defaults(out)
+    apply_wheel_base_env(out)
     _apply_env_float(out, "NEATO_CHASSIS_RADIUS_M", "chassis_radius_m", *_KIN_FLOAT_BOUNDS["chassis_radius_m"])
     _apply_env_float(out, "NEATO_LASER_X_OFFSET", "laser_x_offset", *_KIN_FLOAT_BOUNDS["laser_x_offset"])
     _apply_env_float(out, "NEATO_LASER_Y_OFFSET", "laser_y_offset", *_KIN_FLOAT_BOUNDS["laser_y_offset"])
