@@ -274,13 +274,16 @@ def _existing_dock_outcome(cur_t, cur_h, cur_ev) -> tuple:
 
 
 def _dock_slot_taken_outcome(mgr):
-    from web.routes_control import current_dock_job, dock_reservation_pending
+    from web.routes_control import current_dock_job, dock_pending_cancelling, dock_reservation_pending
     cur_t, cur_h, cur_ev = current_dock_job()
     if cur_t is not None:
         return _existing_dock_outcome(cur_t, cur_h, cur_ev)
     if dock_reservation_pending():
         return False, "pending", None
-    return (False, None, {"success": False, "message": "Dock already in progress", "_status": 409}) if getattr(mgr, "docking_active", False) is True else None
+    if getattr(mgr, "docking_active", False) is not True:
+        return None
+    msg = "Previous dock is cancelling; retry in a moment" if dock_pending_cancelling() else "Dock already in progress"
+    return False, None, {"success": False, "message": msg, "_status": 409}
 
 
 def reserve_dock_slot(mgr, mission) -> tuple:

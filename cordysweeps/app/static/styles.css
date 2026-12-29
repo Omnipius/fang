@@ -87,13 +87,15 @@ body{margin:0;background:var(--bg);color:var(--text);font-family:Inter,"Segoe UI
 .top{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px}
 .top-menus{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 h1,h2{margin:0;font-size:18px}
-.badges{display:flex;gap:6px;flex-wrap:wrap;font-size:12px}
+.badges{display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:12px}
 .diag-badges{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px;font-size:11px}
 .diag-badges .badge{font-size:11px;padding:2px 7px}
-.badge{background:var(--panel);border:1px solid var(--border);border-radius:999px;padding:3px 9px;color:var(--text)}
+.badge{display:inline-flex;align-items:center;background:var(--panel);border:1px solid var(--border);border-radius:999px;padding:3px 9px;color:var(--text)}
 .badge.ok{border-color:var(--ok-border);color:var(--badge-ok-text)}
 .badge.warn{border-color:var(--warn-border);color:var(--badge-warn-text)}
 .badge-btn{font-size:inherit;font-weight:600;line-height:1.2}
+button.badge.warn{background:var(--panel);color:var(--badge-warn-text);border-color:var(--warn-border)}
+button.badge.warn:hover:not(:disabled){background:var(--btn-hover);filter:none}
 .badge-xs{font-size:10px;padding:2px 7px}
 .banner{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;border-radius:10px;padding:9px 12px;margin-bottom:10px;font-size:12px}
 .banner[hidden]{display:none}

@@ -1152,8 +1152,8 @@ function makeFloorOption(fl, activeId) {
 function isMissingFloorsErr(e) {
   return e?.status === 404;
 }
-function handleDirtyFloorListErr(msg) {
-  const full = `Floor list refresh failed: ${msg}`;
+function handleDirtyFloorListErr(msg, prefix = 'Floor list refresh failed') {
+  const full = `${prefix}: ${msg}`;
   setFoot(full);
   if (pollLoadError !== full) { pollLoadError = full; showToast(full); }
   syncApiBanner();
@@ -1635,13 +1635,21 @@ async function loadMissingFloorAssets(switched, newEpoch) {
   if (!(await ensureFloorStep(!metaLoaded, loadMeta, newEpoch))) return false;
   return ensureFloorStep(!zonesLoaded, refreshZones, newEpoch);
 }
+async function tryLoadMissingFloorAssets(switched, newEpoch) {
+  try {
+    return await loadMissingFloorAssets(switched, newEpoch);
+  } catch (e) {
+    if (newEpoch === pollEpoch) handleDirtyFloorListErr(e.message || e, 'Floor asset reload failed');
+    return false;
+  }
+}
 async function reloadActiveFloorFromPoll(afl = '') {
   const switched = !floorReloadDirty || (!!afl && afl !== activeFloorId);
   if (switched) resetFloorUiState();
   const newEpoch = pollEpoch;
   floorReloadDirty = true;
   syncButtonStates();
-  if (!(await loadMissingFloorAssets(switched, newEpoch))) return null;
+  if (!(await tryLoadMissingFloorAssets(switched, newEpoch))) return null;
   floorReloadDirty = false;
   syncButtonStates();
   refreshMapImg(buildMapUrl('t=' + Date.now()));
@@ -2790,13 +2798,21 @@ function resolveRawFuelPct(s) {
   if (s.fuel_valid && isFiniteNum(s.raw_fuel_pct)) return s.raw_fuel_pct;
   return isFiniteNum(st.last_known_raw_fuel_pct) ? st.last_known_raw_fuel_pct : null;
 }
-function openSwitchRetryPanel() {
+function focusSwitchRetryTarget() {
+  const disBtn = document.getElementById('btn_disengage');
+  if (disBtn && !disBtn.disabled) { disBtn.focus?.(); return; }
+  const secSum = document.getElementById('sec_diag')?.querySelector?.('summary');
+  const menuSum = document.getElementById('menu_settings')?.querySelector?.('summary');
+  (secSum || menuSum)?.focus?.();
+}
+function openSwitchRetryPanel(ev) {
+  ev?.stopPropagation?.();
   closeMenus('menu_settings');
   const menu = document.getElementById('menu_settings');
   const sec = document.getElementById('sec_diag');
-  if (menu) menu.open = true;
+  if (menu) { menu.open = true; alignMenuBody(menu); }
   if (sec) sec.open = true;
-  document.getElementById('btn_disengage')?.focus?.();
+  focusSwitchRetryTarget();
 }
 function makeSwitchWarnBtn() {
   const btn = document.createElement('button');
@@ -2808,21 +2824,38 @@ function makeSwitchWarnBtn() {
   btn.onclick = openSwitchRetryPanel;
   return btn;
 }
-function appendHeaderWarnBadges(nodes) {
-  if (st.keepout_sync && st.keepout_sync.ok === false) {
+function headerBadgeKey(statusTxt, statusCls, battTxt, koBad, koMsg, swDirty) {
+  return `${statusTxt}|${statusCls}|${battTxt}|${koBad ? koMsg : ''}|${swDirty ? '1' : '0'}`;
+}
+function appendHeaderWarnBadges(host, nodes, koBad, koMsg, swDirty) {
+  if (koBad) {
     const ko = makeBadgeSpan('Keepout Unsynced', 'warn');
-    ko.title = st.keepout_sync.message || 'Keepout sync failed';
+    ko.title = koMsg;
     nodes.push(ko);
   }
-  if (isBridgeSwitchDirtyStandby()) nodes.push(makeSwitchWarnBtn());
+  host._swBtn = swDirty ? (host._swBtn || makeSwitchWarnBtn()) : null;
+  if (host._swBtn) nodes.push(host._swBtn);
+}
+function headerBadgeState(s, err) {
+  const [statusTxt, statusCls] = formatHeaderStatus(s, err);
+  const battTxt = formatBatteryBadge(s, statusTxt === 'Docked');
+  const koBad = !!(st.keepout_sync && st.keepout_sync.ok === false);
+  const koMsg = koBad ? (st.keepout_sync.message || 'Keepout sync failed') : '';
+  const swDirty = isBridgeSwitchDirtyStandby();
+  const key = headerBadgeKey(statusTxt, statusCls, battTxt, koBad, koMsg, swDirty);
+  return { statusTxt, statusCls, battTxt, koBad, koMsg, swDirty, key };
 }
 function renderHeaderBadges(s, err) {
   const host = document.getElementById('badges');
   if (!host) return;
-  const [statusTxt, statusCls] = formatHeaderStatus(s, err);
-  const nodes = [makeBadgeSpan(statusTxt, statusCls), makeBadgeSpan(formatBatteryBadge(s, statusTxt === 'Docked'))];
-  appendHeaderWarnBadges(nodes);
+  const b = headerBadgeState(s, err);
+  if (host._badgeKey === b.key && host.children?.length > 0) return;
+  const hadSwFocus = !!(host._swBtn && document.activeElement === host._swBtn);
+  const nodes = [makeBadgeSpan(b.statusTxt, b.statusCls), makeBadgeSpan(b.battTxt)];
+  appendHeaderWarnBadges(host, nodes, b.koBad, b.koMsg, b.swDirty);
+  host._badgeKey = b.key;
   appendChildren(host, nodes);
+  if (hadSwFocus && host._swBtn) host._swBtn.focus?.();
 }
 function rawFuelBadgeText(s, rawPct) {
   const liveRaw = s.fuel_valid && isFiniteNum(s.raw_fuel_pct);

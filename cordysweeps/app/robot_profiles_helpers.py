@@ -256,13 +256,20 @@ def _is_valid_enum_kin_val(k: str, val) -> bool:
     return k != "wall_sensor" or (isinstance(val, str) and val.strip().lower() in ("right", "left", "none"))
 
 
+def _is_valid_list_kin_val(k: str, val) -> bool:
+    from kinematics_calibrator_helpers import _clean_blind_pairs
+    if not isinstance(val, list):
+        return False
+    return k != "blind_sectors_deg" or len(val) == 0 or len(_clean_blind_pairs(val)) > 0
+
+
 def is_valid_kin_update_val(k: str, val, default_val) -> bool:
     from kinematics_calibrator_helpers import coerce_float
     if val is None or not _is_valid_enum_kin_val(k, val):
         return False
     if isinstance(default_val, float):
         return coerce_float(val, None) is not None
-    return isinstance(val, list) if isinstance(default_val, list) else True
+    return _is_valid_list_kin_val(k, val) if isinstance(default_val, list) else True
 
 
 def apply_valid_kin_update(out: dict, k: str, val, default_val) -> None:

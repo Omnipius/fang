@@ -79,7 +79,7 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         t.start()
         with rc._DOCK_LOCK:
             prev_st = list(rc._DOCK_STATE)
-            rc._DOCK_STATE[:] = [t, holder, threading.Event(), prev_st[3], False]
+            rc._DOCK_STATE[:] = [t, holder, threading.Event(), prev_st[3], False, False]
         try:
             mgr = SimpleNamespace(_nav_starting_cnt=0, _undock_cnt=0, docking_active=True, calibrator=None, stack_mode="nav", nav_state="idle", _dock_cnt=0, is_running=lambda: True)
             mission = SimpleNamespace(_starting=False, cancel=MagicMock(), get_status=lambda: {"state": "idle"})
@@ -89,14 +89,14 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
             with rc._DOCK_LOCK:
                 cancel_ev = threading.Event()
                 cancel_ev.set()
-                rc._DOCK_STATE[:] = [t, holder, cancel_ev, prev_st[3], False]
+                rc._DOCK_STATE[:] = [t, holder, cancel_ev, prev_st[3], False, False]
             self.assertEqual(bog.reserve_dock_slot(mgr, mission)[2]["_status"], 409)
             canc_res = bog.stop_with_failsafe_core(mgr, mission, lambda *_a, **_kw: {"success": False, "message": "Previous dock is cancelling; retry in a moment"}, True, stop_driver)
             self.assertFalse(canc_res["docking"])
             mission.cancel.assert_called_once()
             stop_driver.assert_called_once_with(mgr)
             with rc._DOCK_LOCK:
-                rc._DOCK_STATE[:] = [t, holder, threading.Event(), prev_st[3], False]
+                rc._DOCK_STATE[:] = [t, holder, threading.Event(), prev_st[3], False, False]
             timer = threading.Timer(0.05, gate.set)
             timer.start()
             res = rc._start_dock_job(mgr, mission, "test", blocking=True)
@@ -111,7 +111,7 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         mgr_pend = SimpleNamespace(_nav_starting_cnt=0, _undock_cnt=0, docking_active=False, _dock_cnt=0, calibrator=None, stack_mode="nav", nav_state="idle", is_running=lambda: True)
         with rc._DOCK_LOCK:
             saved_pend = list(rc._DOCK_STATE)
-            rc._DOCK_STATE[:] = [None, None, None, saved_pend[3], True]
+            rc._DOCK_STATE[:] = [None, None, None, saved_pend[3], True, False]
         try:
             self.assertEqual(bog.reserve_dock_slot(mgr_pend, SimpleNamespace(_starting=False))[:2], (False, "pending"))
             self.assertTrue(bog._active_dock_stop_result()["docking"])
@@ -228,17 +228,21 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         from kinematics_calibrator import _apply_norm_field
         with rc._DOCK_LOCK:
             saved_c = list(rc._DOCK_STATE)
-            rc._DOCK_STATE[:] = [None, None, None, saved_c[3], True]
+            rc._DOCK_STATE[:] = [None, None, None, saved_c[3], True, False]
         try:
             self.assertTrue(rc.cancel_dock_job())
             self.assertFalse(rc.dock_reservation_pending())
+            self.assertTrue(rc.dock_pending_cancelling())
             self.assertIsNone(bog._active_dock_stop_result())
             mgr_c = SimpleNamespace(_nav_starting_cnt=0, _undock_cnt=0, docking_active=True, _dock_cnt=1, calibrator=None, stack_mode="nav", nav_state="idle", is_running=lambda: True)
+            self.assertIn("cancelling", bog._dock_slot_taken_outcome(mgr_c)[2]["message"].lower())
             miss_c, stop_drv = SimpleNamespace(_starting=False, cancel=MagicMock()), MagicMock(return_value={"success": True, "message": "stopped"})
             res_c = bog.stop_with_failsafe_core(mgr_c, miss_c, lambda *_a, **_kw: {"success": False, "message": "busy"}, True, stop_drv)
             miss_c.cancel.assert_called_once()
             stop_drv.assert_called_once_with(mgr_c)
             self.assertFalse(res_c["docking"])
+            rc.clear_dock_pending()
+            self.assertFalse(rc.dock_pending_cancelling())
         finally:
             with rc._DOCK_LOCK:
                 rc._DOCK_STATE[:] = saved_c
@@ -249,10 +253,26 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         t2._read_charger_kv = lambda require_power=False: DriverServicesMixin._read_charger_kv(t2, require_power=require_power)
         with patch("time.sleep"):
             self.assertTrue(EspTransportMixin._verify_tier2_charger(t2))
-        # _apply_norm_field skips non-list blind_sectors_deg preserving env round [] default
+        # _apply_norm_field skips non-list and malformed non-empty blind_sectors_deg preserving env round [] default
         k_out = {"blind_sectors_deg": []}
-        _apply_norm_field(k_out, {"blind_sectors_deg": "bad"}, "blind_sectors_deg", [[248, 258], [294, 302]])
+        for bad_val in ("bad", ["bad"], [[]], [[248, "bad"]]):
+            self.assertFalse(rph.is_valid_kin_update_val("blind_sectors_deg", bad_val, [[248, 258], [294, 302]]))
+            _apply_norm_field(k_out, {"blind_sectors_deg": bad_val}, "blind_sectors_deg", [[248, 258], [294, 302]])
         self.assertEqual(k_out["blind_sectors_deg"], [])
+        # _tcp_standby_enabled returns False on ros2_cmd_vel backend under HAOS
+        sm_r2 = SimpleNamespace(_robot_target_synced=True, robot_host="10.0.0.9", robot_port=9100, bridge_switch_entity="")
+        with patch.dict(os.environ, {"NEATO_STANDBY_TCP_POLL": "", "NEATO_ROBOT_BACKEND": "ros2_cmd_vel"}, clear=False), patch("web.config.SUPERVISOR_TOKEN", "tok"):
+            self.assertFalse(sh._tcp_standby_enabled(sm_r2))
+        # Strict wheel-drop validation rejects malformed/empty Tier-2 digital sensor values
+        self.assertEqual(bc_mod.parse_wheel_drop_kv({}), (False, False))
+        self.assertEqual(bc_mod.parse_wheel_drop_kv({"SNSR_LEFT_WHEEL_EXTENDED": "", "SNSR_RIGHT_WHEEL_EXTENDED": "x"}), (False, False))
+        self.assertEqual(bc_mod.parse_wheel_drop_kv({"SNSR_LEFT_WHEEL_EXTENDED": "0", "SNSR_RIGHT_WHEEL_EXTENDED": "1"}), (True, True))
+        td_bad = SimpleNamespace(_parse_kv=lambda _r: {"SNSR_LEFT_WHEEL_EXTENDED": "", "SNSR_RIGHT_WHEEL_EXTENDED": "x"}, _handshake_cmd=lambda *_a, **_kw: "raw", wheel_drops=True)
+        self.assertFalse(EspTransportMixin._verify_tier2_digital(td_bad))
+        self.assertTrue(td_bad.wheel_drops)
+        td_ok = SimpleNamespace(_parse_kv=lambda _r: {"SNSR_LEFT_WHEEL_EXTENDED": "0", "SNSR_RIGHT_WHEEL_EXTENDED": "0"}, _handshake_cmd=lambda *_a, **_kw: "raw", wheel_drops=True)
+        self.assertTrue(EspTransportMixin._verify_tier2_digital(td_ok))
+        self.assertFalse(td_ok.wheel_drops)
 
 
 if __name__ == "__main__":

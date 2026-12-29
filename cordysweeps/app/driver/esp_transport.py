@@ -411,11 +411,10 @@ class EspTransportMixin:
         from battery_cal import has_valid_power_kv
         return has_valid_power_kv(self._read_charger_kv(require_power=True)) if hasattr(self, "_read_charger_kv") else False
     def _verify_tier2_digital(self) -> bool:
-        raw = self._handshake_cmd("GetDigitalSensors", wait_s=2.0, expect="SNSR_LEFT_WHEEL_EXTENDED")
-        if "SNSR_LEFT_WHEEL_EXTENDED" not in raw and "SNSR_RIGHT_WHEEL_EXTENDED" not in raw: return False
-        kv = self._parse_kv(raw)
-        self.wheel_drops = any(str(kv.get(k, "")).strip() == "1" for k in ("SNSR_LEFT_WHEEL_EXTENDED", "SNSR_RIGHT_WHEEL_EXTENDED"))
-        return True
+        from battery_cal import parse_wheel_drop_kv
+        ok, dropped = parse_wheel_drop_kv(self._parse_kv(self._handshake_cmd("GetDigitalSensors", wait_s=2.0, expect="SNSR_LEFT_WHEEL_EXTENDED")))
+        if not ok: return False
+        self.wheel_drops = dropped; return True
     def _run_tier2_handshake(self):
         self._tier2_sensors_verified = False
         if "#PONG" not in (pong := self._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")): raise RuntimeError(f"Unexpected PING after bridge bounce: {pong!r}")

@@ -64,13 +64,13 @@ def build_mqtt_state(mgr, mission) -> dict:
 
 
 _DOCK_LOCK = threading.Lock()
-_DOCK_STATE = [None, None, None, 0, False]
+_DOCK_STATE = [None, None, None, 0, False, False]
 _INDEX_HTML_CACHE = [None]
 
 
 def current_dock_job() -> tuple:
     with _DOCK_LOCK:
-        cur_t, cur_h, cur_ev, _gen, _pend = _DOCK_STATE
+        cur_t, cur_h, cur_ev, _g, _p, _c = _DOCK_STATE
         return (cur_t, cur_h, cur_ev) if (cur_t is not None and cur_t.is_alive()) else (None, None, None)
 
 
@@ -78,20 +78,22 @@ def current_dock_cancel_gen() -> int:
     with _DOCK_LOCK: return _DOCK_STATE[3]
 def dock_reservation_pending() -> bool:
     with _DOCK_LOCK: return bool(_DOCK_STATE[4])
+def dock_pending_cancelling() -> bool:
+    with _DOCK_LOCK: return bool(_DOCK_STATE[5])
 def begin_dock_pending() -> int:
-    with _DOCK_LOCK: _DOCK_STATE[4] = True; return _DOCK_STATE[3]
+    with _DOCK_LOCK: _DOCK_STATE[4], _DOCK_STATE[5] = True, False; return _DOCK_STATE[3]
 def clear_dock_pending() -> None:
-    with _DOCK_LOCK: _DOCK_STATE[4] = False
+    with _DOCK_LOCK: _DOCK_STATE[4], _DOCK_STATE[5] = False, False
 def is_dock_job_running() -> bool: return current_dock_job()[0] is not None
-
-
+def _signal_dock_cancel(cur_t, cur_ev) -> bool:
+    alive = cur_t is not None and cur_t.is_alive()
+    if alive and cur_ev is not None: cur_ev.set()
+    return alive
 def cancel_dock_job() -> bool:
     with _DOCK_LOCK:
-        cur_t, _cur_h, cur_ev, gen, pend = _DOCK_STATE
-        _DOCK_STATE[3], _DOCK_STATE[4] = gen + 1, False
-        alive = cur_t is not None and cur_t.is_alive()
-        if alive and cur_ev is not None: cur_ev.set()
-        return alive or bool(pend)
+        cur_t, _h, cur_ev, gen, pend, canc = _DOCK_STATE
+        _DOCK_STATE[3:] = [gen + 1, False, bool(canc or pend)]
+        return _signal_dock_cancel(cur_t, cur_ev) or bool(pend)
 
 
 def _calib_nav_busy(ctx: dict, mgr) -> bool:
@@ -233,12 +235,13 @@ def _run_dock_job(mgr, mission, context: str, result_holder: list = None, cancel
 
 def _acquire_dock_thread(mgr, mission, context: str, expected_gen=None):
     with _DOCK_LOCK:
-        cur_t, cur_h, _cur_ev, cur_gen, _pend = _DOCK_STATE
-        if expected_gen is not None and cur_gen != expected_gen: _DOCK_STATE[4] = False; return None, None, False
-        if cur_t is not None and cur_t.is_alive(): _DOCK_STATE[4] = False; return cur_t, cur_h, True
+        cur_t, cur_h, _ev, cur_gen, _p, _c = _DOCK_STATE
+        _DOCK_STATE[4], _DOCK_STATE[5] = False, False
+        if expected_gen is not None and cur_gen != expected_gen: return None, None, False
+        if cur_t is not None and cur_t.is_alive(): return cur_t, cur_h, True
         holder, job_ev = [], threading.Event()
         wait_t = threading.Thread(target=_run_dock_job, args=(mgr, mission, context, holder, job_ev), daemon=True)
-        _DOCK_STATE[:3], _DOCK_STATE[4] = [wait_t, holder, job_ev], False
+        _DOCK_STATE[:3] = [wait_t, holder, job_ev]
         wait_t.start()
         return wait_t, holder, False
 

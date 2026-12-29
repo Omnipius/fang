@@ -83,7 +83,7 @@ def _apply_norm_field(out: dict, raw: dict, k: str, default_val):
     from robot_profiles_helpers import is_valid_kin_update_val
     val = raw.get(k)
     if not is_valid_kin_update_val(k, val, default_val): return
-    out[k] = coerce_kin_field(k, val, default_val)
+    out[k] = coerce_kin_field(k, val, out.get(k, default_val))
 def _sync_round_dims(out: dict, raw=None) -> dict: return sync_derived_turret_dims(out, raw)
 
 

@@ -149,15 +149,23 @@ def _ha_standby_active(sw: str, ov: bool) -> bool:
     return bool(SUPERVISOR_TOKEN and _has_ha_standby_target(sw, sw_overridden=ov))
 
 
-def _tcp_standby_enabled(mgr) -> bool:
+def _is_ros2_cmd_vel_backend() -> bool:
+    return os.environ.get("NEATO_ROBOT_BACKEND", "esp32_bridge").strip().lower() == "ros2_cmd_vel"
+
+
+def _default_tcp_standby(sw: str) -> bool:
     from web.config import SUPERVISOR_TOKEN
+    return bool(SUPERVISOR_TOKEN) and sw == "" and not _is_ros2_cmd_vel_backend()
+
+
+def _tcp_standby_enabled(mgr) -> bool:
     raw = os.environ.get("NEATO_STANDBY_TCP_POLL", "").strip().lower()
     if raw in ("0", "false", "no", "off"):
         return False
     sw, ov = _standby_sw_overridden(mgr)
     if _ha_standby_active(sw, ov):
         return False
-    return raw in ("1", "true", "yes", "on") or (bool(SUPERVISOR_TOKEN) and sw == "")
+    return raw in ("1", "true", "yes", "on") or _default_tcp_standby(sw)
 
 
 def _standby_cal_active(mgr) -> bool:

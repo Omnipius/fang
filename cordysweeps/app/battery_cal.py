@@ -197,3 +197,22 @@ def has_valid_charger_kv(kv) -> bool:
         return True
     fuel = parse_finite_float(kv.get("FuelPercent"))
     return fuel is not None and 0.0 <= fuel <= 100.0
+
+
+def _strict_bit_val(raw):
+    s = "" if raw is None else str(raw).strip()
+    return int(s) if s in ("0", "1") else None
+
+
+def _present_wheel_drop_bits(kv: dict) -> list:
+    return [_strict_bit_val(kv.get(k)) for k in ("SNSR_LEFT_WHEEL_EXTENDED", "SNSR_RIGHT_WHEEL_EXTENDED") if k in kv]
+
+
+def parse_wheel_drop_kv(kv) -> tuple:
+    """Return (valid, dropped) strictly requiring '0'/'1' for present wheel-drop sensor keys."""
+    if not isinstance(kv, dict):
+        return False, False
+    bits = _present_wheel_drop_bits(kv)
+    if not bits or None in bits:
+        return False, False
+    return True, 1 in bits
