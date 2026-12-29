@@ -155,6 +155,8 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
       } else if (wait_state == WAIT_ACCEL) {
         last_accel_ms = now_ms;
         fast_cycles_since_accel = 0;
+      } else if (wait_state == WAIT_CHARGER && !auto_power_polled) {
+        last_chg_ms = 0;
       }
       wait_state = WAIT_NONE;
       wait_interrupted_by_stop = false;

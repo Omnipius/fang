@@ -211,6 +211,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
               pending_side_brush_disable = true;
             } else {
               write_uart_line(uart, "SetMotor SideBrushDisable");
+              note_standalone_injected_stop(1);
             }
           }
           raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_SIDE;

@@ -4550,4 +4550,34 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   const htmlSrc = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'index.html'), 'utf8');
   assert.match(htmlSrc, /id="btn_calib_apply"[^>]*>Save Step Measurements<\/button>/);
   assert.doesNotMatch(htmlSrc, /Save Auto Measurements/);
+  // autoCalActive clears when auto_stop reports inactive or calib res reports auto_cal_active=false
+  vm.runInContext('autoCalActive = true; activeCalibFlag = true; calibCancelPending = true;', acCtx.sandbox);
+  acCtx.sandbox.syncCancelPendingFlag({ active: false }, true);
+  assert.equal(vm.runInContext('autoCalActive', acCtx.sandbox), false);
+  assert.equal(vm.runInContext('activeCalibFlag', acCtx.sandbox), false);
+  vm.runInContext('autoCalActive = true;', acCtx.sandbox);
+  acCtx.sandbox.syncAutoCalFromCalibRes({ active: false, auto_cal_active: false });
+  assert.equal(vm.runInContext('autoCalActive', acCtx.sandbox), false);
+  // Closing and reopening tuning_modal keeps tuningBusy locked until the pre-reopen save finishes
+  let resolveTuneSave, tuneResetCalls = 0;
+  const tnCtx = loadAppSandbox((url, opt) => {
+    if (url.endsWith('/tuning') && opt?.method === 'PATCH') return new Promise((r) => { resolveTuneSave = r; });
+    if (url.endsWith('/tuning/reset')) { tuneResetCalls++; return Promise.resolve({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.2 } }) }); }
+    if (url.endsWith('/tuning')) return Promise.resolve({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.18 } }) });
+    if (url === 'api/robots') return Promise.resolve({ ok: true, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'Bot', model: 'neato_d3_d7', tuning: { max_linear_vel: 0.18 } }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }) });
+    return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
+  });
+  await tnCtx.sandbox.openTuningModal();
+  tnCtx.getEl('tn_max_linear_vel').value = '0.18';
+  const tnSaveP = tnCtx.sandbox.saveTuningModal();
+  tnCtx.sandbox.closeTuningModal();
+  await tnCtx.sandbox.openTuningModal();
+  assert.equal(vm.runInContext('tuningBusy', tnCtx.sandbox), true);
+  assert.equal(tnCtx.getEl('btn_tuning_reset_all').disabled, true);
+  await tnCtx.sandbox.resetOneTuning('max_linear_vel');
+  assert.equal(tuneResetCalls, 0);
+  resolveTuneSave({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.19 } }) });
+  await tnSaveP;
+  assert.equal(vm.runInContext('tuningBusy', tnCtx.sandbox), false);
+  assert.equal(tnCtx.getEl('btn_tuning_reset_all').disabled, false);
 });

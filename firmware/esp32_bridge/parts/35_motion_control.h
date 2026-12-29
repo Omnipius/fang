@@ -16,7 +16,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
   bool soft_stop = false;
   bool immediate_stop = false;
 
-  if (!auto_digital_polled) {
+  if (!auto_digital_polled || (!auto_power_polled && ctrl_mode != MODE_MOVE)) {
     if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) stop_wheels_only(uart);
     return;
   }

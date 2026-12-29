@@ -481,7 +481,7 @@ class EspTransportMixin:
             self.get_logger().info("[UART_RECOVER] Tier-1 recovery succeeded")
             return True
         if self.goal_cancel_ev.is_set():
-            self.uart_fault_active = False
+            self.uart_fault_active = False; self.vacuum_on = self.brush_on = self.side_brush_on = False
             self.uart_fault_ev.clear()
             return False
         self.get_logger().warning("[UART_RECOVER] Tier-1 failed; starting Tier-2 bridge reconnect")

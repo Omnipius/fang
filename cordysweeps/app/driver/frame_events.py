@@ -198,6 +198,7 @@ class FrameEventsMixin:
 
     def _on_uart_recovered_ev(self):
         self.uart_fault_active = False
+        self.vacuum_on = self.brush_on = self.side_brush_on = False
         self.uart_dead_ev.clear()
         self.uart_fault_ev.clear()
         self.uart_recovered_ev.set()

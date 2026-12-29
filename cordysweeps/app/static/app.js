@@ -22,7 +22,7 @@ let activePlanReq = null, planBusyKind = '', planElapsedTimer = null, dialogColo
 let poseDraft = null, robotEditId = '', robotsData = { active_robot: '', robots: [], models: [], tuning_schema: [] };
 let calibManualDirty = false, calibModelDirty = false, tuningModelDefaults = {}, poseCommitSeq = 0;
 let tuningModalEpoch = 0, tuningBusy = false, robotModalEpoch = 0, defaultFloorReqSeq = 0;
-let autoCalActive = false, robotsLoadSeq = 0, tuningRobotId = '', tuningBusyEpoch = 0, tuningLoaded = false, robotActionsBusy = false, calibBlockedHintShown = false, deleteOpInFlight = false;
+let autoCalActive = false, robotsLoadSeq = 0, tuningRobotId = '', tuningBusyEpoch = 0, tuningOpsInFlight = 0, tuningLoaded = false, robotActionsBusy = false, calibBlockedHintShown = false, deleteOpInFlight = false;
 let robotsLoaded = false, defaultFloorInFlight = false, calibPreserveStatus = false, robotsLoadErr = '', robotsRetryAfter = 0;
 let calibManualEditSeq = 0, calibModelEditSeq = 0, apiRetryInFlight = false;
 const MANUAL_KIN_LABELS = {
@@ -4320,7 +4320,7 @@ function syncTuningButtons(disabled) {
 async function openTuningModal() {
   closeMenus();
   const myEp = ++tuningModalEpoch;
-  tuningBusy = false;
+  tuningBusy = tuningOpsInFlight > 0;
   tuningLoaded = false;
   const body = document.getElementById('tuning_body');
   if (body) appendChildren(body, []);
@@ -4338,8 +4338,8 @@ async function openTuningModal() {
 }
 function closeTuningModal() {
   tuningModalEpoch++;
-  tuningBusy = false;
-  syncTuningButtons(false);
+  tuningBusy = tuningOpsInFlight > 0;
+  syncTuningButtons(tuningBusy);
   const dlg = document.getElementById('tuning_modal');
   if (dlg?.close) dlg.close();
   else if (dlg) { dlg.open = false; restoreToastHost(); }
@@ -4369,15 +4369,24 @@ function collectTuningPayload() {
   }
   return { payload };
 }
+function refreshReopenedTuningIfNeeded(myEp) {
+  if (myEp === tuningModalEpoch || !tuningModalOpen() || tuningBusy) return;
+  const cur = currentRobotObj();
+  if (cur && cur.id === tuningRobotId && tuningLoaded) renderTuningModal(cur.tuning || {}, tuningModelDefaults);
+}
 function finishTuningOp(myEp, btn, hadFocus) {
-  if (tuningBusyEpoch === myEp) { tuningBusy = false; syncTuningButtons(false); }
+  tuningOpsInFlight = Math.max(0, tuningOpsInFlight - 1);
+  tuningBusy = tuningOpsInFlight > 0;
+  refreshReopenedTuningIfNeeded(myEp);
+  if (tuningModalOpen()) syncTuningButtons(tuningBusy);
   restoreBusyBtnFocus(btn, hadFocus);
 }
 async function runTuningOp(btnId, fn) {
-  if (tuningBusy && tuningBusyEpoch === tuningModalEpoch) return;
+  if (tuningOpsInFlight > 0 || tuningBusy) return;
   const btn = document.getElementById(btnId);
   const hadFocus = !!btn && document.activeElement === btn;
   const myEp = tuningModalEpoch;
+  tuningOpsInFlight++;
   tuningBusy = true;
   tuningBusyEpoch = myEp;
   syncTuningButtons(true);
@@ -4456,6 +4465,7 @@ function syncCalibManualSection(eff, forceSync, keepModelSelect = false) {
 }
 function syncAutoCalFromCalibRes(c) {
   if (c.auto_cal_active !== true) {
+    autoCalActive = false;
     syncButtonStates();
     setBtnDisabled('btn_calib_apply', calibBusyOrLoading() || !hasCalibDraft);
     scheduleCalibPoll(c.active);
@@ -4597,7 +4607,7 @@ function calibRefreshOpts(okMsg, onlyWhileActive) {
   return onlyWhileActive ? { preserveWhileActive: true } : { preserveStatus: true };
 }
 function syncCancelPendingFlag(res, onlyWhileActive) {
-  if (res && res.active === false) { activeCalibFlag = false; calibCancelPending = false; return; }
+  if (res && res.active === false) { activeCalibFlag = false; autoCalActive = false; calibCancelPending = false; return; }
   if (onlyWhileActive) calibCancelPending = true;
 }
 function calibResError(res) {
@@ -4775,8 +4785,8 @@ function onCalibModalClose() {
 function onTuningModalClose() {
   if (tuningModalOpen()) return;
   tuningModalEpoch++;
-  tuningBusy = false;
-  syncTuningButtons(false);
+  tuningBusy = tuningOpsInFlight > 0;
+  syncTuningButtons(tuningBusy);
 }
 function onRobotModalClose() {
   if (document.getElementById('robot_modal')?.open) return;

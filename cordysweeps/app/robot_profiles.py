@@ -164,7 +164,7 @@ def _default_robot_from_env(data_dir: str = None) -> dict:
     return {
         "id": "default", "name": name, "model": model, "host": host, "port": _safe_port(os.environ.get("NEATO_PORT"), 9100),
         "bridge_switch_entity": os.environ.get("NEATO_BRIDGE_SWITCH", "").strip(), "default_floor": get_active_floor_id(data_dir),
-        "kinematics": kin, "tuning": normalize_tuning({}, model), "updated_at": _utc_now(),
+        "kinematics": kin, "tuning": normalize_tuning(__import__("robot_tuning_env").env_tuning_overrides(), model), "updated_at": _utc_now(),
     }
 
 

@@ -444,6 +444,14 @@ inline void queue_clean_motor_off(uint8_t bit, const char *needle, const char *o
   pending_clean_off_mask |= bit;
 }
 
+inline uint32_t nonzero_deadline(uint32_t now_ms, uint32_t dur_ms);
+inline void note_standalone_injected_stop(uint8_t count = 1) {
+  if (auto_mode || passive_mode || count == 0) return;
+  uint16_t tot = (uint16_t) standalone_suppress_replies + count;
+  standalone_suppress_replies = (tot > 16u) ? 16u : (uint8_t) tot;
+  standalone_suppress_until_ms = nonzero_deadline(esphome::millis(), 1200u);
+}
+
 inline void stop_clean_motor(esphome::uart::UARTComponent *uart, uint8_t bit, const char *needle, const char *off_cmd, const char *exclude = nullptr) {
   raw_clean_motor_mask &= (uint8_t) ~bit;
   if (auto_mode || passive_mode) {
@@ -452,7 +460,7 @@ inline void stop_clean_motor(esphome::uart::UARTComponent *uart, uint8_t bit, co
   }
   clear_aux_matching(needle, exclude);
   pending_clean_off_mask &= (uint8_t) ~bit;
-  if (uart) write_uart_line(uart, off_cmd);
+  if (uart) { write_uart_line(uart, off_cmd); note_standalone_injected_stop(1); }
 }
 
 inline bool next_ws_token(const std::string &s, size_t &pos, std::string &tok) {

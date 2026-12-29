@@ -971,6 +971,14 @@ inline void queue_clean_motor_off(uint8_t bit, const char *needle, const char *o
   pending_clean_off_mask |= bit;
 }
 
+inline uint32_t nonzero_deadline(uint32_t now_ms, uint32_t dur_ms);
+inline void note_standalone_injected_stop(uint8_t count = 1) {
+  if (auto_mode || passive_mode || count == 0) return;
+  uint16_t tot = (uint16_t) standalone_suppress_replies + count;
+  standalone_suppress_replies = (tot > 16u) ? 16u : (uint8_t) tot;
+  standalone_suppress_until_ms = nonzero_deadline(esphome::millis(), 1200u);
+}
+
 inline void stop_clean_motor(esphome::uart::UARTComponent *uart, uint8_t bit, const char *needle, const char *off_cmd, const char *exclude = nullptr) {
   raw_clean_motor_mask &= (uint8_t) ~bit;
   if (auto_mode || passive_mode) {
@@ -979,7 +987,7 @@ inline void stop_clean_motor(esphome::uart::UARTComponent *uart, uint8_t bit, co
   }
   clear_aux_matching(needle, exclude);
   pending_clean_off_mask &= (uint8_t) ~bit;
-  if (uart) write_uart_line(uart, off_cmd);
+  if (uart) { write_uart_line(uart, off_cmd); note_standalone_injected_stop(1); }
 }
 
 inline bool next_ws_token(const std::string &s, size_t &pos, std::string &tok) {
@@ -2128,6 +2136,7 @@ inline void emit_bumper_event(uint8_t bmask) {
   emit_frame(eb);
 }
 
+inline void disable_clean_motors_queue();
 inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std::string &payload) {
   passive_last_dig_ms = esphome::millis();
   bool seen_left_drop = false, seen_right_drop = false;
@@ -2246,11 +2255,16 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
     }
     wheel_drop_clear_ms = 0;
     wheel_drop_streak++;
+    bool had_clean = (raw_clean_motor_mask != 0) || desired_vac_pct > 0 ||
+                     desired_brush_rpm > 0 || desired_side_brush_pct > 0;
     if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) {
       stop_wheels_only(uart);
     }
     clear_activating_aux();
     bool single_drop = both_drops_seen && (left_drop != right_drop);
+    if (!single_drop && had_clean) {
+      disable_clean_motors_queue();
+    }
     bool dock_seated_drop = wheel_drop_ctx_dock_back && (ext_pwr == 1 || vext_v >= 10.0f || dock_seat_stage == 2);
     if (wheel_drop_streak == 2 && wheel_drop_settle_tries < 2 && !cliff_hold_active(now_ms)) {
       if (single_drop && wheel_drop_ctx_backing && !dock_seated_drop) {
@@ -3667,7 +3681,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
   bool soft_stop = false;
   bool immediate_stop = false;
 
-  if (!auto_digital_polled) {
+  if (!auto_digital_polled || (!auto_power_polled && ctrl_mode != MODE_MOVE)) {
     if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) stop_wheels_only(uart);
     return;
   }
@@ -4554,6 +4568,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
               pending_side_brush_disable = true;
             } else {
               write_uart_line(uart, "SetMotor SideBrushDisable");
+              note_standalone_injected_stop(1);
             }
           }
           raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_SIDE;
@@ -5358,6 +5373,8 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
       } else if (wait_state == WAIT_ACCEL) {
         last_accel_ms = now_ms;
         fast_cycles_since_accel = 0;
+      } else if (wait_state == WAIT_CHARGER && !auto_power_polled) {
+        last_chg_ms = 0;
       }
       wait_state = WAIT_NONE;
       wait_interrupted_by_stop = false;

@@ -354,7 +354,7 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         self.assertIn("bool no_retract = rear_tight || ((bmask & 48) != 0) || !fwd_motion;", fw20)
         self.assertEqual(fw20.count("if (no_retract) {"), 2)
         with open(os.path.join(fw_p, "35_motion_control.h"), encoding="utf-8") as f:
-            self.assertIn("if (!auto_digital_polled) {", f.read())
+            self.assertIn("if (!auto_digital_polled || (!auto_power_polled && ctrl_mode != MODE_MOVE)) {", f.read())
         self.assertIn("if (auto_digital_polled && auto_power_polled &&", fw50)
         self.assertIn("if (aux_free_slots() >= 1) {", fw50)
         self.assertEqual(fw50.count("if (aux_free_slots() >= 2) {"), 2)
@@ -374,6 +374,23 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         t2_blk = SimpleNamespace(vacuum_on=True, brush_on=True, side_brush_on=True, _tier2_restore_blocked=lambda: True)
         EspTransportMixin._restore_tier2_motors(t2_blk, True, True, True)
         self.assertEqual((t2_blk.vacuum_on, t2_blk.brush_on, t2_blk.side_brush_on), (False, False, False))
+        # Active dual-drop stop, standalone stop echo suppression, initial WAIT_CHARGER retry, Tier-1 flag clear
+        self.assertIn("if (!single_drop && had_clean) {\n      disable_clean_motors_queue();\n    }", fw20)
+        self.assertIn("note_standalone_injected_stop(1);", fw10)
+        self.assertIn("note_standalone_injected_stop(1);", fw40)
+        self.assertIn("} else if (wait_state == WAIT_CHARGER && !auto_power_polled) {\n        last_chg_ms = 0;", fw50)
+        fe_rec = SimpleNamespace(uart_fault_active=True, vacuum_on=True, brush_on=True, side_brush_on=True, uart_dead_ev=MagicMock(), uart_fault_ev=MagicMock(), uart_recovered_ev=MagicMock(), uart_recoveries=0, get_logger=lambda: MagicMock())
+        FrameEventsMixin._on_uart_fault_ev(fe_rec, "UART_FAULT test")
+        self.assertEqual((fe_rec.vacuum_on, fe_rec.brush_on, fe_rec.side_brush_on), (True, True, True))
+        FrameEventsMixin._on_uart_recovered_ev(fe_rec)
+        self.assertEqual((fe_rec.vacuum_on, fe_rec.brush_on, fe_rec.side_brush_on), (False, False, False))
+        # Dockerfile includes config.yaml; env_tuning_overrides preserves configured defaults
+        with open(os.path.join(os.path.dirname(__file__), "..", "Dockerfile"), encoding="utf-8") as df:
+            self.assertIn("COPY config.yaml /config.yaml", df.read())
+        import robot_tuning_env as rte
+        got_t = rte.env_tuning_overrides({"NEATO_SUCTION_PRESET": "turbo", "NEATO_SIDE_BRUSH_ENABLED": "false", "NEATO_MAX_LIN": "0.18", "NEATO_BRUSH_STALL_RPM": "600", "NEATO_LDS_MAX_RANGE_M": "bad"})
+        self.assertEqual(got_t, {"suction_preset": "turbo", "side_brush_enabled": False, "max_linear_vel": 0.18, "brush_stall_rpm": 600.0})
+        self.assertEqual(rte.env_tuning_overrides({}), {})
 
 
 if __name__ == "__main__":

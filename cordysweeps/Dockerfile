@@ -23,6 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY app /app
 COPY maps /app/maps
+COPY config.yaml /config.yaml
 COPY run.sh /run.sh
 RUN chmod +x /run.sh /app/*.py
 

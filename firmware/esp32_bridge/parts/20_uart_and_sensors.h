@@ -231,6 +231,7 @@ inline void emit_bumper_event(uint8_t bmask) {
   emit_frame(eb);
 }
 
+inline void disable_clean_motors_queue();
 inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std::string &payload) {
   passive_last_dig_ms = esphome::millis();
   bool seen_left_drop = false, seen_right_drop = false;
@@ -349,11 +350,16 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
     }
     wheel_drop_clear_ms = 0;
     wheel_drop_streak++;
+    bool had_clean = (raw_clean_motor_mask != 0) || desired_vac_pct > 0 ||
+                     desired_brush_rpm > 0 || desired_side_brush_pct > 0;
     if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) {
       stop_wheels_only(uart);
     }
     clear_activating_aux();
     bool single_drop = both_drops_seen && (left_drop != right_drop);
+    if (!single_drop && had_clean) {
+      disable_clean_motors_queue();
+    }
     bool dock_seated_drop = wheel_drop_ctx_dock_back && (ext_pwr == 1 || vext_v >= 10.0f || dock_seat_stage == 2);
     if (wheel_drop_streak == 2 && wheel_drop_settle_tries < 2 && !cliff_hold_active(now_ms)) {
       if (single_drop && wheel_drop_ctx_backing && !dock_seated_drop) {
