@@ -32,8 +32,20 @@ def entry_abort_msg(st: str, zname: str, mgr=None) -> str:
     return f"Stopped entering {zname} ({haz})" if haz in ("wheel_drop", "cliff") else f"Robot offline / disconnected entering {zname}"
 
 
-def corner_abort_msg(rc_st: str, zname: str, act: str) -> str:
-    return f"Cancelled edging {zname}" if rc_st == "cancelled" else f"Fault during {zname} edge {act}"
+def corner_abort_msg(rc_st: str, zname: str, act: str, mgr=None) -> str:
+    if rc_st == "cancelled":
+        return f"Cancelled edging {zname}"
+    haz = edge_fault_reason(mgr) if mgr is not None else "offline"
+    return f"Fault during {zname} edge {act} ({haz})" if haz in ("wheel_drop", "cliff") else f"Fault during {zname} edge {act}"
+
+
+def resume_fault_msg(zname: str, mgr) -> str:
+    haz = edge_fault_reason(mgr)
+    return f"Stopped resuming {zname} ({haz})" if haz in ("wheel_drop", "cliff") else f"Robot offline / disconnected resuming {zname}"
+
+
+def edge_retry_abort_msg(label: str, st: str, mgr) -> str:
+    return f"Stopped during {label} ({edge_fault_reason(mgr) if st == 'fault' else st})"
 
 
 def edge_retry_status_needed(st: str, line_s) -> bool:
@@ -94,10 +106,46 @@ def cancel_or_ok(cancel_ev) -> str:
     return "cancelled" if cancel_ev.is_set() else "ok"
 
 
+def _res_is_fault(res) -> bool:
+    if not isinstance(res, dict):
+        return False
+    return res.get("status") == "fault" or (res.get("success") is False and "status" not in res)
+
+
 def quick_wp_call_status(cancel_ev, res) -> str:
     if cancel_ev.is_set():
         return "cancelled"
-    return "fault" if (isinstance(res, dict) and res.get("status") == "fault") else "ok"
+    return "fault" if _res_is_fault(res) else "ok"
+
+
+def _quick_loop_stop(st: str) -> bool:
+    return st in ("cancelled", "fault", "paused")
+
+
+def _recharge_precheck_status(rs: dict, ok: bool) -> str:
+    return "ok" if ok else (rs.get("final_state") or "cancelled")
+
+
+def quick_edge_precheck_impl(runner, rs, fl: list, zname: str) -> str:
+    if rs is None:
+        return "ok"
+    cur = runner.mgr.get_live_state()["status"]
+    if (haz := pre_zone_hazard_reason(cur)):
+        runner._abort(rs, "fault", f"Stopped during {zname} ({haz})", capture_snap=True)
+        return "fault"
+    ok, _, _ = runner._check_recharge_and_resume(rs, cur, fl[0] if fl else None, zname, "stripes", zname, "edge")
+    return _recharge_precheck_status(rs, ok)
+
+
+def prepare_edge_step_impl(runner, rs: dict, ring: list, ei: int, zname: str):
+    cur = runner.mgr.get_live_state()["status"]
+    if (haz := pre_zone_hazard_reason(cur)):
+        return None, False, runner._abort(rs, "fault", f"Stopped edging {zname} ({haz})", capture_snap=True)
+    ok, did_rc, cur = runner._check_recharge_and_resume(rs, cur, ring[ei], zname, "edge", zname, "edge")
+    if not ok:
+        return None, False, False
+    cur, ok = runner._ensure_edge_engaged(rs, cur, zname)
+    return cur, did_rc, ok
 
 
 def ensure_edge_engaged_impl(runner, rs: dict, cur: dict, zname: str):
@@ -248,9 +296,9 @@ def run_quick_edge_loop_body(runner, fl: list, zname: str, tracker, vacuum: bool
     if pre != "ok":
         return pre
     st, wi = "ok", 0
-    while wi < len(fl) and not ring_entry_terminal(st):
+    while wi < len(fl) and not _quick_loop_stop(st):
         st, wi = step_quick_wp_checked(runner, fl, wi, zname, tracker, vacuum, brush)
-    return st if ring_entry_terminal(st) else "ok"
+    return st if _quick_loop_stop(st) else "ok"
 
 
 def run_quick_loops_iter(runner, floops: list, zname: str, tracker, vacuum: bool, brush: bool, rs, on_loop_done) -> str:

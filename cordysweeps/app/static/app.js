@@ -2642,7 +2642,7 @@ function makeDividerRow(dv, idx) {
   bindSelectableRow(d, 'divider', dv.id);
   const sp = document.createElement('span');
   bindSelectableLabel(sp, 'divider', dv.id, dividerLabel(dv, idx));
-  const btn = document.createElement('button'); btn.className = 'danger sm'; btn.textContent = 'X';
+  const btn = document.createElement('button'); btn.className = 'danger sm'; btn.textContent = '\u00d7';
   btn.setAttribute('aria-label', `Delete divider ${sp.textContent}`);
   btn.setAttribute('data-focus-key', `divider:${dv.id}:del`);
   btn.onclick = () => delDivider(dv.id);
@@ -2724,7 +2724,7 @@ function makeToggleZoneRow(item, fallbackName, kind, onToggle, onDel) {
   tbtn.setAttribute('aria-label', `${on ? 'Disable' : 'Enable'} ${label} (${on ? 'ON' : 'OFF'})`);
   tbtn.setAttribute('data-focus-key', `${kind}:${item.id}:toggle`);
   tbtn.onclick = () => onToggle(item.id);
-  const dbtn = document.createElement('button'); dbtn.className = 'danger sm'; dbtn.textContent = 'X';
+  const dbtn = document.createElement('button'); dbtn.className = 'danger sm'; dbtn.textContent = '\u00d7';
   dbtn.setAttribute('aria-label', `Delete ${label}`);
   dbtn.setAttribute('data-focus-key', `${kind}:${item.id}:del`);
   dbtn.onclick = () => onDel(item.id);
@@ -3672,10 +3672,11 @@ function showCalibDialog(dlg) {
   if (typeof dlg.showModal === 'function') { if (!dlg.open) dlg.showModal(); return; }
   dlg.style.display = 'block';
   dlg.setAttribute?.('data-fallback-open', '1');
+  document.getElementById('btn_calib_close')?.focus?.();
 }
 function hideCalibDialog(dlg) {
   if (!dlg) return;
-  if (typeof dlg.close === 'function') { dlg.close(); return; }
+  if (typeof dlg.close === 'function' && dlg.getAttribute?.('data-fallback-open') !== '1') { dlg.close(); return; }
   dlg.style.display = 'none';
   dlg.removeAttribute?.('data-fallback-open');
   restoreToastHost();
@@ -3806,14 +3807,15 @@ function syncCalibStatusIfKept(c, opts) {
   const wasPollErr = calibPollErrShown;
   const keep = shouldKeepCalibStatus(c, opts);
   calibPollErrShown = false;
-  if (keep) return;
+  if (keep) return true;
   const recoverCancel = wasPollErr && calibCancelPending && isCalibResActive(c) && !c.error;
   calibPreserveErr = !!c.error;
-  if (recoverCancel) { setCalibStatusText('Cancelling calibration...', false); return; }
+  if (recoverCancel) { setCalibStatusText('Cancelling calibration...', false); return false; }
   const stEl = document.getElementById('calib_status');
   const [txt, col] = formatCalibStatus(c);
   calibBlockedHintShown = calibStatusIsBlockedHint(c);
   stEl.innerText = txt; stEl.style.color = col;
+  return false;
 }
 function syncCalibShapeVisibility(shape) {
   const isRound = normChassisShape(shape) === 'round';
@@ -4910,7 +4912,7 @@ function syncCalibManualSection(eff, forceSync, keepModelSelect = false) {
   if (shouldSyncCalibModel(syncModel)) populateCalibModelSelect();
   if (forceSync || !calibManualDirty) syncManualCalibInputs(eff);
 }
-function syncAutoCalFromCalibRes(c) {
+function syncAutoCalFromCalibRes(c, keepStatus = false) {
   if (c.auto_cal_active !== true) {
     autoCalActive = false;
     syncButtonStates();
@@ -4919,7 +4921,8 @@ function syncAutoCalFromCalibRes(c) {
   }
   autoCalActive = true;
   activeCalibFlag = true;
-  renderAutoCalStatus(c.auto_cal || { active: true });
+  if (!keepStatus) { calibPreserveStatus = false; calibPreserveWasBlocked = false; }
+  renderAutoCalStatus(c.auto_cal || { active: true }, keepStatus);
 }
 function syncCalibPreserveStatus(c, opts) {
   calibPreserveStatus = !(c.error || calibPreserveErr) && !!opts.preserveStatus;
@@ -4933,7 +4936,7 @@ function renderCalibData(c, opts = {}) {
   if (!isCalibResActive(c)) calibCancelPending = false;
   syncCalibPreserveStatus(c, opts);
   setCalibStepTexts(d);
-  syncCalibStatusIfKept(c, opts);
+  const keptStatus = syncCalibStatusIfKept(c, opts);
   const eff = c.preview || c.saved || {};
   const us = document.getElementById('calib_user_summary');
   if (us) us.innerText = formatCalibUserSummary(eff);
@@ -4941,24 +4944,24 @@ function renderCalibData(c, opts = {}) {
   syncCalibManualSection(eff, !!opts.forceSync, !!opts.keepModelSelect);
   document.getElementById('calib_summary').innerText = formatCalibSummary(eff, c);
   document.getElementById('calib_cpp').innerText = c.cpp_snippet || '';
-  syncAutoCalFromCalibRes(c);
+  syncAutoCalFromCalibRes(c, keptStatus);
 }
 function isAutoCalCancelling(data) {
   return calibCancelPending && data?.active === true;
 }
-function applyAutoCalStatusText(data, msg, wasPollErr) {
+function applyAutoCalStatusText(data, msg, wasPollErr, keepStatus = false) {
   const hasErr = !!data?.error;
-  if (calibPreserveErr && !hasErr) return;
+  if ((calibPreserveErr || keepStatus) && !hasErr) return;
   if (hasErr || !isAutoCalCancelling(data)) { setCalibStatusText(msg, hasErr); return; }
   if (wasPollErr) setCalibStatusText('Cancelling calibration...', false);
 }
-function renderAutoCalStatus(data) {
+function renderAutoCalStatus(data, keepStatus = false) {
   const msg = data?.error || data?.message || data?.state || (data?.active ? 'Auto-calibration running...' : 'Auto-calibration finished.');
   const el = document.getElementById('cal_auto_msg');
   if (el) el.innerText = msg;
   const wasPollErr = calibPollErrShown;
   calibPollErrShown = false;
-  applyAutoCalStatusText(data, msg, wasPollErr);
+  applyAutoCalStatusText(data, msg, wasPollErr, keepStatus);
   activeCalibFlag = !!data?.active;
   syncButtonStates();
   scheduleCalibPoll(activeCalibFlag);
@@ -4978,6 +4981,7 @@ function handleAutoCalStatusErr(data) {
 }
 function finishAutoCalStatus(data) {
   autoCalActive = false;
+  activeCalibFlag = false;
   calibCancelPending = false;
   const msg = data?.error || data?.message || '';
   const el = document.getElementById('cal_auto_msg');

@@ -321,10 +321,10 @@ class PathFollowerMixin:
     def _on_follow_path_result(self, gen: int, fut):
         apply_follow_path_result(self, gen, fut, GoalStatus.STATUS_SUCCEEDED)
 
-    def _send_follow_path(self, pts: list, yaw: float, has_yaw: bool):
+    def _send_follow_path(self, pts: list, yaw: float, has_yaw: bool) -> bool:
         cli = getattr(self, "follow_path_client", None)
         if cli is None:
-            return
+            return False
         from nav2_msgs.action import FollowPath
         goal = FollowPath.Goal()
         goal.path = build_follow_path_msg(PoseStamped, pts, yaw, has_yaw)
@@ -334,12 +334,12 @@ class PathFollowerMixin:
         gfut = cli.send_goal_async(goal)
         if hasattr(gfut, "add_done_callback"):
             gfut.add_done_callback(lambda f, g=gen: apply_follow_path_goal(self, g, f, self._on_follow_path_result))
+        return True
 
     def _send_goal_path(self, pts: list, yaw: float, has_yaw: bool, mid_goal: bool) -> bool:
         be = getattr(self, "backend", None)
         if be is not None and getattr(be, "uses_nav2_controller", False):
-            self._send_follow_path(pts, yaw, has_yaw)
-            return True
+            return self._send_follow_path(pts, yaw, has_yaw) is not False
         if mid_goal:
             return self._send_path_to_esp(pts, yaw, has_yaw, mid_goal=True) is not False
         return self._send_path_to_esp(pts, yaw, has_yaw) is not False
@@ -381,6 +381,9 @@ class PathFollowerMixin:
         ls_xy, pts, pts_is_ideal, early_st = self._prepare_goal_path(x, y, yaw, allow_goal_nudge, line_start, via_points, goal_gen)
         return ls_xy, pts, pts_is_ideal, (early_st if early_st is not None else self._pre_send_goal_abort())
 
+    def _goal_wait_aborted(self) -> bool:
+        return bool(self.goal_cancel_ev.is_set() or not self.engaged or self._goal_hazard_blocked())
+
     def execute_path_goal(
         self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False,
         timeout_s: float = 120.0, allow_goal_nudge: bool = True,
@@ -394,9 +397,10 @@ class PathFollowerMixin:
         if early_st is not None:
             return early_st
         self._clear_goal_events((self.stalled_ev, self.bumper_ev, self.obstacle_ev))
-        self._send_goal_path(pts, yaw, has_yaw, mid_goal)
+        if not self._send_goal_path(pts, yaw, has_yaw, mid_goal):
+            return GoalStatus.STATUS_ABORTED
         ps = self._init_path_state(x, y, yaw, has_yaw, timeout_s, allow_goal_nudge, ls_xy, pts, pts_is_ideal, mid_goal=mid_goal)
-        return self._run_path_wait_loop(ps, lambda: self.goal_cancel_ev.is_set() or not self.engaged or self._goal_hazard_blocked())
+        return self._run_path_wait_loop(ps, self._goal_wait_aborted)
 
     def _goal_thread_runner(self, gid: str, gen: int, x: float, y: float, yaw: float, has_yaw: bool, line_start, via_points, mid_goal: bool):
         st = self._run_goal_safe(lambda: self.execute_path_goal(float(x), float(y), yaw=float(yaw), has_yaw=bool(has_yaw), timeout_s=120.0, line_start=line_start, via_points=via_points, mid_goal=bool(mid_goal), goal_gen=gen))

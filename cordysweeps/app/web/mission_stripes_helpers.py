@@ -242,6 +242,17 @@ def handle_stripe_non_ok_impl(runner, rs: dict, ctx: dict, st: str, adv: int, zn
     return True
 
 
+def _stripe_post_recover_abort_msg(mgr, zname: str) -> str:
+    haz = _stripe_hazard_reason(mgr.latest_status)
+    return f"Stopped during {zname} ({haz})" if haz else f"Robot offline / disconnected during {zname}"
+
+
+def check_stripe_pre_hazard(runner, rs: dict, cur: dict, zname: str) -> bool:
+    if (haz := _stripe_hazard_reason(cur)):
+        return runner._abort(rs, "fault", f"Stopped during {zname} ({haz})", capture_snap=True)
+    return True
+
+
 def handle_stripe_rotate_fault_impl(runner, rs: dict, ctx: dict, zname: str) -> bool:
     if (haz := _stripe_hazard_reason(runner.mgr.latest_status)):
         return runner._abort(rs, "fault", f"Stopped during {zname} ({haz})", capture_snap=True)
@@ -250,7 +261,7 @@ def handle_stripe_rotate_fault_impl(runner, rs: dict, ctx: dict, zname: str) -> 
         ctx["rec_tries"] += 1
         return True
     rs["fault_snapshot"] = pre_snap
-    return runner._abort(rs, "fault", f"Robot offline / disconnected during {zname}")
+    return runner._abort(rs, "fault", _stripe_post_recover_abort_msg(runner.mgr, zname))
 
 
 def _stripe_hazard_reason(status: dict) -> str:
@@ -267,7 +278,7 @@ def handle_stripe_fault_impl(runner, rs: dict, ctx: dict, zname: str) -> bool:
         ctx["rec_tries"] += 1
         return True
     rs["fault_snapshot"] = pre_snap
-    return runner._abort(rs, "fault", f"Robot offline / disconnected during {zname}")
+    return runner._abort(rs, "fault", _stripe_post_recover_abort_msg(runner.mgr, zname))
 
 
 def run_furn_corner_impl(runner, rs: dict, wpt: dict, w_idx: int, zname: str) -> tuple:
@@ -275,7 +286,9 @@ def run_furn_corner_impl(runner, rs: dict, wpt: dict, w_idx: int, zname: str) ->
     if rc_st == "cancelled":
         return w_idx + 1, runner._abort(rs, "cancelled", f"Cancelled edging furniture in {zname}")
     if rc_st == "fault":
-        return w_idx + 1, runner._abort(rs, "fault", f"Fault during {zname} furniture {wpt['action']}", capture_snap=True)
+        haz = _stripe_hazard_reason(runner.mgr.latest_status)
+        msg = f"Fault during {zname} furniture {wpt['action']} ({haz})" if haz else f"Fault during {zname} furniture {wpt['action']}"
+        return w_idx + 1, runner._abort(rs, "fault", msg, capture_snap=True)
     return w_idx + 1, True
 
 

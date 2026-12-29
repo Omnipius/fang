@@ -14,7 +14,7 @@ from web.mission_phase_helpers import can_final_dock, next_drive_wp
 from web.mission_phases import _line_start_for_wp
 from web.mission_phases_helpers import scaled_wp_clr
 from web.mission_stripes_helpers import (
-    build_mission_run_record, classify_mission_fault_code, empty_replan_candidates, ensure_dock_engaged_impl,
+    build_mission_run_record, check_stripe_pre_hazard, classify_mission_fault_code, empty_replan_candidates, ensure_dock_engaged_impl,
     ensure_stripe_engaged_impl, finalize_remap_auto_save, finalize_remap_no_save,
     finalize_remap_save_impl, furn_drive_dist, handle_stripe_fault_impl,
     handle_stripe_non_ok_impl, handle_stripe_pause_impl, handle_stripe_rotate_fault_impl, is_brush_snag_retry, is_clean_stripe_done,
@@ -205,16 +205,22 @@ class MissionStripesMixin:
         st, ok = self._send_edge_goal_with_retry(rs, tw, fl_line, via, furn_drive_dist(tw, fl_line, c_pose), f"{zname} furniture", f"edging {zname} furniture", mid_goal=(not end_corner), chain_wps=fl[w_idx : t_idx + 1])
         return self._finish_furn_drive(rs, fl, t_idx, tw, st, ok, zname)
 
-    def _step_stripe_loop_iter(self, rs: dict, ctx: dict, stripes: list, zid: str, zname: str, z_idx: int, zone_poly):
-        if self.cancel_ev.is_set():
-            return None, self._abort(rs, "cancelled", f"Cancelled in {zname} ({rs['step_done']}/{rs['total_steps']})")
-        ok, did_rc, cur = self._check_recharge_and_resume(rs, self.mgr.get_live_state()["status"], stripes[ctx["idx"]], zname, "stripes", zname, "clean")
-        if not ok:
-            return None, False
+    def _stripe_iter_after_recharge(self, rs, ctx, stripes, zid, zname, z_idx, zone_poly, cur, did_rc):
         new_st = self._maybe_stripe_replan(rs, ctx, stripes, zid, zname, z_idx, zone_poly, cur)
         if ctx.get("abort_state"):
             return None, False
         return (new_st, True) if new_st is not None else (stripes, self._exec_stripe_step(rs, ctx, stripes, z_idx, zname, cur, did_rc))
+
+    def _step_stripe_loop_iter(self, rs: dict, ctx: dict, stripes: list, zid: str, zname: str, z_idx: int, zone_poly):
+        if self.cancel_ev.is_set():
+            return None, self._abort(rs, "cancelled", f"Cancelled in {zname} ({rs['step_done']}/{rs['total_steps']})")
+        cur = self.mgr.get_live_state()["status"]
+        if not check_stripe_pre_hazard(self, rs, cur, zname):
+            return None, False
+        ok, did_rc, cur = self._check_recharge_and_resume(rs, cur, stripes[ctx["idx"]], zname, "stripes", zname, "clean")
+        if not ok:
+            return None, False
+        return self._stripe_iter_after_recharge(rs, ctx, stripes, zid, zname, z_idx, zone_poly, cur, did_rc)
 
     def _run_zone_stripes_loop(self, rs: dict, ctx: dict, stripes: list, zid: str, zname: str, z_idx: int, zone_poly) -> bool:
         ok = True

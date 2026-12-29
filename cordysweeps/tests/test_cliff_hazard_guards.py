@@ -389,3 +389,67 @@ class CliffHazardGuardsTests(unittest.TestCase):
         self.assertIn("(cliff)", entry_abort_msg("fault", "Den", m_mgr))
         self.assertEqual(quick_wp_call_status(threading.Event(), {"success": False, "status": "fault"}), "fault")
         self.assertTrue(all("(cliff)" in m for m in aborted))
+
+    def test_path_send_abort_brush_sync_tier2_non_short_circuit_and_vext_undock(self):
+        from driver.driver_services import DriverServicesMixin
+        from driver.esp_transport import EspTransportMixin
+        import driver.path_follower as pf_mod
+        from web.mission_helpers_ops import _skip_mission_undock
+        from web.standby_helpers import undock_skip_or_err
+        pf = pf_mod.PathFollowerMixin()
+        pf.follow_path_client = None
+        pf.backend = SimpleNamespace(uses_nav2_controller=True, is_connected=lambda: True)
+        pf.wheel_drops, pf.cliff_active, pf.engaged, pf.auto_mode, pf.sock = False, False, True, True, object()
+        pf.goal_cancel_ev, pf.reached_ev, pf.bumper_ev = threading.Event(), threading.Event(), threading.Event()
+        pf.obstacle_ev, pf.snag_ev, pf.stalled_ev = threading.Event(), threading.Event(), threading.Event()
+        pf._goal_hazard_blocked = lambda: False
+        pf._goal_conn_ready = lambda: True
+        pf._clear_goal_events = lambda *_a: None
+        pf._prepare_or_abort_goal = lambda *_a: (None, [(1.0, 0.0)], False, None)
+        with patch.object(pf_mod, "GoalStatus", SimpleNamespace(STATUS_ABORTED=6, STATUS_CANCELED=5)):
+            self.assertFalse(pf._send_follow_path([(1.0, 0.0)], 0.0, False))
+            self.assertEqual(pf.execute_path_goal(1.0, 0.0), 6)
+        sent = []
+        ds = DriverServicesMixin()
+        for k, v in vars(_cliff_driver(cliff_active=False, bridge_caps={"side_brush": True}, side_brush_enabled=True)).items(): setattr(ds, k, v)
+        ds._vac_cmd_pct, ds._brush_cmd_rpm = (lambda: 65), (lambda: 1200)
+        ds._send_line = lambda c: (sent.append(c), c.startswith("#BRUSH"))[1]
+        r = SimpleNamespace(success=True, message="")
+        self.assertFalse(ds.srv_brush_on(None, r).success)
+        self.assertFalse(ds.brush_on)
+        dig_called = []
+        drv_t = _cliff_driver(cliff_active=False)
+        drv_t._handshake_cmd = lambda *_a, **_kw: "#PONG"
+        drv_t._send_geom_config = lambda: None
+        drv_t._verify_tier2_charger = lambda: False
+        drv_t._verify_tier2_digital = lambda: (dig_called.append(True), True)[1]
+        drv_t._assert_tier2_auto_on = lambda: None
+        EspTransportMixin._run_tier2_handshake(drv_t)
+        self.assertEqual((dig_called, drv_t._tier2_sensors_verified), ([True], False))
+        mgr_v = SimpleNamespace(latest_status={"ext_pwr": 0, "vext_v": 19.0}, get_live_state=lambda force=True: {"status": {"ext_pwr": 0, "vext_v": 19.0}})
+        with patch("web.standby_helpers._is_ros2_cmd_vel_backend", return_value=False), patch("web.standby_helpers.undock_backend_blocked_err", return_value=None):
+            self.assertFalse(_skip_mission_undock(mgr_v))
+            self.assertEqual(undock_skip_or_err(mgr_v), (False, ""))
+
+    def test_pre_recharge_hazards_quick_pause_and_fault_suffixes(self):
+        from web.mission_phases_helpers import corner_abort_msg, edge_retry_abort_msg, prepare_edge_step_impl, quick_edge_precheck_impl, quick_wp_call_status, resume_fault_msg, run_quick_edge_loop_body
+        from web.mission_stripes_helpers import check_stripe_pre_hazard, handle_stripe_fault_impl, run_furn_corner_impl
+        mgr = SimpleNamespace(latest_status={"wheel_drops": False, "cliff_active": True}, capture_snapshot=lambda: {}, get_live_state=lambda **_kw: {"status": {"engaged": True, "cliff_active": True}})
+        msgs = []
+        runner = SimpleNamespace(mgr=mgr, cancel_ev=threading.Event(), _abort=lambda _rs, st, msg, **_kw: (msgs.append(msg), False)[1], _check_recharge_and_resume=lambda *_a: self.fail("must not recharge on cliff"), _recover_disconnect=lambda *_a, **_kw: (mgr.latest_status.update({"wheel_drops": True}), False)[1], _run_corner_action_with_recovery=lambda *_a, **_kw: "fault")
+        self.assertEqual(quick_edge_precheck_impl(runner, {}, [{"x": 0, "y": 0}], "Den"), "fault")
+        self.assertFalse(prepare_edge_step_impl(runner, {}, [{"x": 0, "y": 0}], 0, "Den")[2])
+        self.assertFalse(check_stripe_pre_hazard(runner, {}, {"cliff_active": True}, "Den"))
+        self.assertEqual(quick_wp_call_status(threading.Event(), {"success": False, "message": "rpc err"}), "fault")
+        runner._quick_edge_precheck = lambda *_a: "ok"
+        runner._step_quick_edge_item = lambda *_a: ("paused", 1)
+        self.assertEqual(run_quick_edge_loop_body(runner, [{"x": 0}, {"x": 1}], "Den", None, True, True, {}), "paused")
+        self.assertIn("(cliff)", corner_abort_msg("fault", "Den", "rotate", mgr))
+        self.assertIn("(cliff)", resume_fault_msg("Den", mgr))
+        self.assertIn("(cliff)", edge_retry_abort_msg("Den edge", "fault", mgr))
+        self.assertFalse(run_furn_corner_impl(runner, {}, {"action": "rotate"}, 0, "Den")[1])
+        self.assertIn("(cliff)", msgs[-1])
+        mgr_r = SimpleNamespace(latest_status={"wheel_drops": False, "cliff_active": False}, capture_snapshot=lambda: {})
+        r2 = SimpleNamespace(mgr=mgr_r, _abort=lambda _rs, _st, msg, **_kw: (msgs.append(msg), False)[1], _recover_disconnect=lambda *_a, **_kw: (mgr_r.latest_status.update({"wheel_drops": True}), False)[1])
+        self.assertFalse(handle_stripe_fault_impl(r2, {"vacuum": True, "brush": True}, {"rec_tries": 0, "idx": 0}, "Hall"))
+        self.assertIn("(wheel_drop)", msgs[-1])

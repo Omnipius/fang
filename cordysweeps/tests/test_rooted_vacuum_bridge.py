@@ -470,3 +470,24 @@ class RootedVacuumBridgeTests(unittest.TestCase):
         sess.handle_line("#DOCK_BACK 300 25 20")
         ad.ext_pwr = 1
         self.assertEqual(sess.handle_line("#DOCK_STEER 0.1 24 80"), ["#E DOCKED"])
+
+    def test_undock_move_allowed_mid_motion_dock_stop_and_passive_cliff_flush(self):
+        ad = LoopbackSimAdapter(ext_pwr=1, fuel_pct=90.0)
+        sess = BridgeProtocolSession(ad)
+        self.assertEqual(sess.handle_line("#MOVE 340 120"), ["#ACK MOVE"])
+        self.assertNotIn("#E DOCKED", sess.tick_motion(0.05))
+        self.assertEqual(sess.handle_line("#MOVE -100 60"), ["#E DOCKED"])
+        self.assertEqual(sess.handle_line("#ROTATE 1.0 0.5"), ["#E DOCKED"])
+        ad.ext_pwr = 0
+        ad.vext_v = 0.0
+        sess.handle_line("#PATH 0 0.0 0.5,0.0 1.0,0.0")
+        self.assertTrue(sess._path_wps)
+        ad.ext_pwr = 1
+        ev = sess.tick_motion(0.05)
+        self.assertIn("#E DOCKED", ev)
+        self.assertEqual((sess._motion, sess._path_wps, sess._wheels_active), (None, [], False))
+        ad.sensors["cliff"] = True
+        sess.tick_motion(0.05)
+        sess.on_client_connected()
+        self.assertEqual(sess.handle_line("#PASSIVE ON"), ["#ACK PASSIVE_ON", "#E CLIFF front 0"])
+        self.assertEqual(sess.handle_line("#PASSIVE ON"), ["#ACK PASSIVE_ON"])

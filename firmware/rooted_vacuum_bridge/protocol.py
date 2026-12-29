@@ -168,11 +168,21 @@ class BridgeProtocolSession:
             events.append(f"#E BUMPER {bmask}")
         self._prev_bmask = bmask
 
+    def _is_undock_move(self) -> bool:
+        return isinstance(self._motion, dict) and self._motion.get("kind") == "move" and float(self._motion.get("target", 0.0)) > 0.0
+
+    def _stop_docked_motors(self, events: list) -> None:
+        if not self._active_motors: return
+        kinds = sorted(self._active_motors); self._stop_clean_motors()
+        events.extend(f"#E MOTOR_INTERLOCK {k}" for k in kinds)
+
+    def _motion_blocked_by_dock(self) -> bool:
+        return (self._wheels_active or self._motion is not None) and not self._is_undock_move()
+
     def _sync_dock_power_interlock(self, events: list) -> None:
-        if self._active_motors and not self._in_dock_back_mode() and self._docked_power_active():
-            kinds = sorted(self._active_motors)
-            self._stop_clean_motors()
-            events.extend(f"#E MOTOR_INTERLOCK {k}" for k in kinds)
+        if self._in_dock_back_mode() or not self._docked_power_active(): return
+        self._stop_docked_motors(events)
+        if self._motion_blocked_by_dock(): events.extend(self._finish_motion("#E DOCKED"))
 
     def _sync_hazards(self) -> list:
         sensors = self.adapter.read_sensors()
@@ -275,6 +285,7 @@ class BridgeProtocolSession:
 
     def _cmd_passive_on(self) -> list:
         self.passive_mode = True
+        if self._cliff_hold and not self._cliff_reported: self._cliff_reported = True; return ["#ACK PASSIVE_ON", "#E CLIFF front 0"]
         return ["#ACK PASSIVE_ON"]
 
     def _cmd_passive_off(self) -> list:
@@ -369,19 +380,18 @@ class BridgeProtocolSession:
         self.adapter.set_wheel_velocity(lin, ang)
         return []
 
+    def _move_cmd_blocked(self, kind: str, dist: float) -> list:
+        if (haz := self._hazard_active()): return [haz]
+        if self._docked_power_active() and not (kind == "move" and dist > 0.0): return self._finish_motion("#E DOCKED")
+        return []
+
     def _start_move_cmd(self, kind: str, dist: float, speed: float, mode: int, extra: dict = None) -> list:
-        haz = self._hazard_active()
-        if haz:
-            return [haz]
-        if self._docked_power_active():
-            return self._finish_motion("#E DOCKED")
+        if (blk := self._move_cmd_blocked(kind, dist)): return blk
         ox, oy, oth, _vx, _vth = self.adapter.read_odometry()
         self.mode = mode
         motion = {"kind": kind, "x0": ox, "y0": oy, "th0": oth, "target": dist, "speed": speed}
-        if extra:
-            motion.update(extra)
-        self._motion = motion
-        return [f"#ACK {kind.upper()}"]
+        if extra: motion.update(extra)
+        self._motion = motion; return [f"#ACK {kind.upper()}"]
 
     def _cmd_move(self, arg: str) -> list:
         parts = arg.split()
@@ -450,11 +460,8 @@ class BridgeProtocolSession:
         self.adapter.set_wheel_velocity(-spd, dyaw); return []
 
     def _finish_motion(self, event: str) -> list:
-        self._motion = None
-        self._wheels_active = False
-        self.mode = 0
-        self.adapter.set_wheel_velocity(0.0, 0.0)
-        return [event]
+        self._motion = None; self._path_wps = []; self._wheels_active = False
+        self.mode = 0; self.adapter.set_wheel_velocity(0.0, 0.0); return [event]
 
     def _dispatch_active_motion(self, odom: tuple) -> list:
         kind = self._motion["kind"]

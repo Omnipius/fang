@@ -16,11 +16,11 @@ from web.mission_phase_helpers import (
 from web.mission_phases_helpers import (
     adjust_reverse_wp, build_edge_replan_ctx, build_edge_retry_ctx, cancel_or_ok,
     corner_action_req, corner_abort_msg, corner_recovery_status, drive_edge_indices,
-    edge_fault_reason, edge_replan_base_ok, edge_retry_status_needed, edge_timeout_s,
+    edge_fault_reason, edge_replan_base_ok, edge_retry_abort_msg, edge_retry_status_needed, edge_timeout_s,
     end_segment_record, ensure_edge_engaged_impl, enter_first_candidate, entry_abort_msg, fallback_anchor,
     handle_quick_loop_result, is_edge_drive_skip, maybe_set_replan_sig, non_fault_outcome,
-    plain_edge_indices, pre_zone_hazard_reason, pre_zone_replan_apply, prev_wp_allows_replan,
-    quick_wp_call_status, record_local_edge_patch, restore_clean_profile, reverse_payload, ring_entry_terminal,
+    plain_edge_indices, pre_zone_hazard_reason, pre_zone_replan_apply, prepare_edge_step_impl, prev_wp_allows_replan,
+    quick_edge_precheck_impl, quick_wp_call_status, record_local_edge_patch, restore_clean_profile, resume_fault_msg, reverse_payload, ring_entry_terminal,
     run_quick_edge_loop_body, run_quick_loops_iter, scaled_wp_clr, set_wp_index_msg, spliced_tail_ok,
     stamp_env_ver, stripe_entry_cands, zone_needs_replan_msg,
 )
@@ -51,9 +51,7 @@ class MissionPhasesMixin:
         return self._waypoint_blocked_by_live_env(w, clearance_m=scaled_wp_clr(self, -0.018, 0.07, 0.15))
 
     def _quick_edge_precheck(self, rs, fl: list, zname: str):
-        if rs is None: return "ok"
-        ok, _, _ = self._check_recharge_and_resume(rs, self.mgr.get_live_state()["status"], fl[0] if fl else None, zname, "stripes", zname, "edge")
-        return "ok" if ok else (rs.get("final_state") or "cancelled")
+        return quick_edge_precheck_impl(self, rs, fl, zname)
 
     def _step_quick_edge_item(self, fl: list, wi: int, zname: str, tracker, vacuum: bool, brush: bool) -> tuple:
         if fl[wi].get("action") in ("rotate", "reverse"):
@@ -105,7 +103,7 @@ class MissionPhasesMixin:
         res_st = self._resume_to_waypoint(wp["x"], wp["y"], wp["yaw"], zname, rs["tracker"], rs["vacuum"], rs["brush"], restore_profile=restore_profile)
         if res_st == "ok":
             return True
-        msg = f"Cancelled resuming {zname}" if res_st == "cancelled" else f"Robot offline / disconnected resuming {zname}"
+        msg = f"Cancelled resuming {zname}" if res_st == "cancelled" else resume_fault_msg(zname, self.mgr)
         return self._abort(rs, res_st, msg, capture_snap=(res_st == "fault"))
 
     def _check_recharge_and_resume(self, rs: dict, cur: dict, wp: dict, zname: str, seg_kind: str, seg_label: str, restore_profile: str):
@@ -239,7 +237,7 @@ class MissionPhasesMixin:
         self.mgr.send_nav_goal(target_wp["x"], target_wp["y"], target_wp["yaw"], has_yaw=False, line_start=None, via_points=None, mid_goal=mid_goal)
         st = self._wait_nav_done(timeout_s=timeout_s, tracker=rs["tracker"], allow_eco=True, vacuum=rs["vacuum"], brush=rs["brush"], goal_xy=(target_wp["x"], target_wp["y"]), early_clean_ok=True, goal_yaw=target_wp.get("yaw"), is_corner=(not mid_goal))
         if st == "paused": return (st, True) if self.resume_from_pause(rs, profile="edge") else ("cancelled", self._abort(rs, "cancelled", f"Cancelled during {label}"))
-        return (st, self._abort(rs, st, f"Stopped during {label} ({st})", capture_snap=(st == "fault"))) if ring_entry_terminal(st) else (st, True)
+        return (st, self._abort(rs, st, edge_retry_abort_msg(label, st, self.mgr), capture_snap=(st == "fault"))) if ring_entry_terminal(st) else (st, True)
 
     def _retry_edge_fault(self, rs: dict, e_try: int, label: str, context: str) -> bool:
         if e_try == 0 and self._recover_disconnect(context, rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="edge"):
@@ -399,7 +397,7 @@ class MissionPhasesMixin:
     def _step_edge_corner_wp(self, rs: dict, act: str, ewp: dict, ei: int, ring_len: int, zname: str):
         rc_st = self._run_corner_action_with_recovery(rs, act, ewp, f"Edge {ei}/{ring_len - 1}", zname, profile="edge")
         if ring_entry_terminal(rc_st):
-            return rc_st, ei + 1, None, self._abort(rs, rc_st, corner_abort_msg(rc_st, zname, act), capture_snap=(rc_st == "fault"))
+            return rc_st, ei + 1, None, self._abort(rs, rc_st, corner_abort_msg(rc_st, zname, act, self.mgr), capture_snap=(rc_st == "fault"))
         return "next", ei + 1, None, True
 
     def _step_edge_waypoint(self, rs: dict, ring: list, ei: int, cur: dict, did_rc: bool, c_pose, zname: str):
@@ -420,12 +418,7 @@ class MissionPhasesMixin:
         return ensure_edge_engaged_impl(self, rs, cur, zname)
 
     def _prepare_edge_step(self, rs: dict, ring: list, ei: int, zname: str):
-        cur = self.mgr.get_live_state()["status"]
-        ok, did_rc, cur = self._check_recharge_and_resume(rs, cur, ring[ei], zname, "edge", zname, "edge")
-        if not ok:
-            return None, False, False
-        cur, ok = self._ensure_edge_engaged(rs, cur, zname)
-        return cur, did_rc, ok
+        return prepare_edge_step_impl(self, rs, ring, ei, zname)
 
     def _refresh_after_edge_replan(self, rs: dict, zname: str, c_pose):
         cur, ok = self._ensure_edge_engaged(rs, self.mgr.get_live_state(force=True)["status"], zname)

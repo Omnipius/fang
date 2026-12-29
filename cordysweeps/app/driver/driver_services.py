@@ -387,20 +387,21 @@ class DriverServicesMixin:
 
     def _side_brush_sync_enabled(self) -> bool:
         return bool(getattr(self, "side_brush_enabled", False) and (getattr(self, "bridge_caps", None) or {}).get("side_brush"))
-    def _maybe_sync_side_brush(self, turn_on: bool):
-        if not self._side_brush_sync_enabled(): return
+    def _maybe_sync_side_brush(self, turn_on: bool) -> bool:
+        if not self._side_brush_sync_enabled(): return True
         ok = bool(self._send_line("#SIDE_BRUSH 100" if turn_on else "#SIDE_BRUSH 0"))
-        self.side_brush_on = bool(turn_on and ok)
-
+        self.side_brush_on = bool(turn_on and ok); return ok
+    def _send_brush_on_cmds(self, rpm: int) -> bool:
+        if not self._send_line(f"#BRUSH {rpm}"): return False
+        self.brush_on = True
+        if not self._maybe_sync_side_brush(True): self.brush_on = False; return False
+        return True
     def srv_brush_on(self, req, res):
-        if maybe_backend_trigger(self, "brush_on", res):
-            return res
+        if maybe_backend_trigger(self, "brush_on", res): return res
         if (err := clean_motor_ready_err(self)): res.success, res.message = False, err; return res
         rpm = self._brush_cmd_rpm()
-        if not self._send_line(f"#BRUSH {rpm}"): res.success, res.message = False, (self.last_error or "Robot disconnected"); return res
-        self.brush_on = True; self._maybe_sync_side_brush(True)
-        res.success, res.message = True, f"Brush ON ({rpm} RPM)"
-        return res
+        if not self._send_brush_on_cmds(rpm): res.success, res.message = False, (self.last_error or "Robot disconnected"); return res
+        res.success, res.message = True, f"Brush ON ({rpm} RPM)"; return res
 
     def srv_brush_off(self, req, res):
         if maybe_backend_trigger(self, "brush_off", res):

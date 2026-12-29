@@ -230,7 +230,8 @@ def backend_state_caps(mgr=None) -> dict:
 
 def undock_skip_or_err(mgr) -> tuple:
     from driver.robot_backend_ros2 import ros2_undock_service_configured
-    if mgr.latest_status.get("ext_pwr", 0) != 1:
+    from web.brush_guard import _ext_power_active
+    if not _ext_power_active(mgr.latest_status):
         return True, ""
     if _is_ros2_cmd_vel_backend(mgr) and not ros2_undock_service_configured():
         return True, ""

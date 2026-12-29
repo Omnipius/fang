@@ -355,8 +355,9 @@ def _should_poll_tcp(runner, os_mod) -> bool:
 
 def _skip_mission_undock(mgr) -> bool:
     from driver.robot_backend_ros2 import ros2_undock_service_configured
+    from web.brush_guard import _ext_power_active
     from web.standby_helpers import _is_ros2_cmd_vel_backend
-    if mgr.get_live_state(force=True)["status"].get("ext_pwr", 0) != 1:
+    if not _ext_power_active(mgr.get_live_state(force=True)["status"]):
         return True
     return _is_ros2_cmd_vel_backend(mgr) and not ros2_undock_service_configured()
 

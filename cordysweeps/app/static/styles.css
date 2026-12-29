@@ -208,6 +208,7 @@ input[type=text]{background:var(--panel-alt);border:1px solid var(--border);colo
 .sub{font-size:11px;color:var(--muted);margin-top:4px}
 .modal-dlg{background:var(--panel);color:var(--text);border:1px solid var(--accent);border-radius:12px;padding:14px;width:min(640px,94vw);max-height:90vh;overflow:auto;font-size:12px}
 dialog.modal-dlg:not([open]):not([data-fallback-open="1"]){display:none}
+dialog.modal-dlg[data-fallback-open="1"]{position:fixed;inset:50% auto auto 50%;transform:translate(-50%,-50%);z-index:1100;margin:0;box-shadow:0 20px 60px rgba(0,0,0,0.6)}
 .modal-dlg::backdrop{background:rgba(0,0,0,0.6)}
 .small-dlg{width:min(380px,92vw)}
 .dlg-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px}

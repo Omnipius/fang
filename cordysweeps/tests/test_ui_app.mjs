@@ -5264,5 +5264,30 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   const ccBtn = apCtx.getEl('btn_calib_close');
   ccBtn.parentElement = dlg;
   assert.equal(apCtx.sandbox.isElHidden(ccBtn), false);
+  // showCalibDialog focuses btn_calib_close in fallback mode; hideCalibDialog clears data-fallback-open even if close() exists
+  let focused = false;
+  const removedAttrs = [];
+  dlg.showModal = undefined;
+  dlg.close = () => {};
+  dlg.removeAttribute = (k) => { removedAttrs.push(k); };
+  ccBtn.focus = () => { focused = true; };
+  apCtx.sandbox.showCalibDialog(dlg);
+  assert.equal(focused, true);
+  apCtx.sandbox.hideCalibDialog(dlg);
+  assert.deepEqual(removedAttrs, ['data-fallback-open']);
+  assert.equal(dlg.style.display, 'none');
+  const stylesCss = fs.readFileSync(path.join(path.dirname(appJsPath), 'styles.css'), 'utf8');
+  assert.match(stylesCss, /dialog\.modal-dlg\[data-fallback-open="1"\]\{position:fixed/);
+  // renderCalibData keeps preserved status when auto_cal_active === true and preserveStatus: true
+  apCtx.getEl('calib_status').innerText = 'Saved message';
+  apCtx.sandbox.renderCalibData({ active: false, auto_cal_active: true, auto_cal: { active: true, message: 'Running' }, draft: {}, saved: {}, preview: {} }, { preserveStatus: true });
+  assert.equal(apCtx.getEl('calib_status').innerText, 'Saved message');
+  // finishAutoCalStatus clears activeCalibFlag alongside autoCalActive
+  vm.runInContext(`autoCalActive = true; activeCalibFlag = true;`, apCtx.sandbox);
+  apCtx.sandbox.finishAutoCalStatus({ active: false, message: 'Done' });
+  assert.equal(vm.runInContext('activeCalibFlag', apCtx.sandbox), false);
+  // Divider and zone delete buttons use multiplication sign (WCAG 2.5.3)
+  assert.equal(tzRowOn.children[3].textContent, '\u00d7');
+  assert.equal(fdCtx.sandbox.makeDividerRow({ id: 'd1', name: 'Hall', points: [[0, 0], [1, 0]] }, 0).children[1].textContent, '\u00d7');
   }
 });

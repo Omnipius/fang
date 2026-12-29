@@ -432,7 +432,8 @@ class EspTransportMixin:
         raise_if_uart_aborted(self)
         for cmd, wt in (("TestMode On", 3.0), ("SetLDSRotation On", 2.5), ("SetMotor LWheelEnable RWheelEnable", 2.5)): self._handshake_cmd(cmd, wait_s=wt)
         time.sleep(3.0); self._send_geom_config()
-        self._tier2_sensors_verified = bool(self._verify_tier2_charger() and self._verify_tier2_digital()); self._assert_tier2_auto_on()
+        chg_ok, dig_ok = self._verify_tier2_charger(), self._verify_tier2_digital()
+        self._tier2_sensors_verified = bool(chg_ok and dig_ok); self._assert_tier2_auto_on()
     def _assert_tier2_auto_on(self):
         from driver.dock_controller_helpers import raise_if_uart_aborted; raise_if_uart_aborted(self)
         if "AUTO_ON" not in (ack := self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")): raise RuntimeError(f"Failed to re-enter #AUTO ON: {ack!r}")
