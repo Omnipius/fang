@@ -159,12 +159,15 @@ def validate_battery_profile(raw) -> str:
     return s
 
 
-def battery_profile_for_robot(rec: dict, is_ros2: bool = False) -> str:
+def _ros2_env_battery_profile(environ=None) -> str:
+    env = os.environ if environ is None else environ
+    return str(env.get("NEATO_ROS2_BATT_PROFILE") or "").strip().lower() or "raw"
+
+
+def battery_profile_for_robot(rec: dict, is_ros2: bool = False, environ=None) -> str:
     """Resolve effective battery calibration profile name for a robot record."""
-    if (prof := _clean_lower(rec, "battery_profile")):
-        return prof
-    if is_ros2:
-        return os.environ.get("NEATO_ROS2_BATT_PROFILE", "").strip().lower() or "raw"
+    if (prof := _clean_lower(rec, "battery_profile")): return prof
+    if is_ros2: return _ros2_env_battery_profile(environ)
     return "raw" if _clean_lower(rec, "model") in ("generic_round", "generic_rect") else ""
 
 
@@ -174,7 +177,7 @@ def effective_battery_profile(rec: dict, environ=None) -> str:
     if not isinstance(rec, dict):
         return ""
     bk = normalize_robot_backend(rec.get("robot_backend"), rec.get("model", ""), environ=environ)
-    return battery_profile_for_robot(rec, is_ros2=(bk == "ros2_cmd_vel"))
+    return battery_profile_for_robot(rec, is_ros2=(bk == "ros2_cmd_vel"), environ=environ)
 
 
 def battery_profile_changed(existing: dict, body: dict) -> bool:

@@ -416,8 +416,9 @@ class DockControllerMixin:
     def _in_dock_staging(self, pre_m) -> bool:
         return in_staging_box_ok(self, pre_m, wrap_angle)
 
-    def _staging_stop_now(self, st) -> bool:
-        return st == GoalStatus.STATUS_SUCCEEDED or not self.engaged or dock_hazard_active(self) or self.goal_cancel_ev.is_set()
+    def _staging_stop_now(self, st, pre_stop_seq=None) -> bool:
+        from driver.follow_path_helpers import dock_seq_aborted
+        return st in (GoalStatus.STATUS_SUCCEEDED, GoalStatus.STATUS_CANCELED) or dock_seq_aborted(self, pre_stop_seq)
 
     def _navigate_to_dock_staging(self, pre_stop_seq=None):
         offsets, st, no_progress, i, done = ((0.0, 0.0), (0.10, 0.05), (0.17, 0.0), (0.07, -0.05)), GoalStatus.STATUS_ABORTED, 0, 0, False
@@ -425,8 +426,7 @@ class DockControllerMixin:
             sx, sy = dock_staging_xy(self, offsets, i)
             d_before = math.hypot(self.amcl_pose[0] - sx, self.amcl_pose[1] - sy)
             st = self.execute_path_goal(sx, sy, yaw=self.dock_staging_yaw, has_yaw=True, timeout_s=max(150.0, min(420.0, d_before * 20.0 + 90.0)), allow_goal_nudge=True, pre_stop_seq=pre_stop_seq)
-            st, no_progress, done = staging_step_eval(self, sx, sy, i, d_before, st, no_progress, self._staging_stop_now)
-            i += 1
+            st, no_progress, done = staging_step_eval(self, sx, sy, i, d_before, st, no_progress, lambda s: self._staging_stop_now(s, pre_stop_seq)); i += 1
         return st
 
     def _recover_dock_staging_failure(self, no_progress: int):
@@ -443,43 +443,41 @@ class DockControllerMixin:
     def _pre_restage_pull_fwd(self) -> bool:
         return self._fresh_rear_tight_pull("Pre-restage")
 
+    def _dock_step_aborted(self, pre_stop_seq=None) -> bool:
+        from driver.follow_path_helpers import seq_cancelled
+        return bool(self._dock_aborted() or seq_cancelled(self, pre_stop_seq))
+
+    def _exec_restage_goal(self, pre_stop_seq=None) -> bool:
+        st = self.execute_path_goal(self.dock_staging_x, self.dock_staging_y, yaw=self.dock_staging_yaw, has_yaw=True, timeout_s=60.0, allow_goal_nudge=True, pre_stop_seq=pre_stop_seq)
+        if st != GoalStatus.STATUS_SUCCEEDED: self.get_logger().warning(f"Dock re-staging returned status={st}: {self.last_error}"); return False
+        return not self._dock_step_aborted(pre_stop_seq)
+
     def _maybe_restage_after_drift(self, pre_stop_seq=None) -> bool:
         self._stationary_pose_fix("post_stage", wait_timeout=4.5)
-        if not in_staging_pose_err(self, wrap_angle):
-            return True
+        if self._dock_step_aborted(pre_stop_seq): return False
+        if not in_staging_pose_err(self, wrap_angle): return True
         self.get_logger().warning(f"Post-staging Chamfer drift detected (amcl={[round(v, 2) for v in self.amcl_pose]}); re-staging")
-        if not self._pre_restage_pull_fwd():
-            self.get_logger().warning("Dock re-staging aborted: pre-restage forward clearance/scan unavailable")
-            return False
-        st = self.execute_path_goal(self.dock_staging_x, self.dock_staging_y, yaw=self.dock_staging_yaw, has_yaw=True, timeout_s=60.0, allow_goal_nudge=True, pre_stop_seq=pre_stop_seq)
-        if st != GoalStatus.STATUS_SUCCEEDED:
-            self.get_logger().warning(f"Dock re-staging returned status={st}: {self.last_error}")
-            return False
-        return not self._dock_aborted()
+        if not self._pre_restage_pull_fwd(): self.get_logger().warning("Dock re-staging aborted: pre-restage forward clearance/scan unavailable"); return False
+        return self._exec_restage_goal(pre_stop_seq)
 
     def _ensure_in_staging(self, pre_stop_seq=None):
-        if self._in_dock_staging(self._measure_dock_walls(self._wait_fresh_scan(timeout=3.0))):
-            return None
+        from driver.follow_path_helpers import dock_seq_aborted
+        if self._in_dock_staging(self._measure_dock_walls(self._wait_fresh_scan(timeout=3.0))): return None
         st = self._navigate_to_dock_staging(pre_stop_seq=pre_stop_seq)
-        if st != GoalStatus.STATUS_SUCCEEDED or not self.engaged or self.goal_cancel_ev.is_set():
-            return f"Failed to reach dock staging pose (status={st}): {self.last_error}"
-        return None
+        return f"Failed to reach dock staging pose (status={st}): {self.last_error}" if (st != GoalStatus.STATUS_SUCCEEDED or dock_seq_aborted(self, pre_stop_seq)) else None
+
+    def _dock_stage_and_restage_err(self, pre_stop_seq=None) -> str:
+        from driver.follow_path_helpers import seq_cancelled
+        if (err := self._ensure_in_staging(pre_stop_seq=pre_stop_seq)) is not None: return err
+        if not self._maybe_restage_after_drift(pre_stop_seq=pre_stop_seq): return f"Dock re-staging failed after drift: {self.last_error}"
+        return "Cancelled by stop" if seq_cancelled(self, pre_stop_seq) else ""
 
     def _run_dock_sequence(self, pre_stop_seq=None) -> tuple:
-        self._send_line("#VAC 0")
-        self._send_line("#BRUSH 0")
-        self._send_line("#SIDE_BRUSH 0")
+        self._send_line("#VAC 0"); self._send_line("#BRUSH 0"); self._send_line("#SIDE_BRUSH 0")
         self.vacuum_on = self.brush_on = self.side_brush_on = False
-        if self.ext_pwr == 1 or self.vext_v >= 10.0:
-            self.dock_result = "DOCKED"
-            return True, f"Already docked (ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V)"
-        err = self._ensure_in_staging(pre_stop_seq=pre_stop_seq)
-        if err is not None:
-            return False, err
-        if not self._maybe_restage_after_drift(pre_stop_seq=pre_stop_seq):
-            return False, f"Dock re-staging failed after drift: {self.last_error}"
-        self.busy_maneuver = "dock_backup"
-        docked, attempts_used = self._lidar_dock_servo()
+        if self.ext_pwr == 1 or self.vext_v >= 10.0: self.dock_result = "DOCKED"; return True, f"Already docked (ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V)"
+        if (err := self._dock_stage_and_restage_err(pre_stop_seq)): return False, err
+        self.busy_maneuver = "dock_backup"; docked, attempts_used = self._lidar_dock_servo()
         return docked, f"Dock contact ext_pwr={self.ext_pwr} vext={self.vext_v:.2f}V ({self.dock_result}), attempts={attempts_used}, amcl={self.amcl_pose}, odom=({self.odom_x:.2f},{self.odom_y:.2f})"
 
     def _run_dock_locked(self, res, pre_seq: int):

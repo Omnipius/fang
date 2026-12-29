@@ -1456,8 +1456,9 @@ function resetFloorUiState() {
 function trimOrFallbackFloor(val, fallback) {
   return (typeof val === 'string' && val.trim()) ? val.trim() : fallback;
 }
-function clearFloorPollLoadErr() {
+function clearFloorPollLoadErr(includeFloorList = true) {
   if (!pollLoadError || pollLoadError.startsWith('Status poll error:')) return;
+  if (!includeFloorList && pollLoadError.startsWith('Floor list refresh failed:')) return;
   pollLoadError = '';
   syncApiBanner();
 }
@@ -1469,8 +1470,8 @@ async function applyActivatedFloor(floorId, res) {
   if (!(await loadMeta()) || !(await refreshZones())) return;
   lastActiveFloor = activeFloorId;
   floorReloadDirty = false;
-  clearFloorPollLoadErr();
-  restoreFootAfterRecovery((t) => isFloorAssetErrTxt(t) || t.startsWith('Floor list refresh failed:'));
+  clearFloorPollLoadErr(floorsLoaded);
+  restoreFootAfterRecovery((t) => isFloorAssetErrTxt(t) || (floorsLoaded && t.startsWith('Floor list refresh failed:')));
   syncFloorSelectVal();
   syncButtonStates();
   refreshMapImgAt(buildMapUrl('t=' + Date.now()));
@@ -1513,32 +1514,29 @@ async function switchFloor(floorId) {
 function floorPromptInvalid(name, myEp) {
   return !name || !name.trim() || floorSwitchInFlight || floorReloadDirty || robotActionsBusy || floorChangedAbort(myEp);
 }
-function activeRobotId() {
-  return robotsData.active_robot || '';
-}
-async function refreshFloorsAfterCrud(myEp, myRobotId) {
-  if (myRobotId && myRobotId !== activeRobotId()) return;
-  if (myEp !== pollEpoch && floorReloadDirty) { floorsLoaded = false; return; }
-  await loadFloors({ quiet: myEp !== pollEpoch });
+async function refreshFloorsAfterCrud(myEp) {
+  const quiet = myEp !== pollEpoch;
+  if (quiet && floorReloadDirty) { floorsLoaded = false; return; }
+  if (!(await loadFloors({ quiet })) && quiet) floorsLoaded = false;
 }
 async function createFloor() {
   closeMenus();
-  const myEp = pollEpoch, myRobotId = activeRobotId();
+  const myEp = pollEpoch;
   if (floorSwitchInFlight || floorReloadDirty || robotActionsBusy) return;
   const name = await showUiDialog('Add Floor', 'Name for the new floor:', { mode: 'prompt', value: 'Upstairs' });
   if (floorPromptInvalid(name, myEp)) return;
   const res = await callApi('api/floors', { name: name.trim() }, 'POST', { epoch: myEp });
-  if (res && res.success !== false) await refreshFloorsAfterCrud(myEp, myRobotId);
+  if (res && res.success !== false) await refreshFloorsAfterCrud(myEp);
 }
 async function renameFloor() {
   const sel = document.getElementById('floor_select'), fid = sel?.value;
   if (!fid || floorSwitchInFlight || floorReloadDirty || robotActionsBusy) return;
   closeMenus();
-  const myEp = pollEpoch, myRobotId = activeRobotId(), curName = sel.options?.[sel.selectedIndex]?.textContent || fid;
+  const myEp = pollEpoch, curName = sel.options?.[sel.selectedIndex]?.textContent || fid;
   const name = await showUiDialog('Rename Floor', 'New floor name:', { mode: 'prompt', value: curName });
   if (floorPromptInvalid(name, myEp)) return;
   const res = await callApi(`api/floors/${encodeURIComponent(fid)}`, { name: name.trim() }, 'PATCH', { epoch: myEp });
-  if (res && res.success !== false) await refreshFloorsAfterCrud(myEp, myRobotId);
+  if (res && res.success !== false) await refreshFloorsAfterCrud(myEp);
 }
 async function pickInactiveFloorToDelete(inactive) {
   if (inactive.length === 1) return inactive[0].id;
@@ -1556,9 +1554,9 @@ async function runLockedDelete(fn) {
   syncButtonStates();
   try { await fn(); } finally { deleteOpInFlight = false; syncButtonStates(); }
 }
-async function execDeleteFloorReq(fid, myEp, myRobotId = robotsData.active_robot || '') {
+async function execDeleteFloorReq(fid, myEp) {
   const res = await callApi(`api/floors/${encodeURIComponent(fid)}`, null, 'DELETE', { epoch: myEp });
-  if (res && res.success !== false) await refreshFloorsAfterCrud(myEp, myRobotId);
+  if (res && res.success !== false) await refreshFloorsAfterCrud(myEp);
 }
 async function confirmAndDeleteFloor(fid, inactive, myEp) {
   const target = inactive.find((fl) => fl.id === fid) || { id: fid, name: fid };
@@ -4379,7 +4377,8 @@ function isSameCalibRobot(myRobotId) {
   return !myRobotId || myRobotId === (robotsData.active_robot || '');
 }
 function notifyCalibSaveResult(res, okMsg, myEp, mySeq, reloadRobots, ok, editSnap, myPollEp, sameBot = true) {
-  if (sameBot && isCalibModalFresh(myEp, mySeq)) { finalizeCalibSaveView(res, okMsg, reloadRobots, ok, editSnap); return; }
+  if (!sameBot) return;
+  if (isCalibModalFresh(myEp, mySeq)) { finalizeCalibSaveView(res, okMsg, reloadRobots, ok, editSnap); return; }
   if (myPollEp === pollEpoch) showToast(calibSaveToastMsg(okMsg, reloadRobots, ok));
 }
 function shouldReloadRobotsAfterCalib(reloadRobots, myRobotId, myPollEp) {
@@ -4388,20 +4387,21 @@ function shouldReloadRobotsAfterCalib(reloadRobots, myRobotId, myPollEp) {
 }
 async function applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots, editSnap = null, myPollEp = pollEpoch, myRobotId = '') {
   clearCalibRobotTuningIfReload(reloadRobots, myRobotId, myPollEp);
-  const sameBot = isSameCalibRobot(myRobotId);
   const doReload = shouldReloadRobotsAfterCalib(reloadRobots, myRobotId, myPollEp);
   const ok = doReload ? await loadRobots() : true;
-  if (doReload && ok) syncActiveRobotBackendNow();
+  const sameBot = isSameCalibRobot(myRobotId);
+  if (doReload && ok && sameBot) syncActiveRobotBackendNow();
   notifyCalibSaveResult(res, okMsg, myEp, mySeq, doReload, ok, editSnap, myPollEp, sameBot);
   if (sameBot) refreshMetaWithNotice(myPollEp);
 }
-function reportCalibSaveFail(res, failMsg, myEp, mySeq, myPollEp = pollEpoch) {
+function reportCalibSaveFail(res, failMsg, myEp, mySeq, myPollEp = pollEpoch, myRobotId = '') {
+  if (!isSameCalibRobot(myRobotId)) return;
   const errMsg = res?.message || res?.error || failMsg;
   if (isCalibModalFresh(myEp, mySeq)) { calibPreserveErr = true; setCalibStatusText(errMsg, true); }
   else if (myPollEp === pollEpoch) showToast(errMsg);
 }
 async function finishCalibSaveRes(res, okMsg, failMsg, myEp, mySeq, reloadRobots, editSnap = null, myPollEp = pollEpoch, myRobotId = '') {
-  if (!res || res.success === false) { reportCalibSaveFail(res, failMsg, myEp, mySeq, myPollEp); return; }
+  if (!res || res.success === false) { reportCalibSaveFail(res, failMsg, myEp, mySeq, myPollEp, myRobotId); return; }
   if (myPollEp === pollEpoch && isSameCalibRobot(myRobotId)) clearPlanOverlays();
   await applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots, editSnap, myPollEp, myRobotId);
 }
@@ -4596,7 +4596,9 @@ async function reloadRobotSwitchAssets() {
 function handleSwitchAssetsFail(assets) {
   floorReloadDirty = true;
   const msg = assets.toastMsg || 'Robot switched, but failed to reload map/zones.';
-  pollLoadError = assets.primaryErr || msg;
+  const pollMsg = assets.primaryErr || msg;
+  pollLoadError = pollMsg;
+  setFoot(pollMsg);
   syncApiBanner();
   syncButtonStates();
   showToast(msg);

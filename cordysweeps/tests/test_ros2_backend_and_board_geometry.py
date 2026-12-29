@@ -330,6 +330,7 @@ class TestRos2BackendAndBoardGeometry(unittest.TestCase):
             "_stop_cancel_seq": 0, "_goal_gen": 0, "_goal_conn_ready": lambda self: True,
             "_notify_motion": lambda self: None, "cancel_active_goal": lambda self: self.goal_cancel_ev.set(),
             "_clear_goal_events": lambda self, evs: [e.clear() for e in evs],
+            "_start_goal_reject_msg": lambda self: "",
             "_cancel_prev_goal_if_alive": lambda self: None,
             "_finish_goal_handle": lambda self, gh, st: setattr(gh, "status", st),
             "reached_ev": threading.Event(), "bumper_ev": threading.Event(),
@@ -386,6 +387,7 @@ class TestRos2BackendAndBoardGeometry(unittest.TestCase):
             "_ensure_in_staging": DockControllerMixin._ensure_in_staging, "_run_dock_sequence": DockControllerMixin._run_dock_sequence,
         })()
         dk._ensure_in_staging = dk._ensure_in_staging.__get__(dk)
+        dk._dock_stage_and_restage_err = DockControllerMixin._dock_stage_and_restage_err.__get__(dk)
         dk._run_dock_sequence = dk._run_dock_sequence.__get__(dk)
         res = type("R", (), {"success": False, "message": ""})()
         DockControllerMixin._run_dock_locked(dk, res, 7); self.assertEqual(seen_seq, [7])
@@ -399,6 +401,45 @@ class TestRos2BackendAndBoardGeometry(unittest.TestCase):
         with patch("robot_profiles_helpers.sync_mqtt_robot_name"), patch("web.routes_robots._forward_suction_preset"):
             _sync_active_mgr_fields(mgr, None, {"id": "r1", "host": "h", "port": 9100, "robot_backend": "esp32_bridge", "battery_profile": "neato_d3_liion_degraded"})
         self.assertEqual((mgr.battery_profile, mgr.last_known_fuel_pct), ("neato_d3_liion_degraded", None))
+
+    def test_busy_maneuver_guards_staging_cancel_error_preserve_and_battery_env(self):
+        import threading
+        from action_msgs.msg import GoalStatus
+        from battery_cal import effective_battery_profile
+        from driver.dock_controller import DockControllerMixin
+        from driver.follow_path_helpers import check_and_clear_goal_cancel
+        from driver.path_follower import PathFollowerMixin
+        notified, finished = [], []
+        ev = threading.Event()
+        d = type("D", (), {
+            "busy_maneuver": "dock_nav", "engaged": True, "wheel_drops": False, "cliff_active": False,
+            "ext_pwr": 0, "vext_v": 0.0, "last_error": "watchdog fault", "_stop_cancel_seq": 4,
+            "goal_cancel_ev": ev, "goal_lock": threading.Lock(),
+            "reached_ev": threading.Event(), "bumper_ev": threading.Event(), "obstacle_ev": threading.Event(),
+            "snag_ev": threading.Event(), "stalled_ev": threading.Event(),
+            "_goal_conn_ready": lambda self: True, "_goal_hazard_blocked": lambda self: False,
+            "_notify_motion": lambda self: notified.append(1),
+            "_finish_goal_handle": lambda self, _gh, st: finished.append(st),
+            "_clear_goal_events": lambda self, evs: [e.clear() for e in evs],
+            "_start_goal_reject_msg": PathFollowerMixin._start_goal_reject_msg,
+            "_pre_send_goal_abort": PathFollowerMixin._pre_send_goal_abort,
+            "_goal_wait_aborted": PathFollowerMixin._goal_wait_aborted,
+        })()
+        d._start_goal_reject_msg = d._start_goal_reject_msg.__get__(d)
+        d._pre_send_goal_abort = d._pre_send_goal_abort.__get__(d)
+        self.assertFalse(check_and_clear_goal_cancel(d, 4))
+        self.assertIn("busy", PathFollowerMixin.start_goal(d, 1.0, 2.0)["message"])
+        with patch("driver.path_follower.GoalResponse", type("GR", (), {"ACCEPT": 1, "REJECT": 2})), patch("driver.path_follower.CancelResponse", type("CR", (), {"ACCEPT": 2})):
+            self.assertEqual(PathFollowerMixin.goal_nav_cb(d, None), 2)
+            PathFollowerMixin.cancel_nav_cb(d, None); self.assertEqual(notified, [1])
+        PathFollowerMixin._run_nav_pose_locked(d, object(), 1.0, 2.0, 0.0); self.assertEqual(finished, [GoalStatus.STATUS_ABORTED])
+        d.snag_ev.set(); self.assertEqual(PathFollowerMixin.execute_path_goal(d, 1.0, 2.0, pre_stop_seq=4), GoalStatus.STATUS_CANCELED)
+        self.assertEqual((d.last_error, d.snag_ev.is_set()), ("watchdog fault", True))
+        self.assertEqual(d._pre_send_goal_abort(pre_stop_seq=4), GoalStatus.STATUS_CANCELED)
+        self.assertTrue(d._goal_wait_aborted(pre_stop_seq=4))
+        ev.clear(); self.assertTrue(DockControllerMixin._staging_stop_now(d, GoalStatus.STATUS_CANCELED, 4))
+        self.assertTrue(DockControllerMixin._staging_stop_now(d, GoalStatus.STATUS_ABORTED, 4))
+        self.assertEqual(effective_battery_profile({"model": "neato_d8_d10", "robot_backend": "ros2_cmd_vel"}, environ={"NEATO_ROS2_BATT_PROFILE": "neato_d3_liion_degraded"}), "neato_d3_liion_degraded")
 
 if __name__ == "__main__":
     unittest.main()

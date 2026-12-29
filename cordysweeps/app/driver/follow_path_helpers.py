@@ -54,10 +54,15 @@ def read_stop_cancel_seq(drv) -> int:
         return int(getattr(drv, "_stop_cancel_seq", 0))
 
 
+def seq_cancelled(drv, pre_stop_seq) -> bool:
+    """Return True when a sequenced cancel check observes a changed stop/cancel sequence."""
+    return pre_stop_seq is not None and read_stop_cancel_seq(drv) != pre_stop_seq
+
+
 def check_and_clear_goal_cancel(drv, pre_stop_seq: int) -> bool:
-    """Clear goal_cancel_ev atomically if cancel sequence has not changed since pre_stop_seq."""
+    """Clear goal_cancel_ev atomically if idle and cancel sequence matches pre_stop_seq."""
     with _cancel_seq_lock(drv):
-        if int(getattr(drv, "_stop_cancel_seq", 0)) != pre_stop_seq:
+        if getattr(drv, "busy_maneuver", None) or int(getattr(drv, "_stop_cancel_seq", 0)) != pre_stop_seq:
             return False
         if (ev := getattr(drv, "goal_cancel_ev", None)) is not None:
             ev.clear()
@@ -65,13 +70,20 @@ def check_and_clear_goal_cancel(drv, pre_stop_seq: int) -> bool:
 
 
 def clear_goal_cancel_for_seq(drv, pre_stop_seq) -> bool:
-    """Verify cancel sequence and unset cancel event when sequenced; else clear unconditionally."""
+    """Verify cancel sequence matches and cancel event is unset when sequenced; else clear unconditionally."""
     ev = getattr(drv, "goal_cancel_ev", None)
     if pre_stop_seq is None:
         if ev is not None: ev.clear()
         return True
     with _cancel_seq_lock(drv):
         return int(getattr(drv, "_stop_cancel_seq", 0)) == pre_stop_seq and not (ev is not None and ev.is_set())
+
+
+def dock_seq_aborted(drv, pre_stop_seq) -> bool:
+    """Return True if dock sequence lost engagement, hit hazard, cancelled, or saw seq bump."""
+    from driver.dock_controller_helpers import dock_hazard_active
+    ev = getattr(drv, "goal_cancel_ev", None)
+    return bool(not getattr(drv, "engaged", False) or dock_hazard_active(drv) or (ev is not None and ev.is_set()) or seq_cancelled(drv, pre_stop_seq))
 
 
 def ros2_dock_already_powered(owner, res) -> bool:
