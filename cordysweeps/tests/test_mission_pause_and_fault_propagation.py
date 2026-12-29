@@ -424,3 +424,54 @@ class MissionPauseAndFaultPropagationTests(unittest.TestCase):
         mh._motors_desired_on = False
         mh._motors_turn_on(True, True, "start", True, 1.0)
         self.assertFalse(mh._motors_desired_on)
+
+    def test_quick_loop_stops_on_recharge_abort_and_corner_recovery_pause(self):
+        from web.mission_phases_helpers import _quick_loop_stop, _resume_paused_quick_step, recover_corner_action_impl
+        self.assertTrue(_quick_loop_stop("partial_low_batt"))
+        self.assertTrue(_quick_loop_stop("error"))
+        seen_fl = []
+        r_fl = SimpleNamespace(resume_from_pause=lambda *_a, **_kw: True, _quick_edge_precheck=lambda _rs, fl, _z: (seen_fl.append(fl), "ok")[1])
+        self.assertEqual(_resume_paused_quick_step(r_fl, {}, [{"x": 0}, {"x": 1}], "Den", 1), ("ok", 1))
+        self.assertEqual(seen_fl, [[{"x": 1}]])
+        pause_ev, cancel_ev, resumed = threading.Event(), threading.Event(), []
+        pause_ev.set()
+        mp = SimpleNamespace(
+            cancel_ev=cancel_ev, pause_ev=pause_ev,
+            mgr=SimpleNamespace(get_live_state=lambda **_kw: {"status": {"engaged": True}}),
+            resume_from_pause=lambda _rs, profile="edge": (resumed.append(profile), True)[1],
+            _recover_disconnect=lambda *_a, **_kw: False,
+            _exec_corner_action=lambda *_a: {"success": False, "status": "cancelled"},
+        )
+        rs = {"vacuum": True, "brush": True}
+        self.assertEqual(recover_corner_action_impl(mp, rs, "rotate", {}, "lbl", "edge"), "paused")
+        mp._recover_disconnect = lambda *_a, **_kw: True
+        self.assertEqual(recover_corner_action_impl(mp, rs, "rotate", {}, "lbl", "edge"), "paused")
+        mp.mgr = SimpleNamespace(get_live_state=lambda **_kw: {"status": {"engaged": True, "cliff_active": True}})
+        self.assertEqual(recover_corner_action_impl(mp, rs, "rotate", {}, "lbl", "edge"), "fault")
+        self.assertEqual(resumed, ["edge", "edge"])
+
+    def test_clean_motor_atomicity_rollback_and_non_remap_skipped_dock_fault(self):
+        from web.mission_eco import ensure_clean_motors_ok
+        from web.mission_stripes_helpers import finalize_skipped_dock_impl
+        calls, force_seen = [], []
+        mgr_vac_fail = SimpleNamespace(
+            get_live_state=lambda force=False: (force_seen.append(force), {"status": {"vac_rpm": 0}})[1],
+            call_driver=lambda _m, path, **_kw: (calls.append(path), {"success": False})[1],
+        )
+        r_vf = SimpleNamespace(mgr=mgr_vac_fail, _ensure_brush_motor=lambda *_a, **_kw: (calls.append("brush"), True)[1])
+        self.assertFalse(ensure_clean_motors_ok(r_vf, True, True, force=True))
+        self.assertEqual(calls, ["/internal/vacuum_on"])
+        self.assertEqual(force_seen, [True])
+        calls.clear()
+        mgr_br_fail = SimpleNamespace(
+            get_live_state=lambda force=False: {"status": {"vac_rpm": 0}},
+            call_driver=lambda _m, path, **_kw: (calls.append(path), {"success": True})[1],
+        )
+        r_bf = SimpleNamespace(mgr=mgr_br_fail, _ensure_brush_motor=lambda *_a, **_kw: False)
+        self.assertFalse(ensure_clean_motors_ok(r_bf, True, True, force=True))
+        self.assertEqual(calls, ["/internal/vacuum_on", "/internal/vacuum_off"])
+        r_sd = SimpleNamespace(cancel_ev=threading.Event(), mgr=SimpleNamespace(capture_snapshot=lambda: {"s": 1}))
+        rs_sd = {"remap_mode": False, "dock_after": True, "final_state": "done", "final_msg": "Clean completed"}
+        finalize_skipped_dock_impl(r_sd, rs_sd, wd=False, cliff=True)
+        self.assertEqual(rs_sd["final_state"], "fault")
+        self.assertIn("cliff hazard prevented docking", rs_sd["final_msg"])

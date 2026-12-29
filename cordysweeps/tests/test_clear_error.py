@@ -153,6 +153,16 @@ class ClearErrorTests(unittest.TestCase):
         mgr.call_driver.assert_called_once_with("POST", "/internal/clear_error", {}, timeout=5.0)
         mock_btn.assert_not_called()
 
+    def test_nav2_manager_clear_error_running_disengaged_clears_cliff_latch(self):
+        mgr = _make_stub_mgr(running=True, engaged=False, driver_resp={"success": True, "robot_cleared": False})
+        mgr.latest_status["cliff_active"] = True
+        with patch.object(nm_mod, "_ha_press_button", return_value=True) as mock_btn:
+            res = mgr.clear_error()
+        self.assertFalse(mgr.latest_status["cliff_active"])
+        mgr.call_driver.assert_called_once_with("POST", "/internal/clear_error", {}, timeout=5.0)
+        self.assertEqual(res["robot_clear_via"], "ha_button")
+        self.assertTrue(mock_btn.called)
+
     def test_clear_all_errors_resets_mission_fault_for_mqtt(self):
         mgr = _make_stub_mgr(running=False, engaged=False)
         mgr.latest_status["ext_pwr"] = 0

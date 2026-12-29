@@ -379,9 +379,8 @@ class Nav2Manager(MappingManagerMixin):
         return rec
 
     def _clear_via_tcp_bridge(self) -> bool:
-        if not (self.is_running() and (self.latest_status or {}).get("engaged")):
-            return False
-        return bool(self.call_driver("POST", "/internal/clear_error", {}, timeout=5.0).get("robot_cleared"))
+        from web.bridge_op_guards import clear_via_tcp_bridge_impl
+        return clear_via_tcp_bridge_impl(self)
 
     def _clear_via_tcp_standby(self, sw) -> bool:
         from web.config import BRIDGE_SWITCH

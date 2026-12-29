@@ -229,16 +229,34 @@ def rpc_call_ok(res) -> bool:
     return not (isinstance(res, dict) and res.get("success") is False)
 
 
-def _vac_motor_ok(runner, cur: dict, vacuum: bool, force: bool) -> bool:
+def _live_status_fresh(mgr) -> dict:
+    fn = getattr(mgr, "get_live_state", None)
+    if not callable(fn):
+        return {}
+    try:
+        res = fn(force=True)
+    except TypeError:
+        res = fn()
+    return res.get("status", {}) if isinstance(res, dict) else {}
+
+
+def _vac_motor_start(runner, cur: dict, vacuum: bool, force: bool) -> tuple:
     if not (vacuum and (force or int(cur.get("vac_rpm", 0) or 0) < 300)):
-        return True
-    return rpc_call_ok(runner.mgr.call_driver("POST", "/internal/vacuum_on", timeout=8.0))
+        return True, False
+    ok = rpc_call_ok(runner.mgr.call_driver("POST", "/internal/vacuum_on", timeout=8.0))
+    return ok, ok
 
 
 def ensure_clean_motors_ok(runner, vacuum: bool, brush: bool, force: bool = False, is_rearm: bool = False) -> bool:
     from web.config import status_hazard_active
-    cur = runner.mgr.get_live_state()["status"]
+    cur = _live_status_fresh(runner.mgr)
     if status_hazard_active(cur):
         return False
-    vac_ok = _vac_motor_ok(runner, cur, vacuum, force)
-    return bool(runner._ensure_brush_motor(cur, brush, force, is_rearm=is_rearm) and vac_ok)
+    vac_ok, vac_started = _vac_motor_start(runner, cur, vacuum, force)
+    if not vac_ok:
+        return False
+    if runner._ensure_brush_motor(cur, brush, force, is_rearm=is_rearm):
+        return True
+    if vac_started:
+        runner.mgr.call_driver("POST", "/internal/vacuum_off", timeout=5.0)
+    return False

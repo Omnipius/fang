@@ -167,7 +167,7 @@ def quick_wp_live_status(runner, res) -> str:
 
 
 def _quick_loop_stop(st: str) -> bool:
-    return st in ("cancelled", "fault", "paused")
+    return st in ("cancelled", "fault", "paused", "partial_low_batt", "error")
 
 
 def _recharge_precheck_status(rs: dict, ok: bool) -> str:
@@ -287,10 +287,14 @@ def corner_action_req(act: str, wp: dict) -> tuple:
     return "/internal/move", reverse_payload(wp), 15.0
 
 
-def corner_recovery_status(cancel_ev, res: dict) -> str:
+def corner_recovery_status(cancel_ev, res: dict, pause_ev=None) -> str:
     if cancel_ev.is_set():
         return "cancelled"
-    return "fault" if res_is_fault(res) else "ok"
+    if res_is_hard_fault(res):
+        return "fault"
+    if not res_is_fault(res):
+        return "ok"
+    return "paused" if _is_paused(pause_ev) else "fault"
 
 
 def fallback_anchor(recent_corners: list, c_xy: tuple):
@@ -370,12 +374,40 @@ def run_corner_action_impl(runner, rs: dict, act: str, wp: dict, label: str, pro
     return _corner_post_exec_outcome(runner, rs, act, wp, label, profile, res, pause_ev)
 
 
+def _corner_pause_only_blocked(runner) -> bool:
+    if runner.cancel_ev.is_set() or not _is_paused(getattr(runner, "pause_ev", None)):
+        return False
+    cur = _runner_live_status(runner)
+    return cur.get("engaged", True) and not pre_zone_hazard_reason(cur)
+
+
+def _corner_recover_fail_outcome(runner, rs: dict, profile: str) -> str:
+    if _corner_pause_only_blocked(runner):
+        return _corner_pause_outcome(runner, rs, profile, retry_on_resume=True)
+    return "cancelled" if runner.cancel_ev.is_set() else "fault"
+
+
+def _corner_retry_outcome(runner, rs: dict, profile: str, res, pause_ev) -> str:
+    cur = _runner_live_status(runner)
+    if _corner_hard_fault(res, cur):
+        return "cancelled" if runner.cancel_ev.is_set() else "fault"
+    st = corner_recovery_status(runner.cancel_ev, res, pause_ev)
+    return _corner_pause_outcome(runner, rs, profile, retry_on_resume=True) if st == "paused" else st
+
+
+def recover_corner_action_impl(runner, rs: dict, act: str, wp: dict, label: str, profile: str) -> str:
+    pause_ev = getattr(runner, "pause_ev", None)
+    if not runner._recover_disconnect(f"{label} {act}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile=profile):
+        return _corner_recover_fail_outcome(runner, rs, profile)
+    return _corner_retry_outcome(runner, rs, profile, runner._exec_corner_action(rs, act, wp, label), pause_ev)
+
+
 def _resume_paused_quick_step(runner, rs, fl: list, zname: str, wi: int) -> tuple:
     if rs is None or not callable(getattr(runner, "resume_from_pause", None)):
         return "paused", wi
     if not runner.resume_from_pause(rs, profile="edge"):
         return "cancelled", wi
-    return runner._quick_edge_precheck(rs, fl, zname), wi
+    return runner._quick_edge_precheck(rs, fl[wi:], zname), wi
 
 
 def _step_quick_loop_or_pause(runner, fl: list, wi: int, zname: str, tracker, vacuum: bool, brush: bool, rs) -> tuple:

@@ -5372,11 +5372,27 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   const cppAttrs = new Map();
   cppEl.setAttribute = (k, v) => cppAttrs.set(k, v); cppEl.removeAttribute = (k) => cppAttrs.delete(k);
   cppEl.style.display = 'block'; cppEl.hidden = false; cppEl.scrollWidth = 400; cppEl.clientWidth = 100;
-  apCtx.sandbox.syncCppTabindex();
+  dlg.id = 'calib_modal';
+  apCtx.sandbox.fallbackFocusableEls(dlg);
   assert.equal(cppAttrs.get('tabindex'), '0');
   apCtx.sandbox.toggleCpp();
   assert.equal(cppAttrs.has('tabindex'), false);
+  // menuModalFocusTarget restores preferred focus inside an open underlying fallback modal
+  const innerPref = { tagName: 'BUTTON', id: 'btn_cal_load_preset', isConnected: true, hidden: false, disabled: false, style: {} };
+  dlg.contains = (el) => el === ccBtn || el === lastBtn || el === innerPref || el === dlg;
+  assert.equal(apCtx.sandbox.menuModalFocusTarget(innerPref), innerPref);
+  // isModalIdOpen / anyModalVisible / activeModalEl recognize fallback-open dialogs even when .open is false
+  const fT = apCtx.getEl('tuning_modal');
+  fT.open = false; fT.setAttribute('data-fallback-open', '1');
+  assert.equal(apCtx.sandbox.isModalIdOpen('tuning_modal'), true);
+  assert.equal(apCtx.sandbox.tuningModalOpen(), true);
+  assert.equal(apCtx.sandbox.anyModalVisible(), true);
+  assert.equal(apCtx.sandbox.activeModalEl(), fT);
+  fT.removeAttribute('data-fallback-open');
+  dlg.contains = (el) => el === ccBtn || el === lastBtn || el === dlg;
   // showUiDialog mode:'select' uses fallback #ui_dialog picker and restores focus on close; missing element refuses >1 options
+  const origDlgGet = dlg.getAttribute;
+  dlg.getAttribute = (k) => (k === 'data-fallback-open' ? null : origDlgGet.call(dlg, k));
   apCtx.sandbox.hideCalibDialog(dlg);
   const uDlg = apCtx.getEl('ui_dialog');
   const uAttrs = new Map();
@@ -5393,6 +5409,7 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.equal(await selP, 'b');
   assert.equal(openerFocused, true);
   assert.equal(await apCtx.sandbox.fallbackSelectDialog('Pick', { options: [{ id: 'a' }, { id: 'b' }] }), null);
+  dlg.getAttribute = origDlgGet;
   apCtx.sandbox.showCalibDialog(dlg);
   // setFallbackModalInert includes #api_banner and #err_banner
   const inertSeen = [];

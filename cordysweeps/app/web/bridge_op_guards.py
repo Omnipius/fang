@@ -306,3 +306,16 @@ def reserve_dock_slot(mgr, mission) -> tuple:
         bump_bridge_cnt(mgr, "_dock_cnt", 1)
         mgr.docking_active = True
         return True, cancel_gen, None
+
+
+def _res_clear_ok(res) -> bool:
+    return isinstance(res, dict) and bool(res.get("success", True))
+
+
+def clear_via_tcp_bridge_impl(mgr) -> bool:
+    if not mgr.is_running():
+        return False
+    res = mgr.call_driver("POST", "/internal/clear_error", {}, timeout=5.0)
+    if isinstance(mgr.latest_status, dict) and _res_clear_ok(res):
+        mgr.latest_status["cliff_active"] = False
+    return bool(isinstance(res, dict) and res.get("robot_cleared"))

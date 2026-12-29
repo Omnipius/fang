@@ -217,6 +217,24 @@ def finalize_remap_skipped_dock(runner, rs: dict, wheel_drops: bool, cliff_activ
     rs["final_msg"] = f"{rs['final_msg']} (dock skipped; remap checkpointed)"
 
 
+def _non_remap_dock_hazard_msg(runner, rs: dict, wd: bool, cliff: bool) -> str:
+    if not rs.get("dock_after") or runner.cancel_ev.is_set():
+        return ""
+    return _skip_dock_hazard_msg(wd, cliff)
+
+
+def finalize_skipped_dock_impl(runner, rs: dict, wd: bool, cliff: bool) -> None:
+    if rs.get("final_state") not in ("done", "partial_low_batt"):
+        return
+    if rs.get("remap_mode"):
+        finalize_remap_skipped_dock(runner, rs, wd, cliff)
+        return
+    if (hmsg := _non_remap_dock_hazard_msg(runner, rs, wd, cliff)):
+        rs["fault_snapshot"] = runner.mgr.capture_snapshot()
+        rs["final_state"] = "fault"
+        rs["final_msg"] = f"{rs['final_msg']} — {hmsg}"
+
+
 def try_commit_furniture_impl(mgr) -> bool:
     try:
         res = mgr.call_driver("POST", "/internal/live_env/commit_furniture", {}, timeout=8.0)

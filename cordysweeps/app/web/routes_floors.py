@@ -36,6 +36,7 @@ def _reset_floor_overlays(mgr, mission=None, pose_path: str = None, bump_zones: 
     pose, known = load_persisted_pose(pose_path) if pose_path else ([0.0, 0.0, 0.0], False)
     mgr.last_amcl, mgr.has_known_pose = pose, known
     mgr._last_pose_save_ts, mgr._last_saved_pose = 0.0, None
+    mgr._dock_snap_ext_pwr, mgr._state_cache_val, mgr._state_cache_ts = None, None, 0.0
     if isinstance(getattr(mgr, "latest_status", None), dict):
         mgr.latest_status["amcl"] = list(pose)
     if bump_zones:
@@ -303,6 +304,7 @@ def _snapshot_mgr_floor(mgr, mission=None) -> tuple:
         getattr(mgr, "_last_saved_pose", None), getattr(mgr, "zones_version", 0),
         getattr(mgr, "error_state", None), getattr(mgr, "keepout_sync_ok", True),
         getattr(mgr, "keepout_sync_msg", ""), getattr(mgr, "_keepout_sync_local_err", False), amcl, _snapshot_mission(mission),
+        getattr(mgr, "_dock_snap_ext_pwr", None),
     )
 
 
@@ -311,7 +313,9 @@ def _restore_mgr_floor(mgr, snap: tuple, mission=None) -> None:
     from web.routes_zones import set_zones_mgr_and_bump
     (mgr.meta, prev_zm, mgr.last_amcl, mgr.has_known_pose,
      mgr.last_preview, mgr._last_pose_save_ts, mgr._last_saved_pose,
-     prev_zv, mgr.error_state, ks_ok, ks_msg, ks_local_err, amcl, msnap) = snap
+     prev_zv, mgr.error_state, ks_ok, ks_msg, ks_local_err, amcl, msnap) = snap[:14]
+    mgr._dock_snap_ext_pwr = snap[14] if len(snap) > 14 else None
+    mgr._state_cache_val, mgr._state_cache_ts = None, 0.0
     set_keepout_sync_state(mgr, ks_ok, ks_msg, bool(ks_local_err))
     set_zones_mgr_and_bump(mgr, prev_zm, floor_val=prev_zv)
     if amcl is not None and isinstance(getattr(mgr, "latest_status", None), dict):

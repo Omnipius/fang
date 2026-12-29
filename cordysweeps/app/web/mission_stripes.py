@@ -479,8 +479,7 @@ class MissionStripesMixin:
     def _maybe_final_dock(self, rs: dict):
         from web.config import status_hazard_active; wheel_drops = status_hazard_active(self.mgr.latest_status)
         if not can_final_dock(rs, self.cancel_ev.is_set(), wheel_drops, mgr=self.mgr):
-            if rs.get("remap_mode") and rs.get("final_state") in ("done", "partial_low_batt"):
-                from web.mission_stripes_helpers import finalize_remap_skipped_dock; finalize_remap_skipped_dock(self, rs, bool(self.mgr.latest_status.get("wheel_drops")), bool(self.mgr.latest_status.get("cliff_active")))
+            from web.mission_stripes_helpers import finalize_skipped_dock_impl; finalize_skipped_dock_impl(self, rs, bool(self.mgr.latest_status.get("wheel_drops")), bool(self.mgr.latest_status.get("cliff_active")))
             return
         if not self._ensure_dock_engaged(rs):
             return

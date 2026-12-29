@@ -109,6 +109,9 @@ function clearToastTimer() {
 function isDialogElOpen(id, el) {
   return id === 'calib_modal' ? calibModalVisible() : Boolean(el?.open || isFallbackDlgOpen(el));
 }
+function isModalIdOpen(id) {
+  return isDialogElOpen(id, document.getElementById(id));
+}
 function openDialogModalEl() {
   for (const id of ['ui_dialog', 'tuning_modal', 'robot_modal', 'calib_modal']) {
     const el = document.getElementById(id);
@@ -593,9 +596,9 @@ function uiDialogFallbackBtn() {
   return isFocusableEl(cancel) ? cancel : document.getElementById('ui_dlg_ok');
 }
 function activeModalFallbackBtn() {
-  if (document.getElementById('ui_dialog')?.open) return uiDialogFallbackBtn();
+  if (isModalIdOpen('ui_dialog')) return uiDialogFallbackBtn();
   if (tuningModalOpen()) return document.getElementById('btn_tuning_close');
-  if (document.getElementById('robot_modal')?.open) return document.getElementById('rd_cancel');
+  if (isModalIdOpen('robot_modal')) return document.getElementById('rd_cancel');
   return calibModalVisible() ? document.getElementById('btn_calib_close') : null;
 }
 function fallbackFocusEl() {
@@ -623,7 +626,7 @@ function closedDetailsSummary(btn) {
 function activeModalEl() {
   for (const id of ['ui_dialog', 'tuning_modal', 'robot_modal', 'calib_modal']) {
     const el = document.getElementById(id);
-    if (el?.open || (id === 'calib_modal' && calibModalVisible())) return el;
+    if (isDialogElOpen(id, el)) return el;
   }
   return null;
 }
@@ -3737,6 +3740,7 @@ function isFallbackFocusable(el) {
   return Number(el.scrollWidth || 0) > Number(el.clientWidth || 0);
 }
 function fallbackFocusableEls(dlg) {
+  if (dlg?.id === 'calib_modal') syncCppTabindex();
   const els = Array.from(dlg?.querySelectorAll?.('button,input,select,textarea,a[href],summary,[tabindex]:not([tabindex="-1"]),pre.mono-box') || []);
   const out = els.filter(isFallbackFocusable);
   const tbtn = fallbackToastCloseBtn();
@@ -3840,10 +3844,15 @@ function openCalib() {
   syncButtonStates();
   void refreshCalib();
 }
+function canRestorePreferredFocus(preferred, topModal) {
+  if (!isFocusableEl(preferred)) return false;
+  if (!topModal || topModal.contains?.(preferred)) return true;
+  return isFallbackDlgOpen(topModal) && isInsideVisibleToast(preferred);
+}
 function menuModalFocusTarget(preferred) {
+  if (canRestorePreferredFocus(preferred, activeModalEl())) return preferred;
   const openModal = activeModalFallbackBtn();
   if (isFocusableEl(openModal)) return openModal;
-  if (isFocusableEl(preferred)) return preferred;
   return document.querySelector?.('#menu_robot > summary') || document.getElementById('m_select');
 }
 function restoreMenuModalFocus(preferred = null) {
@@ -4285,8 +4294,7 @@ function loadRobots() {
 function closeOpenRobotModals() {
   if (calibModalVisible()) closeCalib();
   if (tuningModalOpen()) closeTuningModal();
-  const rDlg = document.getElementById('robot_modal');
-  if (rDlg?.open) closeRobotModal();
+  if (isModalIdOpen('robot_modal')) closeRobotModal();
 }
 function resetRobotSwitchFloorState() {
   knownFloors = [];
@@ -4535,7 +4543,7 @@ function diffRobotPayload(existing, payload) {
 }
 function handleRobotSaveErr(res, myEp) {
   const errMsg = res?.message || res?.error || 'Failed to save robot.';
-  if (myEp === robotModalEpoch && document.getElementById('robot_modal')?.open) setModalStatus('robot_dlg_status', errMsg, true);
+  if (myEp === robotModalEpoch && isModalIdOpen('robot_modal')) setModalStatus('robot_dlg_status', errMsg, true);
   else showToast(errMsg);
 }
 function clearEditTuningIfModelChanged(editId, clearOverlays) {
@@ -4695,7 +4703,7 @@ function showDialogOnce(id) {
   else openFallbackDialog(dlg, document.getElementById('btn_tuning_close'), true);
 }
 function tuningModalOpen() {
-  return !!document.getElementById('tuning_modal')?.open;
+  return isModalIdOpen('tuning_modal');
 }
 function isTuningFresh(ep) {
   return ep === tuningModalEpoch && tuningModalOpen();
@@ -5580,7 +5588,7 @@ function closeFallbackModalOnEsc(ev) {
   return false;
 }
 function anyModalVisible() {
-  return Boolean(calibModalVisible() || document.getElementById('ui_dialog')?.open || document.getElementById('tuning_modal')?.open || document.getElementById('robot_modal')?.open);
+  return Boolean(activeModalEl());
 }
 function maybeTrapFallbackTab(ev) {
   const dlg = ev.key === 'Tab' ? topFallbackModalEl() : null;
@@ -5646,6 +5654,7 @@ window.addEventListener('resize', () => {
   const onlyHeightShift = zoomFactor > 1.01 && Math.abs(nw - lastWinW) < 2;
   lastWinW = nw;
   if (!onlyHeightShift) recomputeZoomLayout(true);
+  if (calibModalVisible()) syncCppTabindex();
   realignOpenMenus();
 });
 cv.addEventListener('pointerdown', handlePointerDown);

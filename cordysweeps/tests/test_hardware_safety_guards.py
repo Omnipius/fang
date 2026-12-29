@@ -70,3 +70,32 @@ class HardwareSafetyGuardsTests(unittest.TestCase):
         ev = sess.tick_motion(0.05)
         self.assertIn("#E BUMPER 1", ev)
         self.assertIn("#E DOCKED", ev)
+
+    def test_engage_initial_scan_hazard_and_floor_dock_snap_reset(self):
+        from driver.driver_services import DriverServicesMixin
+        from web.routes_floors import _reset_floor_overlays, _restore_mgr_floor, _snapshot_mgr_floor
+        ds = DriverServicesMixin.__new__(DriverServicesMixin)
+        ds.engaged, ds.sock, ds.cliff_active, ds.wheel_drops, ds.auto_mode = True, object(), True, False, True
+        with self.assertRaises(RuntimeError):
+            ds._fresh_auto_scan_ready(0)
+        ds.cliff_active = False
+        ds._push_initial_tf_line = ds._capture_dock_calib_if_docked = lambda *_a, **_kw: None
+        ds._wait_engage_initial_scan = lambda _seq: (setattr(ds, "cliff_active", True), True)[1]
+        ds._seed_engage_pose = lambda *_a, **_kw: self.fail("must not seed pose on cliff")
+        with self.assertRaises(RuntimeError):
+            ds._run_engaged_initial_fix(None, 0)
+        self.assertFalse(ds.engaged or ds.auto_mode)
+        mgr = SimpleNamespace(
+            preview_gen=1, last_preview={}, error_state=None, last_amcl=[1.0, 2.0, 0.0], has_known_pose=True,
+            _last_pose_save_ts=5.0, _last_saved_pose=[1.0, 2.0, 0.0], _dock_snap_ext_pwr=1,
+            _state_cache_val={"x": 1}, _state_cache_ts=9.0, latest_status={}, zones_mgr=None,
+            zones_version=0, keepout_sync_ok=True, keepout_sync_msg="", _keepout_sync_local_err=False,
+        )
+        snap = _snapshot_mgr_floor(mgr)
+        _reset_floor_overlays(mgr, bump_zones=False)
+        self.assertIsNone(mgr._dock_snap_ext_pwr)
+        self.assertIsNone(mgr._state_cache_val)
+        self.assertEqual(mgr._state_cache_ts, 0.0)
+        _restore_mgr_floor(mgr, snap)
+        self.assertEqual(mgr._dock_snap_ext_pwr, 1)
+        self.assertIsNone(mgr._state_cache_val)

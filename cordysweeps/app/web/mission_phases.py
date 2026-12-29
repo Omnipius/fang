@@ -15,12 +15,12 @@ from web.mission_phase_helpers import (
 )
 from web.mission_phases_helpers import (
     adjust_reverse_wp, build_edge_replan_ctx, build_edge_retry_ctx, cancel_or_ok, count_step_once,
-    corner_action_req, corner_abort_msg, corner_recovery_status, drive_edge_indices,
+    corner_action_req, corner_abort_msg, drive_edge_indices,
     edge_fault_reason, edge_replan_base_ok, edge_retry_abort_msg, edge_retry_status_needed, edge_timeout_s,
     end_segment_record, ensure_edge_engaged_impl, enter_first_candidate, entry_abort_msg, fallback_anchor,
     handle_quick_loop_result, is_edge_drive_skip, maybe_set_replan_sig, non_fault_outcome,
     plain_edge_indices, pre_zone_hazard_reason, pre_zone_replan_apply, prepare_edge_step_impl, prev_wp_allows_replan,
-    quick_edge_precheck_impl, quick_wp_live_status, record_local_edge_patch, restore_clean_profile, resume_fault_msg, reverse_payload, ring_entry_terminal,
+    quick_edge_precheck_impl, quick_wp_live_status, record_local_edge_patch, recover_corner_action_impl, restore_clean_profile, resume_fault_msg, reverse_payload, ring_entry_terminal,
     run_corner_action_impl, run_quick_edge_loop_body, run_quick_loops_iter, scaled_wp_clr, set_wp_index_msg, spliced_tail_ok,
     stamp_env_ver, stripe_entry_cands, zone_needs_replan_msg,
 )
@@ -365,9 +365,7 @@ class MissionPhasesMixin:
         return self._do_edge_replan_step(rs, ectx, ring, ei, zid, z_idx, zone_poly, c_pose, cur_env, sig, guard)
 
     def _recover_corner_action(self, rs: dict, act: str, wp: dict, label: str, profile: str) -> str:
-        if not self._recover_disconnect(f"{label} {act}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile=profile):
-            return "fault"
-        return corner_recovery_status(self.cancel_ev, self._exec_corner_action(rs, act, wp, label))
+        return recover_corner_action_impl(self, rs, act, wp, label, profile)
 
     def _run_corner_action_with_recovery(self, rs: dict, act: str, wp: dict, label: str, zname: str, profile: str = "edge") -> str:
         return run_corner_action_impl(self, rs, act, wp, label, profile)

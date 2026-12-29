@@ -200,6 +200,8 @@ class DriverServicesMixin:
         return ready
 
     def _fresh_auto_scan_ready(self, pre_auto_scan_seq: int) -> bool:
+        from driver.mapping_lifecycle_helpers import assert_hazard_clear
+        assert_hazard_clear(self, "Engage")
         if not self.engaged or not self.sock:
             raise RuntimeError(self.last_error or "TCP bridge disconnected waiting for initial scan")
         return int(getattr(self, "_last_scan_seq", 0)) > pre_auto_scan_seq and self.valid_rays >= 50
@@ -254,13 +256,16 @@ class DriverServicesMixin:
         self.rx_thread.start()
 
     def _run_engaged_initial_fix(self, saved_last_amcl, pre_seq: int):
+        from driver.mapping_lifecycle_helpers import assert_hazard_clear
         self._stationary_fix_active = True
         try:
             self.auto_mode = self.engaged = True
             self._push_initial_tf_line()
             got_fresh = self._wait_engage_initial_scan(pre_seq)
+            assert_hazard_clear(self, "Engage")
             self._capture_dock_calib_if_docked(got_fresh)
             self._seed_engage_pose(saved_last_amcl, got_fresh_scan=got_fresh, relocalize=True)
+            assert_hazard_clear(self, "Engage")
         finally:
             self._stationary_fix_active = False
 
