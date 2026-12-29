@@ -754,9 +754,9 @@ function syncCalibBlockedHint(engaged) {
   if (hint) { calibBlockedHintShown = true; el.innerText = hint; el.style.color = 'var(--calib-warn)'; return; }
   if (calibBlockedHintShown) { calibBlockedHintShown = false; el.innerText = 'Ready'; el.style.color = 'var(--calib-ok)'; }
 }
-function busyLockMsg(action) {
+function busyLockMsg(action, allowDirtyFloor = false) {
   if (bridgeOpBusy()) return `Wait for bridge operation to finish before ${action}`;
-  if (floorSwitchInFlight || floorReloadDirty || deleteOpInFlight) return `Wait for floor reload or delete operation to finish before ${action}`;
+  if (floorBlocksBridge(allowDirtyFloor)) return `Wait for floor reload or delete operation to finish before ${action}`;
   return `Stop active job before ${action}`;
 }
 function floorDeleteTitle(floorLocked, inactiveCount, totalCount = knownFloors.length, hasActive = true) {
@@ -895,7 +895,7 @@ function isBridgeSwitchDirtyStandby() {
 function disengageBtnTitle(canSleep, inMap, flags) {
   const retrySw = isBridgeSwitchDirtyStandby();
   if (canSleep) return retrySw ? 'Retry turning off the bridge switch' : 'Release Test Mode and return Nav2 to low-CPU standby';
-  if (sleepBridgeBlocked(inMap, flags, retrySw)) return busyLockMsg(retrySw ? 'retrying switch off' : 'sleeping bridge');
+  if (sleepBridgeBlocked(inMap, flags, retrySw)) return busyLockMsg(retrySw ? 'retrying switch off' : 'sleeping bridge', retrySw);
   return 'Bridge is already in standby';
 }
 function syncBridgeButtons(s, engaged, inMap, flags) {
@@ -2831,8 +2831,10 @@ function headerBadgeKey(statusTxt, statusCls, battTxt, koBad, koMsg, swDirty) {
   return `${statusTxt}|${statusCls}|${battTxt}|${koBad ? koMsg : ''}|${swDirty ? '1' : '0'}`;
 }
 function ensureStaticBadges(host) {
-  if (!host._statusBadge) { host._statusBadge = makeBadgeSpan('', ''); host.appendChild(host._statusBadge); }
-  if (!host._battBadge) { host._battBadge = makeBadgeSpan('', ''); host.appendChild(host._battBadge); }
+  if (host._statusBadge && host._battBadge) return;
+  host._statusBadge = host._statusBadge || makeBadgeSpan('', '');
+  host._battBadge = host._battBadge || makeBadgeSpan('', '');
+  appendChildren(host, [host._statusBadge, host._battBadge]);
 }
 function updateBadgeSpan(el, text, cls) {
   el.textContent = text;

@@ -133,7 +133,7 @@ HEADER_CONTRACTS = {
         'payload.find("DropSensorLeft")',
         'payload.find("WallSensor")',
         'side_brush_rpm_key_seen = true;',
-        'if (left_drop && right_drop) {',
+        'if ((left_drop && right_drop) || (!both_drops_seen && raw_drop)) {',
         'bool dock_seated_drop = wheel_drop_ctx_dock_back && (ext_pwr == 1 || vext_v >= 10.0f || dock_seat_stage == 2);',
         '(rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms))',
         'if (!side_brush_host_disabled) cap_side_brush = true;',
@@ -253,7 +253,7 @@ HEADER_CONTRACTS = {
 }
 
 COUNT_CONTRACTS = (
-    ('10_lds_tap_and_transport.h', 'rear_clear_until_ms = 0;', 3, True),
+    ('10_lds_tap_and_transport.h', 'rear_clear_until_ms = 0;', 4, True),
     ('40_tcp_protocol.h', 'rear_clear_until_ms = 0;', 7, False),
     ('40_tcp_protocol.h', 'clear_aux_wheel_cmds();', 8, False),
     ('20_uart_and_sensors.h', 'dock_seat_stage = 0;', 4, False),

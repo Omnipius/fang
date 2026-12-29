@@ -314,6 +314,12 @@ def _sync_same_shape_round_radius(out: dict, shape: str, updates: dict) -> None:
         out["chassis_radius_m"] = out["d_half_w"]
 
 
+def _transition_raw_for_sync(out: dict, prev_shape: str, new_shape: str, updates: dict) -> dict:
+    if prev_shape != "d_shape" and new_shape != "d_shape" and not _is_valid_list_kin_val("blind_sectors_deg", updates.get("blind_sectors_deg")):
+        return {**updates, "blind_sectors_deg": out["blind_sectors_deg"]}
+    return updates
+
+
 def prepare_kin_shape_transition(out: dict, prev_shape: str, updates: dict) -> dict:
     """Clear stale shape-specific dimensions and Neato offsets when changing chassis shape."""
     from kinematics_calibrator_helpers import coerce_float
@@ -324,7 +330,7 @@ def prepare_kin_shape_transition(out: dict, prev_shape: str, updates: dict) -> d
     if prev_shape == "round" and coerce_float(updates.get("corner_r"), None) is None:
         out["corner_r"] = 0.025 if new_shape == "rect" else 0.018
     _reset_transition_lat_and_blind(out, prev_shape, new_shape, updates)
-    return updates
+    return _transition_raw_for_sync(out, prev_shape, new_shape, updates)
 
 
 def _mgr_synced_target(mgr):

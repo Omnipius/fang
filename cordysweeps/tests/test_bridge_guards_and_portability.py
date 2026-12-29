@@ -275,9 +275,17 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         # _tcp_standby_enabled and _clear_via_tcp_standby skip TCP on ros2_cmd_vel; run.sh normalizes case
         from web.nav2_manager import Nav2Manager
         sm_r2 = SimpleNamespace(_robot_target_synced=True, robot_host="10.0.0.9", robot_port=9100, bridge_switch_entity="")
-        with patch.dict(os.environ, {"NEATO_STANDBY_TCP_POLL": "", "NEATO_ROBOT_BACKEND": "ros2_cmd_vel"}, clear=False), patch("web.config.SUPERVISOR_TOKEN", "tok"):
+        with patch.dict(os.environ, {"NEATO_STANDBY_TCP_POLL": "1", "NEATO_ROBOT_BACKEND": "ros2_cmd_vel"}, clear=False), patch("web.config.SUPERVISOR_TOKEN", "tok"):
             self.assertFalse(sh._tcp_standby_enabled(sm_r2))
+            self.assertFalse(sh._tcp_standby_poll_due(sm_r2, 999.0))
             self.assertFalse(Nav2Manager._clear_via_tcp_standby(sm_r2, ""))
+        # Partial round <-> rect transitions preserve custom blind_sectors_deg
+        r_cust = normalize_kin_updates({"chassis_shape": "rect", "blind_sectors_deg": [[170, 190]]}, {"chassis_shape": "round"})
+        self.assertEqual(r_cust["blind_sectors_deg"], [[170, 190]])
+        rect_cust = normalize_kin_updates({"chassis_shape": "round", "blind_sectors_deg": [[170, 190]]}, {"chassis_shape": "rect"})
+        self.assertEqual(rect_cust["blind_sectors_deg"], [[170, 190]])
+        d_to_r = normalize_kin_updates({"chassis_shape": "d_shape", "blind_sectors_deg": [[248, 258], [294, 302]]}, {"chassis_shape": "round"})
+        self.assertEqual(d_to_r["blind_sectors_deg"], [])
         with open(os.path.join(os.path.dirname(__file__), "..", "run.sh"), encoding="utf-8") as rf_h:
             self.assertIn("tr '[:upper:]' '[:lower:]'", rf_h.read())
         # Strict wheel-drop validation requires BOTH left and right keys with strict '0'/'1'
@@ -297,6 +305,11 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         # Firmware active/passive digital parsers require both wheel-drop keys + parse_strict_int
         self.assertGreaterEqual(fw20.count("seen_left_drop"), 4)
         self.assertGreaterEqual(fw20.count("both_drops_seen"), 4)
+        self.assertIn("bool single_drop = both_drops_seen && (left_drop != right_drop);", fw20)
+        self.assertIn("(!both_drops_seen && raw_drop)", fw20)
+        with open(os.path.join(fw_p, "10_lds_tap_and_transport.h"), encoding="utf-8") as f:
+            fw10 = f.read()
+        self.assertIn("if (aux_has_wheel_activate(cmd)) {\n    rear_clear_until_ms = 0;", fw10)
 
 
 if __name__ == "__main__":

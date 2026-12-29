@@ -1268,6 +1268,7 @@ inline void clear_interlocked_cmd_state(const std::string &cmd) {
     emit_frame("#E MOTOR_INTERLOCK side_brush\x1A");
   }
   if (aux_has_wheel_activate(cmd)) {
+    rear_clear_until_ms = 0;
     if (!aux_queue_has_wheel_activate() && ctrl_mode == MODE_IDLE) {
       clear_wheels_after_stop();
     }
@@ -2184,7 +2185,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
     raw_wheel_drop = true;
   }
   if (rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms)) {
-    if (left_drop && right_drop) {
+    if ((left_drop && right_drop) || (!both_drops_seen && raw_drop)) {
       rear_clear_until_ms = 0;
       wheel_drops = true;
       ctrl_mode = MODE_IDLE;
@@ -2232,7 +2233,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
       stop_wheels_only(uart);
     }
     clear_activating_aux();
-    bool single_drop = (left_drop != right_drop);
+    bool single_drop = both_drops_seen && (left_drop != right_drop);
     bool dock_seated_drop = wheel_drop_ctx_dock_back && (ext_pwr == 1 || vext_v >= 10.0f || dock_seat_stage == 2);
     if (wheel_drop_streak == 2 && wheel_drop_settle_tries < 2 && !cliff_hold_active(now_ms)) {
       if (single_drop && wheel_drop_ctx_backing && !dock_seated_drop) {

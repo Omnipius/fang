@@ -742,6 +742,7 @@ inline void clear_interlocked_cmd_state(const std::string &cmd) {
     emit_frame("#E MOTOR_INTERLOCK side_brush\x1A");
   }
   if (aux_has_wheel_activate(cmd)) {
+    rear_clear_until_ms = 0;
     if (!aux_queue_has_wheel_activate() && ctrl_mode == MODE_IDLE) {
       clear_wheels_after_stop();
     }

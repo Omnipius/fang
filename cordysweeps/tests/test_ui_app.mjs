@@ -4440,6 +4440,19 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   });
   assert.equal(await staleCtx.sandbox.loadMeta(), false);
   assert.equal(await staleCtx.sandbox.refreshZones(), false);
+  // First header badge render clears initial "Loading..." placeholder, then reconciles in place
+  const loadCtx = loadAppSandbox();
+  const loadHost = loadCtx.getEl('badges');
+  loadHost.children = [{ textContent: 'Loading...' }];
+  loadCtx.sandbox.renderHeaderBadges({ engaged: false, fuel_valid: true, fuel_pct: 80, ext_pwr: 1 }, null);
+  assert.equal(loadHost.children.some((n) => n.textContent === 'Loading...'), false);
+  let loadReplCalls = 0;
+  loadHost.replaceChildren = () => { loadReplCalls++; };
+  loadCtx.sandbox.renderHeaderBadges({ engaged: false, fuel_valid: true, fuel_pct: 75, ext_pwr: 1 }, null);
+  assert.equal(loadReplCalls, 0);
+  // disengageBtnTitle reports active job (not floor reload) when Retry Switch Off ignores floorReloadDirty
+  vm.runInContext('st = { stack_mode: "standby", nav_state: "standby", bridge_switch_dirty: true, mission: { state: "running" }, status: { engaged: false } }; floorReloadDirty = true;', sandbox);
+  assert.equal(sandbox.disengageBtnTitle(false, false, { active: true }), 'Stop active job before retrying switch off');
   sandbox.renderDiagnosticBadges(vm.runInContext('st.status', sandbox), null);
   assert.ok(getEl('diag_badges').children.some((n) => n.textContent === 'Bridge: Switch Still On' && n.className === 'badge warn'));
   sandbox.updateSrStatus(vm.runInContext('st.status', sandbox), null);

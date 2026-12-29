@@ -155,10 +155,12 @@ def _is_ros2_cmd_vel_backend() -> bool:
 
 def _default_tcp_standby(sw: str) -> bool:
     from web.config import SUPERVISOR_TOKEN
-    return bool(SUPERVISOR_TOKEN) and sw == "" and not _is_ros2_cmd_vel_backend()
+    return bool(SUPERVISOR_TOKEN) and sw == ""
 
 
 def _tcp_standby_enabled(mgr) -> bool:
+    if _is_ros2_cmd_vel_backend():
+        return False
     raw = os.environ.get("NEATO_STANDBY_TCP_POLL", "").strip().lower()
     if raw in ("0", "false", "no", "off"):
         return False
@@ -193,7 +195,7 @@ def _tcp_session_busy(mgr) -> bool:
 
 def _tcp_standby_poll_due(mgr, now: float) -> bool:
     host, _p, _sw = _effective_standby_target(mgr)
-    if not host or not _tcp_standby_enabled(mgr) or _tcp_session_busy(mgr):
+    if not host or not _tcp_standby_enabled(mgr) or _tcp_standby_blocked(mgr):
         return False
     prev = getattr(mgr, "_tcp_standby_ts", None)
     return prev is None or (now - float(prev)) >= 120.0
