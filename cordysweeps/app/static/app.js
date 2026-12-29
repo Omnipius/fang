@@ -504,8 +504,9 @@ function handleCallApiFail(url, r, silentToast) {
 }
 function handleStopDockError(r, silentToast) {
   if (!r || r.docking !== false || !r.dock_error) return false;
-  setFoot(r.dock_error);
-  if (!silentToast) showToast(r.dock_error);
+  const msg = r.disengaged && r.message ? `${r.message} — ${r.dock_error}` : r.dock_error;
+  setFoot(msg);
+  if (!silentToast) showToast(msg);
   return true;
 }
 async function callApi(url, body = null, method = 'POST', reqOpts = {}) {
@@ -702,7 +703,7 @@ function syncNavControlButtons(f) {
   if (pauseBtn) pauseBtn.innerText = f.msState === 'paused' ? 'Resume' : 'Pause';
   const canPause = f.msState === 'running' || f.msState === 'paused';
   const canStop = f.active || f.docking || f.inMap || st.nav_state === 'navigating' || f.engaged;
-  const dockDis = f.inMap || f.docking || f.dockedEngaged || f.calibOn || f.floorPending || f.bridgeBusy;
+  const dockDis = f.inMap || f.docking || f.dockedEngaged || f.calibOn || f.floorPending || f.bridgeBusy || deleteOpInFlight;
   syncStopButtonLabel(f.inMap);
   setBtnDisabled('btn_pause_resume', !canPause);
   setBtnTitle('btn_pause_resume', pauseBtnTitle(f.msState, canPause));
@@ -749,25 +750,30 @@ function syncCalibBlockedHint(engaged) {
 }
 function busyLockMsg(action) {
   if (bridgeOpBusy()) return `Wait for bridge operation to finish before ${action}`;
-  if (floorSwitchInFlight || deleteOpInFlight) return `Wait for floor switch or delete operation to finish before ${action}`;
+  if (floorSwitchInFlight || floorReloadDirty || deleteOpInFlight) return `Wait for floor reload or delete operation to finish before ${action}`;
   return `Stop active job before ${action}`;
 }
-function floorDeleteTitle(floorLocked, inactiveCount) {
+function floorDeleteTitle(floorLocked, inactiveCount, totalCount = knownFloors.length) {
   if (floorLocked) return busyLockMsg('deleting floors');
+  if (totalCount <= 1) return 'Add another floor before deleting';
   return inactiveCount > 0 ? 'Delete an inactive floor' : 'Switch to another floor before deleting';
+}
+function floorRenameTitle(floorLocked, hasActive) {
+  if (floorLocked) return busyLockMsg('renaming floors');
+  return hasActive ? 'Rename the active floor' : 'Floor list unavailable';
 }
 function syncFloorDeleteButton() {
   const btn = document.getElementById('btn_floor_del');
   const floorLocked = floorSwitchInFlight || robotActionsBusy;
+  const hasActive = knownFloors.some((fl) => fl.id === activeFloorId);
   setBtnDisabled('btn_floor_add', floorLocked);
   setBtnTitle('btn_floor_add', floorLocked ? busyLockMsg('adding floors') : 'Add a new floor');
-  setBtnDisabled('btn_floor_rename', floorLocked);
-  setBtnTitle('btn_floor_rename', floorLocked ? busyLockMsg('renaming floors') : 'Rename the active floor');
+  setBtnDisabled('btn_floor_rename', floorLocked || !hasActive);
+  setBtnTitle('btn_floor_rename', floorRenameTitle(floorLocked, hasActive));
   if (!btn) return;
-  const hasActive = knownFloors.some((fl) => fl.id === activeFloorId);
   const inactiveCount = hasActive ? knownFloors.filter((fl) => fl.id !== activeFloorId).length : 0;
   setBtnDisabled('btn_floor_del', inactiveCount === 0 || floorLocked);
-  btn.title = floorDeleteTitle(floorLocked, inactiveCount);
+  btn.title = floorDeleteTitle(floorLocked, inactiveCount, knownFloors.length);
 }
 function isCalibOn() {
   return activeCalibFlag || !!st.calib_active || isAutoCalBusy();
@@ -2028,8 +2034,8 @@ function clearPlanOverlays() {
   clearPreviewStats();
 }
 async function withZoneOp(key, fn) {
-  if (floorSwitchInFlight || floorReloadDirty) {
-    const msg = 'Floor reload in progress; wait before editing zones.';
+  if (floorSwitchInFlight || floorReloadDirty || deleteOpInFlight) {
+    const msg = deleteOpInFlight ? 'Delete operation in progress; wait before editing zones.' : 'Floor reload in progress; wait before editing zones.';
     setFoot(msg);
     showToast(msg);
     return;
@@ -2206,8 +2212,11 @@ function applyPreviewResponse(res) {
   setFoot('Route preview updated on map.');
   draw();
 }
+function isRobotBusyForNav() {
+  return isMissionBusyForCalib(st.mission?.state) || isMappingStackMode(st.stack_mode) || !!st.docking_active || isCalibOn() || bridgeOpBusy();
+}
 function isRobotBusyForPlan() {
-  return isMissionBusyForCalib(st.mission?.state) || isMappingStackMode(st.stack_mode) || !!st.docking_active || isCalibOn() || st.nav_state === 'navigating' || bridgeOpBusy();
+  return isRobotBusyForNav() || st.nav_state === 'navigating';
 }
 function isPlanOverlayStale(mySeq, myEp) {
   return mySeq !== planOverlaySeq || myEp !== pollEpoch || isRobotBusyForPlan();
@@ -4822,7 +4831,7 @@ cv.addEventListener('click', async (ev) => {
   if (!pt) return;
   const [wx, wy] = pt;
   if (mode === 'nav') {
-    if (floorSwitchInFlight || deleteOpInFlight || floorReloadDirty || isCalibOn() || isRobotBusyForPlan()) {
+    if (floorSwitchInFlight || deleteOpInFlight || floorReloadDirty || isCalibOn() || isRobotBusyForNav()) {
       setFoot('Navigation unavailable while robot or floor is busy.');
       return;
     }

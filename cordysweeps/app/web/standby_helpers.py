@@ -150,22 +150,28 @@ def _ha_standby_active(sw: str, ov: bool) -> bool:
 
 
 def _tcp_standby_enabled(mgr) -> bool:
+    from web.config import BRIDGE_SWITCH
     raw = os.environ.get("NEATO_STANDBY_TCP_POLL", "").strip().lower()
     if raw in ("0", "false", "no", "off"):
         return False
     sw, ov = _standby_sw_overridden(mgr)
-    return False if _ha_standby_active(sw, ov) else (raw == "1" or bool(ov and not sw))
+    return False if _ha_standby_active(sw, ov) else (raw == "1" or (sw == "" and bool(BRIDGE_SWITCH)))
 
 
-def _calibrator_or_handshake_busy(mgr) -> bool:
-    cal_active = getattr(getattr(mgr, "calibrator", None), "active", False) is True
-    return bool(getattr(mgr, "_engage_handshake_active", False) or getattr(mgr, "calib_active", False) or cal_active)
+def _standby_cal_active(mgr) -> bool:
+    return bool(getattr(mgr, "calib_active", False) or getattr(getattr(mgr, "calibrator", None), "active", False) is True)
+
+
+def _standby_op_busy(mgr, check_map_lock: bool = True) -> bool:
+    from web.bridge_op_guards import bridge_startup_busy_msg, dock_is_active
+    from web.routes_map import _MAPPING_OP_LOCK
+    if check_map_lock and _MAPPING_OP_LOCK.locked():
+        return True
+    return bool(bridge_startup_busy_msg(mgr) is not None or dock_is_active(mgr) or _standby_cal_active(mgr))
 
 
 def _tcp_session_busy(mgr) -> bool:
-    if _calibrator_or_handshake_busy(mgr) or getattr(mgr, "docking_active", False):
-        return True
-    if getattr(mgr, "stack_mode", "") in ("mapping", "remap"):
+    if _standby_op_busy(mgr, check_map_lock=True) or getattr(mgr, "stack_mode", "") in ("mapping", "remap"):
         return True
     fn = getattr(mgr, "is_running", None)
     return bool(callable(fn) and fn())
@@ -201,13 +207,8 @@ def _clear_charging_if_unpowered(mgr, kv: dict) -> None:
         _clear_stale_unpowered_if_charging(mgr, (not has_pwr) and "ChargingActive" in kv and getattr(mgr, "last_known_charging", None) == 1)
 
 
-def _apply_deadband_vext(mgr, kv: dict) -> None:
-    if "ExtPwrPresent" in kv:
-        return
-    chg_on = str(kv.get("ChargingActive", "")).strip() in ("1", "true", "on")
-    mgr.last_known_ext_pwr = None if chg_on else 0
-    if not chg_on:
-        mgr.last_known_charging = 0
+def _vext_zero_with_ext_pwr(vext: float, kv: dict) -> bool:
+    return abs(vext) < 1e-3 and str(kv.get("ExtPwrPresent", "")).strip() in ("1", "true", "on")
 
 
 def _apply_tcp_vext(mgr, kv: dict) -> None:
@@ -216,10 +217,8 @@ def _apply_tcp_vext(mgr, kv: dict) -> None:
         return
     if vext >= 10.0:
         mgr.last_known_ext_pwr = 1
-    elif vext < 5.0:
+    elif vext < 5.0 and not _vext_zero_with_ext_pwr(vext, kv):
         mgr.last_known_ext_pwr = 0
-    else:
-        _apply_deadband_vext(mgr, kv)
 
 
 def _apply_tcp_power_flags(mgr, kv: dict) -> None:
@@ -263,7 +262,7 @@ def _dock_meta_ready(mgr) -> bool:
 
 
 def _dock_status_idle(mgr, status: dict) -> bool:
-    return not (status.get("engaged") or status.get("passive_mapping") or getattr(mgr, "docking_active", False))
+    return not (status.get("engaged") or status.get("passive_mapping"))
 
 
 def _mgr_stack_running(mgr) -> bool:
@@ -272,7 +271,7 @@ def _mgr_stack_running(mgr) -> bool:
 
 
 def _dock_pose_eligible(mgr, status: dict) -> bool:
-    if not _dock_status_idle(mgr, status) or _calibrator_or_handshake_busy(mgr) or _mgr_stack_running(mgr):
+    if not _dock_status_idle(mgr, status) or _standby_op_busy(mgr, check_map_lock=False) or _mgr_stack_running(mgr):
         return False
     return getattr(mgr, "stack_mode", "") not in ("mapping", "remap") and _dock_meta_ready(mgr)
 

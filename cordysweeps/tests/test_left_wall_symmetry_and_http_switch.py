@@ -69,13 +69,19 @@ class TestLeftWallSymmetryAndHttpSwitch(unittest.TestCase):
         self.assertFalse(esphome_http_switch("", "turn_on"))
 
         conns = [_FakeHttpConn(200), _FakeHttpConn(200)]
-        with patch("http.client.HTTPConnection", side_effect=conns), \
+        with patch.dict("os.environ", {"NEATO_ESPHOME_HTTP_SWITCH": "1"}), \
+             patch("http.client.HTTPConnection", side_effect=conns), \
              patch.object(mho, "_tcp_query_charger", side_effect=OSError("closed")), \
              patch.object(mho, "_tcp_query_with_retry", return_value={"FuelPercent": "77"}):
             res = mho.poll_charger_via_tcp("10.1.2.3", 9100)
         self.assertEqual(res, {"FuelPercent": "77"})
         self.assertEqual(conns[0].requests, [("POST", "/switch/nav2_bridge/turn_on")])
         self.assertEqual(conns[1].requests, [("POST", "/switch/nav2_bridge/turn_off")])
+        with patch.dict("os.environ", {"NEATO_ESPHOME_HTTP_SWITCH": ""}), \
+             patch("http.client.HTTPConnection") as no_http, \
+             patch.object(mho, "_tcp_query_charger", side_effect=OSError("closed")):
+            self.assertEqual(mho.poll_charger_via_tcp("10.1.2.3", 9100), {})
+            no_http.assert_not_called()
 
     def test_geom2_omits_stop_mm_and_rearm_unless_explicit(self):
         nk = _normalize_kinematics({})

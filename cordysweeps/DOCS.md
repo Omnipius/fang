@@ -61,7 +61,7 @@ Ensure Nav2/cleaning is idle, open the Ingress UI, and run **Calibrate** (4-step
 |---|---|---|
 | `robot_host` | `neato-vacuum.local` | IP or mDNS hostname of the ESPHome Neato device |
 | `robot_port` | `9100` | TCP port of `cordysweeps_bridge.h` |
-| `bridge_switch_entity` | `""` | Optional HA switch toggled on Engage/Disengage; leave blank for standalone ESPHome HTTP fallback |
+| `bridge_switch_entity` | `""` | Optional HA switch toggled on Engage/Disengage; leave blank for standalone always-on TCP:9100 bridge (set `NEATO_ESPHOME_HTTP_SWITCH=1` for legacy port-80 HTTP switch fallback) |
 | `robot_name` | `CordySweeps` | Display name in Ingress Web UI and MQTT Discovery |
 | `mqtt_prefix` | `neato_nav2` | MQTT topic & entity ID prefix |
 | `wheel_base_m` | `0.255` | Robot wheelbase in meters (fallback when no `kinematics.json` exists) |
@@ -85,7 +85,7 @@ Ensure Nav2/cleaning is idle, open the Ingress UI, and run **Calibrate** (4-step
 | `terrain_tilt_thresh_deg` | `3.5` | Minimum sustained tilt (deg) before terrain hazard recovery triggers |
 | `cliff_sensor_mm` | `80.0` | Drop-sensor threshold (mm) triggering brake/retract and cliff exclusion |
 | `robot_backend` | `esp32_bridge` | Transport backend: `esp32_bridge` (standalone TCP:9100 bridge), `ros2_cmd_vel` (generic ROS 2 `/cmd_vel`), or legacy `fang_esp32` alias |
-| `chassis_shape` | `d_shape` | Footprint shape: `d_shape` or `round` |
+| `chassis_shape` | `d_shape` | Footprint shape: `d_shape`, `round`, or `rect` |
 | `chassis_radius_m` | `0.168` | Outer chassis radius (m) when `chassis_shape` is `round` |
 | `brush_offset_x_m` | `0.105` | Forward offset (m) of main brush bar from `base_link` (`0.0` for center brush) |
 | `brush_width_m` | `0.28` | Effective main brush width (m) |
@@ -95,7 +95,7 @@ Ensure Nav2/cleaning is idle, open the Ingress UI, and run **Calibrate** (4-step
 ### 7. Multi-Floor, Standalone Docker & Advanced Env Vars
 
 - **Multi-floor:** Manage floors directly in the Web UI (**Robot -> Floor -> + Add / Rename / Delete**) or via the Home Assistant MQTT `Floor` `select` entity. Each floor isolates its own map, zones, dividers, and dock calibration under `/data/floors/<floor_id>/`.
-- **Standalone / Non-HAOS Docker:** Set `MQTT_HOST`, `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD`, and optional `MQTT_TLS=true` / `MQTT_CA_CERTS`. When `SUPERVISOR_TOKEN` is unset, recharge polling queries `GetCharger` directly over TCP and bridge switching uses ESPHome's local HTTP API.
+- **Standalone / Non-HAOS Docker:** Set `MQTT_HOST`, `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD`, and optional `MQTT_TLS=true` / `MQTT_CA_CERTS`. When `SUPERVISOR_TOKEN` is unset, recharge polling queries `GetCharger` directly over TCP; set `NEATO_ESPHOME_HTTP_SWITCH=1` to enable legacy ESPHome port-80 HTTP switch toggling.
 - **Generic ROS 2 (`ros2_cmd_vel`):** Optional env vars `NEATO_ROS2_CMD_VEL_TOPIC`, `NEATO_ROS2_ODOM_TOPIC`, `NEATO_ROS2_SCAN_TOPIC`, `NEATO_ROS2_BATTERY_TOPIC`, `NEATO_PUBLISH_ODOM_TF=false`, `NEATO_PUBLISH_LASER_TF=false`, and `NEATO_EXPLORE_MAX_S`.
 
 ## Attribution & License

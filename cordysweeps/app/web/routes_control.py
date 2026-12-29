@@ -87,6 +87,8 @@ from web.bridge_op_guards import (
     bridge_startup_busy_msg_locked as _bridge_startup_busy_msg_locked,
     bump_bridge_cnt as _bump_bridge_cnt,
     calib_nav_busy_nonblocking as _calib_nav_busy_nonblocking,
+    dock_is_active as _dock_is_active,
+    end_dock_flag as _end_dock_flag,
     reserve_dock_slot as _reserve_dock_slot,
     undock_is_active,
 )
@@ -124,17 +126,17 @@ async def run_reserved_bridge_op(ctx: dict, kind: str, fn, *args):
     return await _json_bg(_exec_reserved_bridge_op, ctx["mgr"], kind, fn, args)
 
 
-def nav_busy_msg(ctx: dict):
-    """Return a user-facing reason if manual navigation is blocked, else None."""
+def nav_busy_msg(ctx: dict, action: str = "navigating"):
+    """Return a user-facing reason if manual navigation or pose edit is blocked, else None."""
     mgr = ctx["mgr"]
     if (b := _bridge_startup_busy_msg(mgr)) is not None:
         return b
     if _calib_nav_busy(ctx, mgr):
-        return "Stop hardware calibration before navigating"
+        return f"Stop hardware calibration before {action}"
     if getattr(mgr, "stack_mode", "") in ("mapping", "remap"):
-        return "Stop mapping before navigating"
+        return f"Stop mapping before {action}"
     if _dock_or_mission_busy(ctx, mgr):
-        return "Stop active mission or docking before navigating"
+        return f"Stop active mission or docking before {action}"
     return None
 
 
@@ -158,7 +160,7 @@ def _finalize_dock_job(mgr, res: dict, result_holder):
     except Exception:
         pass
     finally:
-        mgr.docking_active = False
+        _end_dock_flag(mgr)
     if mgr.mqtt_bridge:
         mgr.mqtt_bridge.publish_state()
     if result_holder is not None:
@@ -217,7 +219,7 @@ def _dock_or_mission_busy(ctx: dict, mgr) -> bool:
 
 def _release_dock_slot_if(mgr, cond: bool) -> None:
     if cond:
-        mgr.docking_active = False
+        _end_dock_flag(mgr)
 
 
 def _cancel_and_acquire_dock(mgr, mission, context: str, reserved: bool):
@@ -272,10 +274,25 @@ def _mapping_explore_done(mgr) -> tuple:
     return done, ex.get("state")
 
 
+def _nav_idle_can_stop_locked(mgr, mission) -> bool:
+    from web.mission_runner import mission_is_busy
+    if mission_is_busy(mission) or _dock_is_active(mgr) or _bridge_startup_busy_msg_locked(mgr) is not None:
+        return False
+    return getattr(mgr, "nav_state", "") != "navigating" and (time.monotonic() - mgr.last_activity_ts) > 120.0
+
+
 def _check_nav_idle_timeout(mgr, mission):
-    if mission.get_status()["state"] != "running" and (time.monotonic() - mgr.last_activity_ts) > 120.0:
+    from web.routes_map import _MAPPING_OP_LOCK
+    if not _MAPPING_OP_LOCK.acquire(blocking=False):
+        return
+    try:
+        with _BRIDGE_OP_LOCK:
+            if not _nav_idle_can_stop_locked(mgr, mission):
+                return
         mgr.get_logger().info("Nav2 idle timeout (120s disengaged); returning to standby")
         mgr.stop_stack()
+    finally:
+        _MAPPING_OP_LOCK.release()
 
 
 def _mapping_idle_ready_locked(mgr) -> tuple:

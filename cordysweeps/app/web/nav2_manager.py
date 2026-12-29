@@ -341,15 +341,13 @@ class Nav2Manager(MappingManagerMixin):
 
     def dock_with_reconnect(self, context: str = "docking", cancel_ev=None, max_disconnect_retries: int = 2) -> dict:
         """Dock via /internal/dock, recovering and retrying if a transient bridge disconnect occurs."""
-        self.docking_active = True
-        if self.mqtt_bridge:
-            self.mqtt_bridge.publish_state()
-        try:
-            return self._dock_attempt_loop(context, cancel_ev, max_disconnect_retries)
+        from web.bridge_op_guards import begin_dock_flag, end_dock_flag
+        begin_dock_flag(self)
+        if self.mqtt_bridge: self.mqtt_bridge.publish_state()
+        try: return self._dock_attempt_loop(context, cancel_ev, max_disconnect_retries)
         finally:
-            self.docking_active = False
-            if self.mqtt_bridge:
-                self.mqtt_bridge.publish_state()
+            end_dock_flag(self)
+            if self.mqtt_bridge and not self.docking_active: self.mqtt_bridge.publish_state()
 
     def _fetch_snapshot_rpc(self):
         try:
@@ -438,11 +436,12 @@ class Nav2Manager(MappingManagerMixin):
         fid = active_paths().get("floor_id")
         maybe_persist_pose(self, force=True, expected_floor_id=fid)
 
-    def send_nav_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None, line_start: tuple = None, via_points: list = None, mid_goal: bool = False) -> dict:
+    def send_nav_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None, line_start: tuple = None, via_points: list = None, mid_goal: bool = False, _nav_token=None) -> dict:
+        from web.bridge_op_guards import begin_nav_goal_direct, revert_nav_goal_if_current
         if not self.is_running(): return {"success": False, "message": "Connect bridge first"}
-        prev, self.nav_state = self.nav_state, "navigating"
+        prev, gen = begin_nav_goal_direct(self) if _nav_token is None else _nav_token
         res = self.call_driver("POST", "/internal/navigate", build_nav_goal_payload(x, y, yaw, has_yaw, mid_goal, goal_id, line_start, via_points), timeout=10.0)
-        if not (isinstance(res, dict) and res.get("success")): self.nav_state = prev
+        if not (isinstance(res, dict) and res.get("success")): revert_nav_goal_if_current(self, prev, gen)
         return res
 
     def cancel_nav(self):

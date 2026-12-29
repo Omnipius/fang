@@ -67,17 +67,17 @@ VACUUM_MODEL_PRESETS = {
     },
     "generic_round": {
         "id": "generic_round", "label": "Generic Round LiDAR Vacuum", "chassis_shape": "round",
-        "kinematics": {**DEFAULT_KINEMATICS, "chassis_shape": "round", "wall_sensor": "none", "chassis_radius_m": 0.1750, "d_front_x": 0.1750, "d_half_w": 0.1750, "d_rear_r": 0.1750, "corner_r": 0.0, "wheel_base_m": 0.2350, "laser_x_offset": 0.0, "laser_y_offset": 0.0, "brush_width_m": 0.170, "brush_offset_x_m": 0.020, "blind_sectors_deg": []},
+        "kinematics": {**DEFAULT_KINEMATICS, "chassis_shape": "round", "wall_sensor": "none", "chassis_radius_m": 0.1750, "d_front_x": 0.1750, "d_half_w": 0.1750, "d_rear_r": 0.1750, "corner_r": 0.0, "wheel_base_m": 0.2350, "laser_x_offset": 0.0, "laser_y_offset": 0.0, "lds_lat_offset_m": 0.0, "brush_width_m": 0.170, "brush_offset_x_m": 0.020, "blind_sectors_deg": []},
         "tuning": {**_BASE_TUNING, "lane_spacing_m": 0.14, "side_brush_enabled": True},
     },
     "generic_rect": {
         "id": "generic_rect", "label": "Square / Rectangular Vacuum", "chassis_shape": "rect",
-        "kinematics": {**DEFAULT_KINEMATICS, "chassis_shape": "rect", "wall_sensor": "right", "d_front_x": 0.1650, "d_half_w": 0.1650, "d_rear_r": 0.1650, "corner_r": 0.025, "wheel_base_m": 0.2500, "laser_x_offset": -0.0600, "laser_y_offset": 0.0, "brush_width_m": 0.260, "brush_offset_x_m": 0.090, "blind_sectors_deg": []},
+        "kinematics": {**DEFAULT_KINEMATICS, "chassis_shape": "rect", "wall_sensor": "right", "d_front_x": 0.1650, "d_half_w": 0.1650, "d_rear_r": 0.1650, "corner_r": 0.025, "wheel_base_m": 0.2500, "laser_x_offset": -0.0600, "laser_y_offset": 0.0, "lds_lat_offset_m": 0.0, "brush_width_m": 0.260, "brush_offset_x_m": 0.090, "blind_sectors_deg": []},
         "tuning": {**_BASE_TUNING, "lane_spacing_m": 0.18, "side_brush_enabled": True},
     },
     "custom": {
         "id": "custom", "label": "Custom / Manual", "chassis_shape": "d_shape",
-        "kinematics": {**DEFAULT_KINEMATICS, "blind_sectors_deg": []},
+        "kinematics": {**DEFAULT_KINEMATICS, "lds_lat_offset_m": 0.0, "blind_sectors_deg": []},
         "tuning": dict(_BASE_TUNING),
     },
 }

@@ -250,8 +250,8 @@ def _maybe_turn_off_switch(esphome_http_switch, host: str, should_turn_off_fn) -
 
 
 def _poll_charger_with_switch(host: str, port: int, timeout_s: float, should_turn_off_fn) -> dict:
-    from kinematics_calibrator_helpers import esphome_http_switch
-    if not esphome_http_switch(host, "turn_on"):
+    from kinematics_calibrator_helpers import esphome_http_switch, esphome_http_switch_enabled
+    if not esphome_http_switch_enabled() or not esphome_http_switch(host, "turn_on"):
         return {}
     try:
         return _tcp_query_with_retry(host, port, timeout_s)
@@ -276,9 +276,9 @@ def _charger_flag_str(val) -> str:
 
 
 def _recharge_mgr_idle_for_off(mgr) -> bool:
-    from web.standby_helpers import _calibrator_or_handshake_busy
+    from web.standby_helpers import _standby_op_busy
     fn = getattr(mgr, "is_running", None)
-    if (callable(fn) and fn()) or getattr(mgr, "docking_active", False) or _calibrator_or_handshake_busy(mgr):
+    if (callable(fn) and fn()) or _standby_op_busy(mgr, check_map_lock=True):
         return False
     return getattr(mgr, "stack_mode", "") not in ("mapping", "remap")
 

@@ -101,7 +101,8 @@ class TestStandbyPollAndFollowPathCancels(unittest.TestCase):
         self.assertGreaterEqual(len(notified), 2)
 
     def test_web_config_turn_bridge_switch_off_uses_robot_host(self):
-        with patch.object(web_cfg, "BRIDGE_SWITCH", ""), \
+        with patch.dict("os.environ", {"NEATO_ESPHOME_HTTP_SWITCH": "1"}), \
+             patch.object(web_cfg, "BRIDGE_SWITCH", ""), \
              patch.object(web_cfg, "SUPERVISOR_TOKEN", ""), \
              patch.object(web_cfg, "ROBOT_HOST", "10.9.9.9"), \
              patch("kinematics_calibrator_helpers.esphome_http_switch") as mock_sw:
@@ -113,7 +114,8 @@ class TestStandbyPollAndFollowPathCancels(unittest.TestCase):
             SimpleNamespace(requests=[], request=lambda m, p, i=i: conns[i].requests.append((m, p)), getresponse=lambda: SimpleNamespace(status=200, read=lambda: b""), close=lambda: None)
             for i in range(2)
         ]
-        with patch.object(mho, "_tcp_query_charger", side_effect=OSError("closed")), \
+        with patch.dict("os.environ", {"NEATO_ESPHOME_HTTP_SWITCH": "1"}), \
+             patch.object(mho, "_tcp_query_charger", side_effect=OSError("closed")), \
              patch.object(mho, "_tcp_query_with_retry", return_value={"FuelPercent": "80"}), \
              patch("http.client.HTTPConnection", side_effect=conns):
             res = mho.poll_charger_via_tcp("10.2.3.4", 9100)

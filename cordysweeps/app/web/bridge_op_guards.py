@@ -30,13 +30,42 @@ def calib_nav_busy_nonblocking(ctx: dict, mgr) -> bool:
     )
 
 
+def sleep_is_active(mgr) -> bool:
+    """Return True while POST /api/nav2/sleep is checking state or stopping the stack."""
+    cnt = getattr(mgr, "_sleep_cnt", 0)
+    return isinstance(cnt, int) and not isinstance(cnt, bool) and cnt > 0
+
+
+def dock_is_active(mgr) -> bool:
+    """Return True while a dock thread, refcount, or legacy flag is active."""
+    from web.routes_control import is_dock_job_running
+    cnt = getattr(mgr, "_dock_cnt", 0)
+    return (isinstance(cnt, int) and not isinstance(cnt, bool) and cnt > 0) or (getattr(mgr, "docking_active", False) is True) or is_dock_job_running()
+
+
+def begin_dock_flag(mgr) -> None:
+    """Increment the dock refcount and mark mgr.docking_active True under BRIDGE_OP_LOCK."""
+    with BRIDGE_OP_LOCK:
+        bump_bridge_cnt(mgr, "_dock_cnt", 1)
+        mgr.docking_active = True
+
+
+def end_dock_flag(mgr) -> None:
+    """Decrement the dock refcount and clear mgr.docking_active only when it reaches zero."""
+    with BRIDGE_OP_LOCK:
+        bump_bridge_cnt(mgr, "_dock_cnt", -1)
+        mgr.docking_active = int(getattr(mgr, "_dock_cnt", 0) or 0) > 0
+
+
 def bridge_startup_busy_msg_locked(mgr):
-    """Return startup/undock busy reason while caller holds BRIDGE_OP_LOCK."""
+    """Return startup/undock/sleep busy reason while caller holds BRIDGE_OP_LOCK."""
     from web.routes_floors import _nav_starting_active
     if _nav_starting_active(mgr):
         return "Wait for bridge startup to finish"
     if undock_is_active(mgr):
         return "Wait for undock to finish"
+    if sleep_is_active(mgr):
+        return "Wait for stack standby transition to finish"
     return None
 
 
@@ -77,11 +106,57 @@ def bridge_op_busy_msg_locked(ctx: dict, action: str = "changing bridge state", 
     return bridge_startup_busy_msg_locked(mgr) or bridge_op_state_busy_msg(ctx, mgr, action=action, block_nav=block_nav)
 
 
+def try_begin_sleep_op(mgr, mission=None):
+    """Atomically check conflicts and reserve _sleep_cnt under BRIDGE_OP_LOCK."""
+    ctx = {"mgr": mgr, "mission": mission, "calibrator": getattr(mgr, "calibrator", None)}
+    with BRIDGE_OP_LOCK:
+        if (busy := bridge_op_busy_msg_locked(ctx, action="putting stack to standby")) is not None:
+            return busy
+        bump_bridge_cnt(mgr, "_sleep_cnt", 1)
+    return None
+
+
+def end_sleep_op(mgr) -> None:
+    """Release a sleep reservation acquired via try_begin_sleep_op."""
+    with BRIDGE_OP_LOCK:
+        bump_bridge_cnt(mgr, "_sleep_cnt", -1)
+
+
 def sleep_stack_busy_msg(mgr, mission=None):
     """Return busy reason blocking POST /api/nav2/sleep under BRIDGE_OP_LOCK."""
     ctx = {"mgr": mgr, "mission": mission, "calibrator": getattr(mgr, "calibrator", None)}
     with BRIDGE_OP_LOCK:
         return bridge_op_busy_msg_locked(ctx, action="putting stack to standby")
+
+
+def _mark_nav_goal_locked(mgr) -> tuple:
+    prev = getattr(mgr, "nav_state", "idle")
+    gen = int(getattr(mgr, "_nav_goal_gen", 0) or 0) + 1
+    mgr._nav_goal_gen = gen
+    mgr.nav_state = "navigating"
+    return prev, gen
+
+
+def try_begin_nav_goal(ctx: dict) -> tuple:
+    """Atomically check nav conflicts and mark nav_state='navigating' with a generation token."""
+    with BRIDGE_OP_LOCK:
+        if (busy := bridge_op_busy_msg_locked(ctx, action="navigating", check_map_lock=True, block_nav=False)) is not None:
+            return None, 0, busy
+        prev, gen = _mark_nav_goal_locked(ctx["mgr"])
+        return prev, gen, None
+
+
+def begin_nav_goal_direct(mgr) -> tuple:
+    """Mark nav_state='navigating' and return (prev, gen) for direct send_nav_goal callers."""
+    with BRIDGE_OP_LOCK:
+        return _mark_nav_goal_locked(mgr)
+
+
+def revert_nav_goal_if_current(mgr, prev: str, gen: int) -> None:
+    """Restore prior nav_state only if no newer goal or terminal state superseded gen."""
+    with BRIDGE_OP_LOCK:
+        if int(getattr(mgr, "_nav_goal_gen", 0) or 0) == gen and getattr(mgr, "nav_state", "") == "navigating":
+            mgr.nav_state = prev
 
 
 def nav_goal_locked_busy_msg(ctx: dict):
@@ -118,5 +193,6 @@ def reserve_dock_slot(mgr, mission) -> tuple:
             return False, True, None
         if getattr(mgr, "docking_active", False) is True:
             return False, False, {"success": False, "message": "Dock already in progress", "_status": 409}
+        bump_bridge_cnt(mgr, "_dock_cnt", 1)
         mgr.docking_active = True
         return True, False, None

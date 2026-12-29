@@ -255,12 +255,16 @@ def active_target_override(mgr=None, data_dir: str = None) -> tuple:
     return _profile_target(data_dir) if has_robots_file(data_dir) else (None, None, None)
 
 
+def _multi_robot_non_default(info: dict) -> bool:
+    return len(info.get("robots") or []) > 1 and str(info.get("active_robot") or "default") != "default"
+
+
 def is_non_default_active_robot(data_dir: str = None) -> bool:
     if not has_robots_file(data_dir):
         return False
     try:
-        from robot_profiles import get_active_robot
-        return str(get_active_robot(data_dir).get("id") or "default") != "default"
+        from robot_profiles import list_robots
+        return _multi_robot_non_default(list_robots(data_dir))
     except Exception:
         return False
 

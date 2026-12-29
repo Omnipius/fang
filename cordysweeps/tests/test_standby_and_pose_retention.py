@@ -259,7 +259,8 @@ class PoseRetentionTests(unittest.TestCase):
         with patch.object(wcfg, "BRIDGE_SWITCH", "switch.default_nav2_bridge"):
             self.assertFalse(Nav2Manager._clear_via_tcp_standby(nm, None))
         sw_calls = []
-        with patch.object(mission_helpers_ops, "_tcp_query_charger", side_effect=OSError("closed")), \
+        with patch.dict("os.environ", {"NEATO_ESPHOME_HTTP_SWITCH": "1"}), \
+             patch.object(mission_helpers_ops, "_tcp_query_charger", side_effect=OSError("closed")), \
              patch("kinematics_calibrator_helpers.esphome_http_switch", side_effect=lambda _h, act: (sw_calls.append(act), True)[1]), \
              patch.object(mission_helpers_ops, "_tcp_query_with_retry", return_value={}):
             mission_helpers_ops.poll_charger_via_tcp("10.0.0.2", 9100, should_turn_off_fn=lambda: False)

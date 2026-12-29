@@ -322,14 +322,13 @@ def _launch_quiet_remap_mission(mgr, mission, opts: dict) -> dict:
     return {**ms, "mode": "quiet_remap", "stack_mode": mgr.stack_mode}
 
 
-def _calibrator_active(mgr) -> bool:
-    return getattr(getattr(mgr, "calibrator", None), "active", False) is True
 def _dock_only_busy(mgr) -> bool:
     from web.routes_control import is_dock_job_running
     return (getattr(mgr, "docking_active", False) is True) or is_dock_job_running()
 def _map_start_precheck_locked(mgr):
+    from web.bridge_op_guards import calib_nav_busy_nonblocking
     from web.routes_control import _bridge_startup_busy_msg_locked
-    if _calibrator_active(mgr): return {"success": False, "message": "Stop hardware calibration before starting mapping", "_status": 409}
+    if calib_nav_busy_nonblocking({"calibrator": getattr(mgr, "calibrator", None)}, mgr): return {"success": False, "message": "Stop hardware calibration before starting mapping", "_status": 409}
     if (b := _bridge_startup_busy_msg_locked(mgr)) is not None: return {"success": False, "message": f"{b} before starting mapping", "_status": 409}
     if getattr(mgr, "nav_state", "") == "navigating": return {"success": False, "message": "Stop active navigation before starting mapping", "_status": 409}
     return {"success": False, "message": "Stop active docking before starting mapping", "_status": 409} if _dock_only_busy(mgr) else None

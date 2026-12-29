@@ -148,7 +148,7 @@ class _FakeMgr:
     def capture_snapshot(self):
         return {"pose": [1.0, 2.0, 0.0]}
 
-    def send_nav_goal(self, x, y, yaw=0.0, has_yaw=False):
+    def send_nav_goal(self, x, y, yaw=0.0, has_yaw=False, _nav_token=None):
         return {"success": True, "goal": [x, y, yaw, has_yaw]}
 
     def publish_initial_pose(self, x, y, yaw):
@@ -342,8 +342,9 @@ class RoutesControlHandlerTests(unittest.TestCase):
             self.assertEqual(asyncio.run(rch.h_diag_run(_FakeReq(app=app, match_info={"id": "ok"}))).status, 200)
             self.assertEqual(asyncio.run(rch.h_diag_run(_FakeReq(app=app, match_info={"id": "miss"}))).status, 404)
             self.assertTrue(_resp_json(asyncio.run(rch.h_stop(_FakeReq(app=app, body={"dock": True}))))["docking"])
-            self.assertTrue(_resp_json(asyncio.run(rch.h_nav(_FakeReq(app=app, body={"x": 1.0, "y": 2.0, "yaw": 0.5}))))["success"])
             self.assertTrue(_resp_json(asyncio.run(rch.h_initialpose(_FakeReq(app=app, body={"x": 1.0, "y": 2.0}))))["success"])
+            self.assertTrue(_resp_json(asyncio.run(rch.h_nav(_FakeReq(app=app, body={"x": 1.0, "y": 2.0, "yaw": 0.5}))))["success"])
+            mgr.nav_state = "idle"
             self.assertTrue(_resp_json(asyncio.run(rch.h_relocalize(_FakeReq(app=app, body={"force_global": True}))))["success"])
             for fn in (rch.h_meta, rch.h_state, rch.h_wake, rch.h_sleep, rch.h_engage, rch.h_undock, rch.h_uart_recover, rch.h_error_clear, rch.h_diag, rch.h_disengage, rch.h_estop, rch.h_dock, rch.h_auto_cal_start, rch.h_auto_cal_stop, rch.h_auto_cal_status):
                 self.assertEqual(asyncio.run(fn(_FakeReq(app=app))).status, 200)

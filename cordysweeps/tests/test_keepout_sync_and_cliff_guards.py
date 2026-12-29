@@ -56,9 +56,12 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         self.assertLess(p20.index("sniff_standalone_interlocks(uart, payload);", p20.index("on_uart_rx_body")), p20.index("is_standalone_injected_stop_ack(payload)", p20.index("on_uart_rx_body")))
         self.assertIn("standalone_suppress_replies--;", p20)
         p40 = _read_part("40_tcp_protocol.h")
+        self.assertIn("inline void apply_vext_hysteresis(float vext, int raw_ext = -1)", p20)
+        self.assertIn("apply_vext_hysteresis(raw_vext, raw_ext);", p20)
+        self.assertIn("if (chassis_is_round) {", p20)
         self.assertIn("lds_scan_front_box_sym = 9.9f;", p10)
         self.assertIn("const float fb_x_min = fmaxf(0.05f, t_front - 0.02f);", p20)
-        self.assertIn("fabsf(py + laser_y_offset) <= (d_half_w - 0.005f)", p20)
+        self.assertIn("float sym_lim = chassis_eff_half_w() - 0.005f;", p20)
         self.assertIn("ascii_lower_str(payload.substr(s, e - s))", p20)
         self.assertNotIn("if (!managed_mode) {\n      standalone_suppress_replies = 0;", p40)
         self.assertNotIn("if (is_standalone_injected_stop_ack(line))", p40)
@@ -355,7 +358,10 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         self.assertEqual((dm.last_known_ext_pwr, dm.last_known_charging), (None, 1))
         dm2 = SimpleNamespace(last_known_ext_pwr=1, last_known_charging=1)
         sh._apply_tcp_power_flags(dm2, {"VExtV": "7.5"})
-        self.assertEqual((dm2.last_known_ext_pwr, dm2.last_known_charging), (0, 0))
+        self.assertEqual((dm2.last_known_ext_pwr, dm2.last_known_charging), (1, 1))
+        dm3 = SimpleNamespace(last_known_ext_pwr=0, last_known_charging=0)
+        sh._apply_tcp_power_flags(dm3, {"ExtPwrPresent": "1", "VExtV": "0.0"})
+        self.assertEqual(dm3.last_known_ext_pwr, 1)
 
     def test_bridge_op_lock_order_cancel_safety_and_route_guards(self):
         import asyncio
@@ -435,6 +441,41 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         st_res = rch._stop_with_failsafe(SimpleNamespace(is_running=lambda: False), MagicMock(), lambda *_a, **_kw: {"success": True}, True)
         self.assertEqual((st_res["success"], st_res["docking"]), (True, True))
         self.assertEqual(asyncio.run(rch.h_wake(SimpleNamespace(app={"_rc_ctx": nav_ctx}))).status, 409)
+        self.assertEqual(bc.kin_lat_offset_m({"lds_lat_offset_m": "bad"}), 0.0135)
+        self.assertEqual(bc.kin_lat_offset_m({"lds_lat_offset_m": float("nan")}), 0.0135)
+        from robot_profiles import VACUUM_MODEL_PRESETS
+        for mid in ("generic_round", "generic_rect", "custom"):
+            self.assertEqual(VACUUM_MODEL_PRESETS[mid]["kinematics"]["lds_lat_offset_m"], 0.0)
+        nm_tok = SimpleNamespace(nav_state="idle", _nav_goal_gen=0, calibrator=None, stack_mode="nav", _nav_starting_cnt=0, _undock_cnt=0, docking_active=False)
+        tctx = {"mgr": nm_tok, "mission": SimpleNamespace(get_status=lambda: {"state": "idle"}), "calibrator": None}
+        p1, g1, b1 = bog.try_begin_nav_goal(tctx)
+        p2, g2, b2 = bog.try_begin_nav_goal(tctx)
+        self.assertIsNone(b1); self.assertIsNone(b2)
+        bog.revert_nav_goal_if_current(nm_tok, p1, g1)
+        self.assertEqual(nm_tok.nav_state, "navigating")
+        bog.revert_nav_goal_if_current(nm_tok, p2, g2)
+        self.assertEqual(nm_tok.nav_state, "navigating")
+        nm_tok.nav_state = "idle"
+        p3, g3, b3 = bog.try_begin_nav_goal(tctx)
+        self.assertIsNone(b3)
+        bog.revert_nav_goal_if_current(nm_tok, p3, g3)
+        self.assertEqual(nm_tok.nav_state, "idle")
+        self.assertIsNone(bog.try_begin_sleep_op(nm_tok, tctx["mission"]))
+        self.assertTrue(bog.sleep_is_active(nm_tok))
+        bog.end_sleep_op(nm_tok)
+        self.assertFalse(bog.sleep_is_active(nm_tok))
+        bog.begin_dock_flag(nm_tok); bog.begin_dock_flag(nm_tok)
+        bog.end_dock_flag(nm_tok)
+        self.assertTrue(nm_tok.docking_active)
+        bog.end_dock_flag(nm_tok)
+        self.assertFalse(nm_tok.docking_active)
+        self.assertTrue(sh._standby_op_busy(SimpleNamespace(_nav_starting_cnt=1), check_map_lock=False))
+        fs_res = rch._stop_dock_result({"success": True, "message": "Bridge asleep", "disengaged": True}, {"success": False, "message": "cal busy"}, running=True)
+        self.assertEqual((fs_res["success"], fs_res["docking"], fs_res["dock_error"]), (True, False, "cal busy"))
+        wd_mgr = SimpleNamespace(last_activity_ts=0.0, nav_state="idle", _nav_starting_cnt=0, _undock_cnt=0, docking_active=False, stop_stack=MagicMock(), get_logger=lambda: MagicMock())
+        rc_mod._check_nav_idle_timeout(wd_mgr, SimpleNamespace(get_status=lambda: {"state": "paused"}))
+        wd_mgr.stop_stack.assert_not_called()
+        self.assertIn("setting pose", rc_mod.nav_busy_msg({"mgr": SimpleNamespace(_nav_starting_cnt=0, _undock_cnt=0, stack_mode="mapping", docking_active=False, calibrator=None), "mission": SimpleNamespace(get_status=lambda: {"state": "idle"}), "calibrator": None}, action="setting pose"))
 
 
 if __name__ == "__main__":

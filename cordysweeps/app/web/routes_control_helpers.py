@@ -17,7 +17,9 @@ async def run_bg(fn, *args):
     return await asyncio.get_running_loop().run_in_executor(None, fn, *args)
 
 
-def is_returning_state(mgr, ms: dict) -> bool: return bool(mgr.docking_active) or (ms["state"] == "running" and "returning to dock" in (ms.get("message") or "").lower())
+def is_returning_state(mgr, ms: dict) -> bool:
+    from web.bridge_op_guards import dock_is_active
+    return dock_is_active(mgr) or (ms["state"] == "running" and "returning to dock" in (ms.get("message") or "").lower())
 def is_error_top_state(mgr, s: dict, ms_st: str) -> bool: return bool(mgr.error_state or ms_st in ("fault", "error") or s.get("wheel_drops"))
 def derive_top_state(mgr, live: dict, ms: dict, eff_ext_pwr=None, eff_chg=None) -> str:
     s, ms_st = live["status"], ms["state"]
@@ -156,10 +158,12 @@ def live_or_static_meta(mgr):
 
 
 def sleep_stack(mgr, mission=None) -> dict:
-    from web.bridge_op_guards import sleep_stack_busy_msg
-    if (busy := sleep_stack_busy_msg(mgr, mission)) is not None: return {"success": False, "message": busy, "_status": 409}
-    if not mgr.is_running(): return {"success": True, "message": "Already in standby"}
-    return {"success": False, "message": "Sleep bridge before putting stack to standby"} if mgr.get_live_state(force=True)["status"].get("engaged") else mgr.stop_stack()
+    from web.bridge_op_guards import end_sleep_op, try_begin_sleep_op
+    if (busy := try_begin_sleep_op(mgr, mission)) is not None: return {"success": False, "message": busy, "_status": 409}
+    try:
+        if not mgr.is_running(): return {"success": True, "message": "Already in standby"}
+        return {"success": False, "message": "Sleep bridge before putting stack to standby"} if mgr.get_live_state(force=True)["status"].get("engaged") else mgr.stop_stack()
+    finally: end_sleep_op(mgr)
 
 
 def _slim_preview(preview):
@@ -416,20 +420,22 @@ def _call_stop_driver_safe(mgr) -> dict:
         mgr.disengage(); return {"success": True, "message": "Stop RPC failed; bridge safely put to sleep", "disengaged": True}
     return res
 def _stop_with_failsafe(mgr, mission, start_dock_fn, dock_after: bool) -> dict:
-    mission.cancel()
-    if dock_after and not mgr.is_running(): return _maybe_start_stop_dock(start_dock_fn, mgr, mission, {"success": True, "message": "Returning to dock..."}, True)
-    return _maybe_start_stop_dock(start_dock_fn, mgr, mission, _call_stop_driver_safe(mgr), dock_after)
+    mission.cancel(); was_running = mgr.is_running()
+    if dock_after and not was_running: return _maybe_start_stop_dock(start_dock_fn, mgr, mission, {"success": True, "message": "Returning to dock..."}, True, was_running=False)
+    return _maybe_start_stop_dock(start_dock_fn, mgr, mission, _call_stop_driver_safe(mgr), dock_after, was_running=was_running)
 async def h_stop(request):
     from web.routes_map_helpers import read_strict_json_bool
     dock_after, err = await read_strict_json_bool(request, "dock", False)
     if err is not None: return web.json_response({"error": err}, status=400)
     c = _ctx(request); return web.json_response(await run_bg(_stop_with_failsafe, c["mgr"], c["mission"], c["start_dock"], dock_after))
-def _dock_refused_result(base: dict, err: str, running: bool) -> dict: return {**base, "docking": False, "dock_error": err} if running else {**base, "success": False, "message": err, "docking": False, "dock_error": err}
+def _dock_refused_result(base: dict, err: str, running: bool) -> dict:
+    return {**base, "docking": False, "dock_error": err} if running else {**base, "success": False, "message": err, "docking": False, "dock_error": err}
 def _stop_dock_result(base: dict, dock_res, running: bool = True) -> dict:
     return _dock_refused_result(base, dock_res.get("message") or "Dock refused", running) if (isinstance(dock_res, dict) and dock_res.get("success") is False) else {**base, "docking": True}
-def _maybe_start_stop_dock(start_dock_fn, mgr, mission, res, dock_after: bool) -> dict:
+def _maybe_start_stop_dock(start_dock_fn, mgr, mission, res, dock_after: bool, was_running=None) -> dict:
     if not dock_after: return res
-    return _stop_dock_result(res if isinstance(res, dict) else {"success": True}, start_dock_fn(mgr, mission, "stop dock", blocking=False), mgr.is_running())
+    eff_run = mgr.is_running() if was_running is None else bool(was_running)
+    return _stop_dock_result(res if isinstance(res, dict) else {"success": True}, start_dock_fn(mgr, mission, "stop dock", blocking=False), eff_run)
 
 
 def _finite_coord(val, default=None):
@@ -446,9 +452,10 @@ def _parse_pose_req(d, req_xy: bool):
     from web.routes_map_helpers import parse_bool_opt
     return x, y, _finite_coord(d.get("yaw"), 0.0), parse_bool_opt(d, "has_yaw", d.get("yaw") is not None)
 def _nav_goal_locked(ctx: dict, x: float, y: float, yaw: float, has_yaw: bool) -> dict:
-    from web.bridge_op_guards import nav_goal_locked_busy_msg
-    if (busy := nav_goal_locked_busy_msg(ctx)) is not None: return {"success": False, "message": busy, "_status": 409}
-    return ctx["mgr"].send_nav_goal(x, y, yaw, has_yaw)
+    from web.bridge_op_guards import try_begin_nav_goal
+    prev, gen, busy = try_begin_nav_goal(ctx)
+    if busy is not None: return {"success": False, "message": busy, "_status": 409}
+    return ctx["mgr"].send_nav_goal(x, y, yaw, has_yaw, _nav_token=(prev, gen))
 async def h_nav(request):
     from web.routes_control import nav_busy_msg; ctx = _ctx(request)
     if (busy := nav_busy_msg(ctx)) is not None: return web.json_response({"success": False, "message": busy}, status=409)
@@ -464,7 +471,7 @@ def _initialpose_locked(ctx: dict, x: float, y: float, yaw: float) -> dict:
     finally: _MAPPING_OP_LOCK.release()
 async def h_initialpose(request):
     from web.routes_control import nav_busy_msg; ctx = _ctx(request)
-    if (busy := nav_busy_msg(ctx)) is not None: return web.json_response({"success": False, "message": busy}, status=409)
+    if (busy := nav_busy_msg(ctx, action="setting pose")) is not None: return web.json_response({"success": False, "message": busy}, status=409)
     if getattr(ctx["mgr"], "nav_state", "") == "navigating": return web.json_response({"success": False, "message": "Stop active navigation before setting pose"}, status=409)
     try: x, y, yaw, _ = _parse_pose_req(await request.json(), False)
     except Exception as exc: return web.json_response({"error": f"Invalid initialpose payload: {exc}"}, status=400)

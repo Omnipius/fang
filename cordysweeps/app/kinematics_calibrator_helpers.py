@@ -170,6 +170,8 @@ def apply_env_kinematics_defaults(out: dict):
     _apply_env_choice(out, "NEATO_WALL_SENSOR", "wall_sensor", ("right", "left", "none"))
 
 
+def esphome_http_switch_enabled() -> bool:
+    return os.environ.get("NEATO_ESPHOME_HTTP_SWITCH", "").strip().lower() in ("1", "true", "yes", "on")
 def esphome_http_switch(host: str, action: str) -> bool:
     """Toggle an ESPHome nav2_bridge switch over LAN HTTP when Supervisor is unavailable."""
     clean_host = str(host or "").strip()

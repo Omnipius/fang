@@ -21,6 +21,13 @@ inline bool is_docked_power() {
   return ext_pwr == 1 || vext_v >= 10.0f;
 }
 
+inline void apply_vext_hysteresis(float vext, int raw_ext = -1) {
+  vext_v = vext;
+  if (vext >= 10.0f) ext_pwr = 1;
+  else if (vext < 5.0f) ext_pwr = 0;
+  else if (raw_ext >= 0) ext_pwr = (raw_ext == 1) ? 1 : 0;
+}
+
 inline void lds_ray_body_xy(int deg, float rm, float &bx, float &by) {
   float px_raw = rm * lut_cos_deg[deg];
   float py_raw = rm * lut_sin_deg[deg];
@@ -682,14 +689,7 @@ inline void parse_charger(esphome::uart::UARTComponent *uart, const std::string 
   if (raw_vext >= 0.0f || raw_ext >= 0) auto_power_polled = true;
   if (!analog_seen) {
     if (raw_vext >= 0.0f) {
-      vext_v = raw_vext;
-      if (raw_vext >= 10.0f) {
-        ext_pwr = 1;
-      } else if (raw_vext < 5.0f) {
-        ext_pwr = 0;
-      } else {
-        ext_pwr = (raw_ext == 1) ? 1 : 0;
-      }
+      apply_vext_hysteresis(raw_vext, raw_ext);
     } else if (raw_ext >= 0) {
       ext_pwr = (raw_ext == 1) ? 1 : 0;
       if (ext_pwr == 0) vext_v = 0.0f;
@@ -771,10 +771,10 @@ inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::
     while (ll > 0 && (*lp == '\r' || *lp == ' ')) { lp++; ll--; }
     if (ll > 19 && strncmp(lp, "ExternalVoltage,mV,", 19) == 0) {
       float mv = 0.0f;
-      if (parse_finite_float(lp + 19, mv)) { vext_v = mv * 0.001f; ext_pwr = (vext_v >= 10.0f) ? 1 : 0; analog_seen = true; auto_power_polled = true; }
+      if (parse_finite_float(lp + 19, mv)) { apply_vext_hysteresis(mv * 0.001f); analog_seen = true; auto_power_polled = true; }
     } else if (ll > 20 && strncmp(lp, "ExternalVoltageInmV,", 20) == 0) {
       float mv = 0.0f;
-      if (parse_finite_float(lp + 20, mv)) { vext_v = mv * 0.001f; ext_pwr = (vext_v >= 10.0f) ? 1 : 0; analog_seen = true; auto_power_polled = true; }
+      if (parse_finite_float(lp + 20, mv)) { apply_vext_hysteresis(mv * 0.001f); analog_seen = true; auto_power_polled = true; }
     } else if (ll > 14 && strncmp(lp, "WallSensor,mm,", 14) == 0) {
       float v = 0.0f;
       if (parse_finite_float(lp + 14, v)) { wall_sensor_mm = v; wall_sensor_ms = now_ms; if (wall_sensor_side != 0) cap_wall_sensor = true; }
@@ -920,7 +920,20 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
     float inv_s = 1.0f / (1.0f + 0.5f * u * u);
     float px = (px_raw + py_raw * u) * inv_s;
     float py = (py_raw - px_raw * u) * inv_s;
-    if (px > fb_x_min && fabsf(py + laser_y_offset) <= (d_half_w - 0.005f) && px < lds_scan_front_box_sym) lds_scan_front_box_sym = px;
+    float by_body = py + laser_y_offset;
+    float sym_lim = chassis_eff_half_w() - 0.005f;
+    if (fabsf(by_body) <= sym_lim) {
+      float sym_px = px;
+      bool sym_ok = (px > fb_x_min);
+      if (chassis_is_round) {
+        float bx_body = px + laser_x_offset;
+        float r_b = chassis_eff_half_w();
+        float arc_x = sqrtf(fmaxf(0.0f, r_b * r_b - by_body * by_body));
+        sym_px = t_front + (bx_body - arc_x);
+        sym_ok = (bx_body > 0.0f && sym_px > fb_x_min);
+      }
+      if (sym_ok && sym_px < lds_scan_front_box_sym) lds_scan_front_box_sym = sym_px;
+    }
     float ry_pt = -side_s * (py + laser_y_offset);
     float fb_wall_max = (px > fmaxf(0.06f, t_front - 0.105f)) ? (d_half_w - 0.022f) : (d_half_w - 0.004f);
     if (px > fb_x_min && ry_pt <= fb_wall_max && ry_pt >= -(d_half_w + 0.010f)) {
@@ -1254,10 +1267,7 @@ inline void sniff_standalone_interlocks(esphome::uart::UARTComponent *uart, cons
     raw_wheel_drop = false; wheel_drops = false;
   }
   if (raw_vext >= 0.0f) {
-    vext_v = raw_vext;
-    if (raw_vext >= 10.0f) ext_pwr = 1;
-    else if (raw_vext < 5.0f) ext_pwr = 0;
-    else ext_pwr = (raw_ext == 1) ? 1 : 0;
+    apply_vext_hysteresis(raw_vext, raw_ext);
   } else if (raw_ext >= 0) {
     ext_pwr = (raw_ext == 1) ? 1 : 0;
     if (ext_pwr == 0) vext_v = 0.0f;

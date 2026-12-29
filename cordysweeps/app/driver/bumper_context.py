@@ -263,7 +263,8 @@ def _side_ray_skip(ranges: list, d: int, blind_sectors) -> bool:
 
 
 def kin_lat_offset_m(kin) -> float:
-    return float(kin.get("lds_lat_offset_m", 0.0135)) if isinstance(kin, dict) else 0.0135
+    from chassis_geom import _opt_float
+    return _opt_float(kin, "lds_lat_offset_m", 0.0135, lo=-0.20, hi=0.20)
 
 
 def lds_ray_body_xy(r: float, deg: int, lx_off: float, ly_off: float = 0.0, lat_off: float = 0.0) -> tuple:

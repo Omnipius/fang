@@ -290,10 +290,11 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         return None
 
     def _start_conflict_err(self, remap_mode: bool):
+        from web.bridge_op_guards import calib_nav_busy_nonblocking
         from web.routes_control import _bridge_startup_busy_msg_locked
         if (busy := _bridge_startup_busy_msg_locked(self.mgr)) is not None:
             return {"success": False, "message": busy, "_status": 409}
-        if getattr(getattr(self.mgr, "calibrator", None), "active", False) is True:
+        if calib_nav_busy_nonblocking({"calibrator": getattr(self.mgr, "calibrator", None)}, self.mgr):
             return {"success": False, "message": "Stop hardware calibration before cleaning", "_status": 409}
         return self._start_job_conflict_err(remap_mode)
 
