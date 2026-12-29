@@ -233,7 +233,7 @@ def _sync_keepout_and_publish(mgr) -> dict:
         return mgr.sync_keepout_mask()
     except (OSError, RuntimeError) as exc:
         mgr.keepout_sync_ok, mgr.keepout_sync_msg = False, str(exc)
-        return {"keepout_sync_ok": False, "keepout_sync_msg": str(exc)}
+        return {"keepout_sync_ok": False, "keepout_sync_msg": str(exc), "nav2_reload_ok": False, "message": str(exc)}
     finally:
         _publish_discovery(mgr)
 

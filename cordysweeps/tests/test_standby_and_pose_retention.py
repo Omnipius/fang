@@ -195,6 +195,29 @@ class PoseRetentionTests(unittest.TestCase):
         apply_telem_power_and_drops(node, False, 1, 2, 0.0)
         apply_telem_power_and_drops(node, False, 1, 2, 0.0)
         self.assertEqual(snaps, [1])
+        # Transient wheel drop or settling velocity while idle does not burn the snap
+        apply_telem_power_and_drops(node, False, 0, 0, 0.0)
+        apply_telem_power_and_drops(node, True, 1, 0, 0.0)
+        apply_telem_power_and_drops(node, False, 1, 0, 0.05)
+        self.assertEqual(snaps, [1])
+        apply_telem_power_and_drops(node, False, 1, 0, 0.0)
+        apply_telem_power_and_drops(node, False, 1, 0, 0.0)
+        self.assertEqual(snaps, [1, 1])
+
+    def test_unengaged_running_driver_ignores_default_ext_pwr_and_recharge_switch_guard(self):
+        from web import mission_helpers_ops
+        mgr = _make_pose_mgr()
+        mgr.is_running = lambda: True
+        mgr.last_known_ext_pwr, mgr._dock_snap_ext_pwr, mgr._ha_standby_ts = 1, 1, 1e9
+        _fv, _lf, ep = rch.resolve_standby_telemetry(mgr, {"engaged": False, "passive_mapping": False, "ext_pwr": 0, "fuel_valid": False})
+        self.assertEqual((ep, mgr.last_known_ext_pwr, mgr._dock_snap_ext_pwr), (1, 1, 1))
+        runner = SimpleNamespace(cancel_ev=threading.Event(), mgr=SimpleNamespace(docking_active=False, calib_active=False, calibrator=None, _engage_handshake_active=False, stack_mode="standby", latest_status={"engaged": False}))
+        self.assertTrue(mission_helpers_ops._recharge_can_turn_off_switch(runner))
+        runner.cancel_ev.set()
+        self.assertFalse(mission_helpers_ops._recharge_can_turn_off_switch(runner))
+        runner.cancel_ev.clear()
+        runner.mgr.latest_status["engaged"] = True
+        self.assertFalse(mission_helpers_ops._recharge_can_turn_off_switch(runner))
 
     def test_tcp_standby_docking_guard_switch_off_callback_and_bridge_switch_fallback(self):
         from web import standby_helpers, mission_helpers_ops

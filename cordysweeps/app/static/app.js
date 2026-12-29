@@ -2042,7 +2042,9 @@ function floorChangedAbort(myEp) {
   return true;
 }
 function warnKeepoutSync(r) {
-  if (r && r.keepout_sync_ok === false) showToast(r.keepout_sync_msg || 'Keep-out mask sync failed');
+  if (r && (r.keepout_sync_ok === false || r.nav2_reload_ok === false)) {
+    showToast(r.keepout_sync_msg || r.message || 'Keep-out mask sync failed');
+  }
 }
 async function finishZoneDel(r, myEp) {
   if (r && r.success !== false) { warnKeepoutSync(r); await finishZoneMutation(myEp); return; }
@@ -2602,7 +2604,7 @@ function formatHeaderStatus(s, err) {
   return s.engaged ? ['Ready', 'ok'] : ['Standby', ''];
 }
 function batteryStatusSuffix(s, hideDocked = false) {
-  if (s.charging_active || (!s.engaged && st.last_known_charging === 1)) return ' (Charging)';
+  if (s.charging_active || (!s.engaged && st.last_known_charging === 1 && isRobotDocked(s))) return ' (Charging)';
   return (!hideDocked && isRobotDocked(s)) ? ' (Docked)' : '';
 }
 function formatCachedFuelBadge(s, suffix) {

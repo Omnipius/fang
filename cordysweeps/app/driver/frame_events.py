@@ -315,7 +315,7 @@ class FrameEventsMixin:
             self._handle_cliff_meta_ev(ev)
 
     def _handle_cliff_meta_ev(self, ev: str):
-        if not ev.startswith("CLIFF"):
+        if not ev.startswith("CLIFF "):
             return
         self.vacuum_on = False
         self.brush_on = False

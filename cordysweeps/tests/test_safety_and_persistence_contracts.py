@@ -345,8 +345,20 @@ class SafetyAndPersistenceContractTests(unittest.TestCase):
         self.assertIn("!is_docked_power()", sched)
         self.assertIn("reject_if_cliff_hold()", tcp)
         self.assertIn('#E CLIFF_HOLD', tcp)
+        self.assertGreaterEqual(tcp.count("if (reject_if_cliff_hold()) return;"), 9)
+        self.assertIn("if (activates && reject_if_cliff_hold())", tcp)
+        self.assertLess(tcp.index("raw_clean_motor_mask &= (uint8_t) ~final_off_mask;"), tcp.index("if (activates && reject_if_cliff_hold())"))
         sb = tcp[tcp.index('if (starts_with(line, "#SIDE_BRUSH "))'):]
         self.assertIn('emit_frame("#E MOTOR_INTERLOCK side_brush\\x1A");\n      return;', sb)
+
+    def test_cliff_hold_event_ignored_without_stamping_or_cancelling(self):
+        from driver.frame_events import FrameEventsMixin
+        drv = types.SimpleNamespace(vacuum_on=True, brush_on=True, side_brush_on=True, last_error="Cliff hazard (CLIFF L 90)", _stamp_cliff_hazard=MagicMock(), _signal_event_attr=MagicMock())
+        FrameEventsMixin._handle_cliff_meta_ev(drv, "CLIFF_HOLD")
+        drv._stamp_cliff_hazard.assert_not_called()
+        drv._signal_event_attr.assert_not_called()
+        self.assertEqual(drv.last_error, "Cliff hazard (CLIFF L 90)")
+        self.assertTrue(drv.vacuum_on)
 
     def test_floor_mqtt_refresh_map_helpers_logging_robots_mqtt_and_port_overflow(self):
         from web import routes_map_helpers
@@ -406,6 +418,8 @@ class SafetyAndPersistenceContractTests(unittest.TestCase):
         self.assertEqual(routes_zones._run_with_zones_lock(routes_zones._dividers_del_locked, mgr, "d1")[1], 404)
         ko = routes_zones._sync_keepout_and_publish(mgr)
         self.assertFalse(ko["keepout_sync_ok"])
+        self.assertFalse(ko["nav2_reload_ok"])
+        self.assertEqual(ko["message"], "disk full")
         self.assertFalse(mgr.keepout_sync_ok)
 
     def test_tcp_session_busy_skips_standby_poll_and_clear_err(self):

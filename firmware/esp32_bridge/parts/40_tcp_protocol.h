@@ -508,6 +508,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       vac_rearm_cnt = 0;
       emit_frame("#E MOTOR_INTERLOCK vac\x1A");
     } else {
+      if (reject_if_cliff_hold()) return;
       if (pct > 100) pct = 100;
       char cmd[48];
       snprintf(cmd, sizeof(cmd), "SetMotor VacuumOn VacuumSpeed %d", pct);
@@ -540,6 +541,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       brush_rearm_cnt = 0;
       emit_frame("#E MOTOR_INTERLOCK brush\x1A");
     } else {
+      if (reject_if_cliff_hold()) return;
       if (rpm < 100) rpm = 100;
       if (rpm > 3000) rpm = 3000;
       char cmd[48];
@@ -576,6 +578,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       emit_frame("#E MOTOR_INTERLOCK side_brush\x1A");
       return;
     } else {
+      if (reject_if_cliff_hold()) return;
       if (!cap_side_brush) {
         emit_frame("#E CAP_DISABLED side_brush\x1A");
         return;
@@ -712,7 +715,6 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     uint8_t final_on_mask = 0, final_off_mask = 0;
     analyze_raw_clean_motor_cmd(line, final_on_mask, final_off_mask);
     bool activates = wheel_nz || aux_has_wheel_activate(line) || (final_on_mask != 0);
-    if (activates && (wheel_nz || aux_has_wheel_activate(line)) && reject_if_cliff_hold()) return;
     if (final_off_mask & RAW_CLEAN_VAC) { desired_vac_pct = 0; vac_rearm_cnt = 0; clear_aux_matching("Vacuum"); }
     if (final_off_mask & RAW_CLEAN_BRUSH) { desired_brush_rpm = 0; brush_rearm_cnt = 0; clear_aux_matching("Brush", "SideBrush"); }
     if (final_off_mask & RAW_CLEAN_SIDE) { desired_side_brush_pct = 0; side_brush_rearm_cnt = 0; clear_aux_matching("SideBrush"); }
@@ -721,6 +723,15 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       pending_clean_off_mask |= final_off_mask;
     }
     bool managed_wheel_stop = managed_mode && has_wheel_cmd && !wheel_nz;
+    if (activates && reject_if_cliff_hold()) {
+      if (managed_wheel_stop) {
+        rear_clear_until_ms = 0;
+        clear_aux_wheel_cmds();
+        if (auto_mode) reset_auto_motion_for_raw_wheels();
+        pending_stop_wheels = true;
+      }
+      return;
+    }
     if (managed_mode && ((final_on_mask & RAW_CLEAN_SIDE) != 0) && !cap_side_brush) {
       if (managed_wheel_stop) {
         rear_clear_until_ms = 0;

@@ -196,7 +196,10 @@ def maybe_snap_docked_pose_on_ext_pwr(node, streak: int, mode: int = 0, vx_s: fl
 
 
 def apply_telem_power_and_drops(node, wd: bool, ep: int, mode: int = 0, vx_s: float = 0.0) -> None:
-    streak = (int(getattr(node, "_ext_pwr_on_streak", 0) or 0) + 1) if ep == 1 else 0
-    node._ext_pwr_on_streak = streak
     node.wheel_drops, node.ext_pwr = wd, ep
+    if ep != 1 or (_dock_snap_mode_ok(node, mode) and not _dock_snap_safe(node, vx_s)):
+        node._ext_pwr_on_streak = 0
+        return
+    streak = int(getattr(node, "_ext_pwr_on_streak", 0) or 0) + 1
+    node._ext_pwr_on_streak = streak
     maybe_snap_docked_pose_on_ext_pwr(node, streak, mode, vx_s)

@@ -166,23 +166,6 @@ def _refresh_ha_standby_cache(mgr) -> None:
     refresh_standby_cache(mgr)
 
 
-def _live_ext_pwr_override(mgr, st: dict):
-    fn = getattr(mgr, "is_running", None)
-    if callable(fn) and fn() and st.get("ext_pwr") in (0, 1):
-        ep = int(st["ext_pwr"])
-        mgr.last_known_ext_pwr = ep
-        return ep
-    return None
-
-
-def _standby_or_live_ext_pwr(mgr, st: dict):
-    ep = _live_ext_pwr_override(mgr, st)
-    if ep is not None:
-        return ep
-    _refresh_ha_standby_cache(mgr)
-    return getattr(mgr, "last_known_ext_pwr", None)
-
-
 def resolve_standby_telemetry(mgr, status: dict) -> tuple:
     from web.standby_helpers import sync_docked_pose_on_ext_pwr, update_last_known_fuel
     st = status or {}
@@ -193,7 +176,8 @@ def resolve_standby_telemetry(mgr, status: dict) -> tuple:
             mgr.last_known_ext_pwr = int(ep)
         return bool(st.get("fuel_valid")), update_last_known_fuel(mgr, st), ep
     update_last_known_fuel(mgr, st)
-    ep = _standby_or_live_ext_pwr(mgr, st)
+    _refresh_ha_standby_cache(mgr)
+    ep = getattr(mgr, "last_known_ext_pwr", None)
     sync_docked_pose_on_ext_pwr(mgr, st, ep)
     return bool(st.get("fuel_valid")), getattr(mgr, "last_known_fuel_pct", None), ep
 

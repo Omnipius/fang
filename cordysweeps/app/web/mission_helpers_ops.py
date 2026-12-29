@@ -271,9 +271,23 @@ def _charger_flag_str(val) -> str:
     return "off" if str(val or "").strip() == "0" else "unknown"
 
 
+def _recharge_mgr_idle_for_off(mgr) -> bool:
+    from web.standby_helpers import _calibrator_or_handshake_busy
+    if getattr(mgr, "docking_active", False) or _calibrator_or_handshake_busy(mgr):
+        return False
+    return getattr(mgr, "stack_mode", "") not in ("mapping", "remap")
+
+
+def _recharge_can_turn_off_switch(runner) -> bool:
+    if runner.cancel_ev.is_set() or not _recharge_mgr_idle_for_off(runner.mgr):
+        return False
+    st = getattr(runner.mgr, "latest_status", None) or {}
+    return not (st.get("engaged") or st.get("passive_mapping"))
+
+
 def _tcp_recharge_reading(runner, parse_float, valid_fuel):
     host, port = _robot_host_port(runner.mgr)
-    kv = poll_charger_via_tcp(host, port)
+    kv = poll_charger_via_tcp(host, port, should_turn_off_fn=lambda: _recharge_can_turn_off_switch(runner))
     raw_fuel = valid_fuel(parse_float(kv.get("FuelPercent")))
     if raw_fuel is None:
         return None

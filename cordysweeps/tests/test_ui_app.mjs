@@ -4142,9 +4142,13 @@ test('Auto-cal stays enabled when idle awake, robot edit sends diff only, zone 4
   vm.runInContext('st = { stack_mode: "ready", nav_state: "idle", status: { engaged: false, ext_pwr: 0 }, mission: { state: "idle" } };', sandbox);
   sandbox.syncButtonStates();
   assert.equal(getEl('btn_disengage').disabled, false);
-  // Keepout sync warning toast & diagnostic badge
+  // Keepout sync warning toast & diagnostic badge (covers both keepout_sync_ok and nav2_reload_ok)
   sandbox.warnKeepoutSync({ keepout_sync_ok: false, keepout_sync_msg: 'Disk full' });
+  sandbox.warnKeepoutSync({ nav2_reload_ok: false, message: 'Reload failed' });
   assert.equal(toasts.includes('Disk full'), true);
+  assert.equal(toasts.includes('Reload failed'), true);
+  vm.runInContext('st.last_known_charging = 1; st.last_known_ext_pwr = 0;', sandbox);
+  assert.equal(sandbox.batteryStatusSuffix({ engaged: false, ext_pwr: 0 }), '');
   vm.runInContext('st.keepout_sync = { ok: false, message: "Mask failed" };', sandbox);
   sandbox.renderDiagnosticBadges({ engaged: false }, null);
   assert.equal(getEl('diag_badges').children.some((c) => c.textContent === 'Mask failed'), true);
