@@ -583,8 +583,7 @@ async function apiRequest(url, body = null, method = 'POST', reqOpts = {}) {
 function handleCallApiError(url, e, silentToast = false) {
   if (isAbortError(e)) return { success: false, aborted: true };
   const msg = `Request failed (${url}): ${e.message || e}`;
-  setFoot(msg);
-  if (!silentToast) showToast(msg);
+  if (!silentToast) { setFoot(msg); showToast(msg); }
   if (e?.status === 409) void poll();
   return { success: false, error: msg, message: msg, status: e?.status };
 }
@@ -595,15 +594,13 @@ function formatFailMsg(url, r) {
 }
 function handleCallApiFail(url, r, silentToast) {
   const msg = formatFailMsg(url, r);
-  setFoot(msg);
-  if (!silentToast) showToast(msg);
+  if (!silentToast) { setFoot(msg); showToast(msg); }
 }
 function handleStopDockError(r, silentToast) {
   if (!r || r.docking !== false || !r.dock_error) return false;
   const hasPrefix = r.message && !r.message.includes(r.dock_error);
   const msg = hasPrefix ? `${r.message} — ${r.dock_error}` : (r.message || r.dock_error);
-  setFoot(msg);
-  if (!silentToast) showToast(msg);
+  if (!silentToast) { setFoot(msg); showToast(msg); }
   return true;
 }
 async function callApi(url, body = null, method = 'POST', reqOpts = {}) {
@@ -611,7 +608,7 @@ async function callApi(url, body = null, method = 'POST', reqOpts = {}) {
   try {
     const r = await apiRequest(url, body, method, reqOpts);
     if (r && r.success === false) handleCallApiFail(url, r, silentToast);
-    else if (!handleStopDockError(r, silentToast) && r && r.message) setFoot(r.message);
+    else if (!handleStopDockError(r, silentToast) && r && r.message && !silentToast) setFoot(r.message);
     void poll();
     return r;
   } catch (e) {
@@ -2015,9 +2012,9 @@ async function saveMap() {
     const r = await callApi('api/mapping/save', {});
     if (!r || r.success === false) return;
     warnKeepoutSync(r);
-    await loadMetaSafe();
+    const metaOk = await loadMetaSafe();
     refreshMapImgAt(buildMapUrl('t=' + Date.now()));
-    if (r.dock_calibration) {
+    if (metaOk && r.dock_calibration) {
       setFoot(`${r.message} | Dock cal: wall=${r.dock_calibration.dock_wall_target_m}m rear=${r.dock_calibration.dock_rear_angle_deg}deg`);
     }
   });

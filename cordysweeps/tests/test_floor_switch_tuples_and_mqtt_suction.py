@@ -125,6 +125,8 @@ class TestFloorSwitchTuplesAndMqttSuctionBackend(unittest.TestCase):
                 rupd_ok = await rr._h_robots_update(mgr, None, cal, _FakeReq({"host": "10.0.0.9"}, {"id": "default"}))
                 self.assertEqual(rupd_ok.status, 200)
                 mgr.stop_stack.assert_called_once()
+                self.assertEqual(cal.draft, {})
+                cal.draft = {"fw": 0.1}
                 running[0] = True; mgr.stop_stack.reset_mock()
                 cal.active = True
                 rupd_cal = await rr._h_robots_update(mgr, None, cal, _FakeReq({"host": "10.0.0.10"}, {"id": "default"}))

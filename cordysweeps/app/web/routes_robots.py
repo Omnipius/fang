@@ -111,14 +111,12 @@ def _sync_active_mgr_fields(mgr, calibrator, robot: dict, clear_draft: bool = Fa
     sync_mqtt_robot_name(mgr, robot.get("name")); _forward_suction_preset(mgr, (robot.get("tuning") or {}).get("suction_preset"))
 
 
-def _calib_write_busy_msg(mgr, mission, calibrator) -> str:
-    if getattr(calibrator, "active", False) is True:
-        return "Stop active calibration step before changing calibration"
-    if mgr is None:
-        return ""
-    if _floor_switch_busy(mgr, mission):
-        return "Stop active job before changing calibration"
+def _calib_mgr_busy_msg(mgr, mission) -> str:
+    if _floor_switch_busy(mgr, mission): return "Stop active job before changing calibration"
+    if getattr(mgr, "_bridge_switch_dirty", False) is True: return "Previous bridge switch did not turn off; retry disengage before changing calibration"
     return "Stop running stack before changing calibration" if _mgr_is_running(mgr) else ""
+def _calib_write_busy_msg(mgr, mission, calibrator) -> str:
+    return "Stop active calibration step before changing calibration" if getattr(calibrator, "active", False) is True else ("" if mgr is None else _calib_mgr_busy_msg(mgr, mission))
 
 
 def _set_calib_attr(calibrator, attr: str, val) -> None:
@@ -214,23 +212,25 @@ async def _h_robots_create(_mgr, request):
 
 def _existing_active_robot(rid: str):
     return _find_robot_entry(list_robots().get("robots") or [], rid) if is_active_robot_id(rid) else None
-def _sync_updated_robot(mgr, calibrator, rid: str, robot: dict, model_chg: bool, listing: dict) -> None:
+def _sync_updated_robot(mgr, mission, calibrator, rid: str, robot: dict, chg: bool, listing: dict) -> None:
     if listing.get("active_robot") != rid: return
-    _sync_active_mgr_fields(mgr, calibrator, robot, clear_draft=model_chg)
-    if model_chg: _invalidate_preview(mgr)
+    from web.routes_floors import reset_shared_floor_robot_state
+    _sync_active_mgr_fields(mgr, calibrator, robot, clear_draft=chg)
+    if chg: _invalidate_preview(mgr); reset_shared_floor_robot_state(mgr, mission, {"id": "__prev__"}, robot, False)
 def _robot_edit_busy_msg(mgr, mission, calibrator) -> str:
     if getattr(calibrator, "active", False) is True: return "Stop active calibration step before editing the active robot"
     return "Stop active job before editing the active robot" if (mgr is not None and _floor_switch_busy(mgr, mission)) else ""
+def _prep_target_edit(mgr, mission, calibrator, chg: bool) -> None:
+    if not chg: return
+    if (busy := _robot_edit_busy_msg(mgr, mission, calibrator)): raise RuntimeError(busy)
+    _stop_stack_if_running(mgr)
 def _update_robot_locked(mgr, mission, calibrator, rid: str, body: dict) -> tuple:
     from robot_profiles import validate_robot_update; from web.routes_map import _MAPPING_OP_LOCK
     if not _MAPPING_OP_LOCK.acquire(blocking=False): raise RuntimeError("Another mapping or robot operation is in progress")
     try:
-        validate_robot_update(rid, body)
-        chg, model_chg = robot_target_changes(_existing_active_robot(rid), body)
-        if chg and (busy := _robot_edit_busy_msg(mgr, mission, calibrator)): raise RuntimeError(busy)
-        if chg: _stop_stack_if_running(mgr)
-        robot = update_robot(rid, body); listing = list_robots(); _sync_updated_robot(mgr, calibrator, rid, robot, model_chg, listing)
-        return robot, listing
+        validate_robot_update(rid, body); chg, model_chg = robot_target_changes(_existing_active_robot(rid), body)
+        _prep_target_edit(mgr, mission, calibrator, chg); robot = update_robot(rid, body); listing = list_robots()
+        _sync_updated_robot(mgr, mission, calibrator, rid, robot, chg or model_chg, listing); return robot, listing
     finally: _MAPPING_OP_LOCK.release()
 
 

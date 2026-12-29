@@ -72,6 +72,8 @@ def _pose_jump_m(pre_xy, live_st: dict) -> float:
 def _disconnect_hazard_reason(live_st: dict) -> Optional[tuple]:
     from web.brush_guard import _ext_power_active
     from web.config import status_hazard_active
+    if live_st.get("engaged") is False:
+        return ("[RECOVER_DISCONNECT] Robot disengaged after reconnect — aborting mission cleanly", "disengaged")
     if _ext_power_active(live_st) or status_hazard_active(live_st):
         return ("[RECOVER_DISCONNECT] Robot is back on dock / wheel drop after disconnect — aborting mission cleanly", "on dock")
     return None

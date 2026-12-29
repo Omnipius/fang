@@ -225,9 +225,9 @@ class MissionPhasesMixin:
     def _exec_corner_action(self, rs: dict, act: str, wp: dict, label: str):
         path, payload, timeout = corner_action_req(act, wp)
         res = self.mgr.call_driver("POST", path, payload, timeout=timeout)
-        self._record_tracker_from_status(rs["tracker"], self.mgr.get_live_state(force=True)["status"], self._motors_desired_on or not (rs["vacuum"] or rs["brush"]))
-        if not res.get("success"):
-            self.mgr.get_logger().warning(f"{label} {act} note: {res}")
+        cur_after, stale_after = runner_fresh_status(self, force=True)
+        if not stale_after: self._record_tracker_from_status(rs["tracker"], cur_after, self._motors_desired_on or not (rs["vacuum"] or rs["brush"]))
+        if not res.get("success"): self.mgr.get_logger().warning(f"{label} {act} note: {res}")
         return res
 
     def _edge_wp_retry_covered(self, live_st: dict, target_wp: dict, rs: dict, mid_goal: bool) -> bool:

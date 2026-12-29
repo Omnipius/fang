@@ -304,7 +304,8 @@ class MissionStripesMixin:
         self._set_stripe_msg(rs, ctx, zname)
 
     def _live_pose_xy(self):
-        return live_pose_xy_from_status(self.mgr.get_live_state()["status"])
+        live = self.mgr.get_live_state()
+        return None if (isinstance(live, dict) and live.get("stale")) else live_pose_xy_from_status(live.get("status") if isinstance(live, dict) else {})
 
     def _stripe_wp_cleaned_ok(self, tracker, wp: dict, max_dist_m: float, min_ratio: float) -> bool:
         xy = self._live_pose_xy()
@@ -325,11 +326,13 @@ class MissionStripesMixin:
     def _stripe_retry_cleaned_ok(self, tracker, wp: dict, is_stepover: bool) -> bool: return (not is_stepover) and self._stripe_wp_cleaned_near(tracker, wp, 0.22, 0.95)
 
     def _retry_stripe_via_live_map(self, rs: dict, wp: dict, st: str, timeout_s: float, zname: str, idx: int, mid_goal: bool, is_stepover: bool = False) -> str:
+        from web.mission_phase_helpers import runner_fresh_status
+        live_st, is_stale = runner_fresh_status(self, force=False)
+        if is_stale: return "fault"
         if self._stripe_retry_cleaned_ok(rs["tracker"], wp, is_stepover):
             self.mgr.get_logger().info(f"[STRIPE_ALREADY_CLEANED] Skipping retry for {zname} stripe {idx + 1} (area already covered)")
             return "done:4"
-        if not self._should_retry_edge_waypoint_via_live_map(wp, st, str((self.mgr.get_live_state()["status"] or {}).get("last_error") or "")):
-            return st
+        if not self._should_retry_edge_waypoint_via_live_map(wp, st, str(live_st.get("last_error") or "")): return st
         self.mgr.get_logger().info(f"[STRIPE_REPLAN_ORIGINAL] Retrying {zname} stripe {idx + 1} via live map")
         self.mgr.send_nav_goal(wp["x"], wp["y"], wp["yaw"], has_yaw=False, line_start=None, mid_goal=mid_goal)
         return self._wait_nav_done(timeout_s=timeout_s, tracker=rs["tracker"], allow_eco=True, vacuum=rs["vacuum"], brush=rs["brush"], goal_xy=(wp["x"], wp["y"]), early_clean_ok=False)
@@ -401,7 +404,7 @@ class MissionStripesMixin:
         rr = self.mgr.call_driver("POST", "/internal/rotate", {"yaw": wp["yaw"], "wait_scan": True}, timeout=28.0)
         live_after = self.mgr.get_live_state(force=True)
         cur_after, stale_after = live_after["status"], bool(live_after.get("stale"))
-        self._record_tracker_from_status(rs["tracker"], cur_after, self._keep_motors_after_rotate(rs))
+        if not stale_after: self._record_tracker_from_status(rs["tracker"], cur_after, self._keep_motors_after_rotate(rs))
         stopped = self._post_rotate_stop_check(rs, zname, rr, cur_after, is_stale=stale_after)
         if stopped is not None:
             return stopped

@@ -234,13 +234,15 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         ev = sess.tick_motion(0.05)
         self.assertIn("#E BUMPER 2", ev)
         self.assertIn("#E DOCK_MISS", ev)
-        # Held bumper bit during dock_back still halts with #E DOCK_MISS; negative rem_mm ignored
+        # Held bumper bit during dock_back still halts with #E DOCK_MISS; negative rem_mm ignored when clear
+        ad.sensors["bmask"] = 0; sess._prev_bmask = 0
         self.assertEqual(sess.handle_line("#DOCK_BACK 400 25 20"), ["#ACK DOCK_BACK"])
         self.assertEqual(sess.handle_line("#VAC 70"), ["#E MOTOR_INTERLOCK vac"])
         self.assertEqual(sess.handle_line("#BRUSH 1200"), ["#E MOTOR_INTERLOCK brush"])
         self.assertEqual(sess.handle_line("#SIDE_BRUSH 50"), ["#E MOTOR_INTERLOCK side_brush"])
         sess.handle_line("#DOCK_STEER 0 25 -500")
         self.assertEqual(sess._motion["target"], -0.4)
+        ad.sensors["bmask"] = 2; sess._prev_bmask = 2
         self.assertIn("#E DOCK_MISS", sess.tick_motion(0.05))
         # step() setting ext_pwr + wheel_drops in same tick reports WHEEL_DROP, not DOCKED
         ad.sensors["bmask"] = 0; sess._prev_bmask = 0; ad.ext_pwr = 0; ad.vext_v = 0.0
@@ -339,3 +341,54 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         self.assertIsNone(mgr.error_state)
         diag.clear_error.assert_called_once()
         self.assertEqual((mgr.stack_mode, mgr.nav_state, mgr.has_known_pose, mission.state), ("standby", "standby", False, "idle"))
+
+    def test_dirty_switch_calib_guard_and_target_edit_resets_state(self):
+        from web.routes_robots import _calib_write_busy_msg, _sync_updated_robot
+        dirty_mgr = SimpleNamespace(_bridge_switch_dirty=True, is_running=lambda: False, active_zone_id=None)
+        self.assertIn("bridge switch", _calib_write_busy_msg(dirty_mgr, None, SimpleNamespace(active=False)))
+        diag = SimpleNamespace(clear_error=MagicMock())
+        mgr = SimpleNamespace(
+            preview_gen=1, last_preview={"w": 1}, error_state="old", last_motion_summary="bad",
+            stack_mode="error", nav_state="error", last_amcl=[1.0, 2.0, 0.5], has_known_pose=True,
+            _last_pose_save_ts=5.0, _last_saved_pose=[1.0, 2.0, 0.5], _dock_snap_ext_pwr=1,
+            _state_cache_val={"x": 1}, _state_cache_ts=9.0, latest_status={"amcl": [1.0, 2.0, 0.5]},
+            is_running=lambda: False, diag=diag, robot_host="old", robot_port=9100,
+            bridge_switch_entity="", robot_backend="esp32_bridge", active_robot_id="a", _robot_target_synced=True,
+        )
+        cal = SimpleNamespace(draft={"wheel_base_m": 0.25}, error="", message="", lock=None, robot_host="old", robot_port=9100, bridge_switch_entity="")
+        mission = SimpleNamespace(state="fault", message="err", active_tracker=None, completed_zones=set(), active_zones=[], active_zone_id=None, active_phase="", wp_index=0, wp_total=0)
+        _sync_updated_robot(mgr, mission, cal, "a", {"id": "a", "name": "A", "host": "new", "port": 9100}, True, {"active_robot": "a"})
+        self.assertEqual(cal.draft, {})
+        self.assertEqual(mgr.last_preview, {"waypoints": [], "segments": [], "stats": {}})
+        self.assertIsNone(mgr.error_state)
+        self.assertFalse(mgr.has_known_pose)
+        self.assertEqual(mission.state, "idle")
+        diag.clear_error.assert_called_once()
+
+    def test_stale_disconnect_drift_stripe_and_corner_creep_timeout(self):
+        from driver.motion_primitives import MotionPrimitivesMixin
+        from web.mission_helpers import MissionHelpersMixin
+        from web.mission_phase_helpers import disconnect_abort_reason
+        from web.mission_stripes import MissionStripesMixin
+        from firmware.rooted_vacuum_bridge import BridgeProtocolSession, LoopbackSimAdapter
+        self.assertEqual(disconnect_abort_reason((0, 0), {"engaged": False})[1], "disengaged")
+        stale_mgr = SimpleNamespace(get_live_state=lambda **_kw: {"status": {"amcl": [0, 0, 0], "last_error": ""}, "stale": True}, get_logger=lambda: MagicMock())
+        r = SimpleNamespace(mgr=stale_mgr, _stripe_retry_cleaned_ok=lambda *_a: False, _should_retry_edge_waypoint_via_live_map=lambda *_a: False)
+        self.assertIsNone(MissionStripesMixin._live_pose_xy(r))
+        self.assertEqual(MissionStripesMixin._retry_stripe_via_live_map(r, {"tracker": None}, {"x": 0, "y": 0, "yaw": 0}, "fail", 5.0, "R", 0, False), "fault")
+        self.assertTrue(MissionHelpersMixin._driver_drift_aborted(r, "done:6"))
+        mp = MotionPrimitivesMixin.__new__(MotionPrimitivesMixin)
+        mp.odom_x = mp.odom_y = 0.0; mp.engaged, mp.wheel_drops, mp.cliff_active = True, False, False
+        mp.ext_pwr, mp.vext_v, mp.sock = 0, 0.0, object()
+        mp.goal_cancel_ev, mp.stalled_ev, mp.snag_ev, mp.move_done_ev, mp.uart_fault_ev, mp.obstacle_ev, mp.bumper_ev = (threading.Event() for _ in range(7))
+        mp._send_move_m = MagicMock(return_value=True); mp._wait_fresh_scan = MagicMock()
+        mp._front_min_lidar = MagicMock(return_value=9.9); mp._recommended_corner_back = MagicMock(return_value=0.05)
+        touts = []
+        mp._wait_motion_ev = lambda _ev, t, **_kw: (touts.append(t), "done")[1]
+        mp._do_corner_creep_drive(0.16, 0.16, 0.15, 0.15, 0.05)
+        self.assertGreaterEqual(touts[0], 5.5)
+        ad = LoopbackSimAdapter(ext_pwr=0, fuel_pct=85.0); sess = BridgeProtocolSession(ad)
+        sess.handle_line("#DOCK_BACK 400 25 20"); ad.sensors["bmask"] = 2
+        ev = sess.handle_line("#DOCK_STEER 0 25 200")
+        self.assertIn("#E BUMPER 2", ev); self.assertIn("#E DOCK_MISS", ev)
+        self.assertIsNone(sess._motion)

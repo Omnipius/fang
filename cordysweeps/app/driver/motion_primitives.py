@@ -140,12 +140,23 @@ class MotionPrimitivesMixin:
         suffix = " 1" if (allow_rear_touch and proto >= 3) else ""
         return bool(self._send_line(f"#MOVE {dist_mm} {spd_mms}{suffix}"))
 
-    def _move_reverse_with_ir_falloff(self, d_m: float, spd: float, zero: float) -> dict:
+    def _pre_move_uart_or_abort(self) -> str:
+        if (ab := self._check_abort_flags(allow_dock_power=False)) is not None:
+            return ab
+        uf = getattr(self, "uart_fault_ev", None)
+        return "fault" if (uf is not None and uf.is_set()) else ""
+
+    def _no_wall_ir_skip(self) -> bool:
         from chassis_geom import normalize_wall_sensor
         caps = getattr(self, "bridge_caps", None) or {}
-        if normalize_wall_sensor(getattr(self, "kinematics", None)) == "none" or not caps.get("wall", True):
+        return normalize_wall_sensor(getattr(self, "kinematics", None)) == "none" or not caps.get("wall", True)
+
+    def _move_reverse_with_ir_falloff(self, d_m: float, spd: float, zero: float) -> dict:
+        if self._no_wall_ir_skip():
             return {"success": True, "status": "no_wall_sensor_skip"}
         time.sleep(0.15)
+        if (ab := self._pre_move_uart_or_abort()):
+            return {"success": False, "status": ab}
         ws0 = self.wall_sensor_mm
         if not (max(0.0, zero - 12.0) <= ws0 <= (zero + 115.0)):
             self.get_logger().info(f"[CORNER_OUTSIDE] No right wall in IR range ({ws0:.0f}mm) after turn -> skipping backup")
@@ -271,6 +282,22 @@ class MotionPrimitivesMixin:
         kin = getattr(self, "kinematics", None)
         return turret_extent_front_m(kin), chassis_front_x_m(kin), chassis_corner_radius_m(kin)
 
+    def _corner_creep_after_scan(self, target_gap_m: float, max_creep_m: float) -> dict:
+        t_front, d_front_x, corner_r = self._corner_creep_dims()
+        front_min = self._front_min_lidar()
+        pre_front_gap = max(0.0, front_min - t_front) if front_min < 5.0 else 0.020
+        creep = front_min - (t_front + max(0.008, float(target_gap_m)))
+        if creep < 0.012:
+            rec_back_m = self._recommended_corner_back(corner_r, d_front_x, pre_front_gap)
+            return {
+                "success": True, "crept_m": 0.0, "front_min": round(front_min, 3),
+                "front_gap_m": round(pre_front_gap, 4), "recommended_back_m": round(rec_back_m, 3),
+                "status": "already_close",
+            }
+        # When >10cm short (e.g. early wall-stop), creep safely up to 16cm instead of returning already_close.
+        eff_cap = min(0.160 if creep > 0.100 else float(max_creep_m), creep)
+        return self._do_corner_creep_drive(eff_cap, pre_front_gap, t_front, d_front_x, corner_r)
+
     def execute_corner_creep(self, target_gap_m: float = 0.012, max_creep_m: float = 0.095) -> dict:
         """Creep smoothly into an inside corner until front bumper sits ~12mm from the physical end wall."""
         if (reason := self._motion_abort_reason()):
@@ -279,20 +306,9 @@ class MotionPrimitivesMixin:
         self._in_corner_maneuver = True
         try:
             self._wait_fresh_scan(timeout=1.2)
-            t_front, d_front_x, corner_r = self._corner_creep_dims()
-            front_min = self._front_min_lidar()
-            pre_front_gap = max(0.0, front_min - t_front) if front_min < 5.0 else 0.020
-            creep = front_min - (t_front + max(0.008, float(target_gap_m)))
-            if creep < 0.012:
-                rec_back_m = self._recommended_corner_back(corner_r, d_front_x, pre_front_gap)
-                return {
-                    "success": True, "crept_m": 0.0, "front_min": round(front_min, 3),
-                    "front_gap_m": round(pre_front_gap, 4), "recommended_back_m": round(rec_back_m, 3),
-                    "status": "already_close",
-                }
-            # When >10cm short (e.g. early wall-stop), creep safely up to 16cm instead of returning already_close.
-            eff_cap = min(0.160 if creep > 0.100 else float(max_creep_m), creep)
-            return self._do_corner_creep_drive(eff_cap, pre_front_gap, t_front, d_front_x, corner_r)
+            if (ab := self._pre_move_uart_or_abort()):
+                return {"success": False, "crept_m": 0.0, "recommended_back_m": 0.065, "status": ab}
+            return self._corner_creep_after_scan(target_gap_m, max_creep_m)
         finally:
             self._last_corner_maneuver_end_ts = time.monotonic()
             self._in_corner_maneuver = False
@@ -313,7 +329,8 @@ class MotionPrimitivesMixin:
         self.obstacle_ev.clear()
         self.bumper_ev.clear()
         self._send_move_m(dist_cmd, 0.05)
-        st_c = self._wait_motion_ev(self.move_done_ev, 3.5, stop_on_obstacle=True)
+        tout_c = max(3.5, abs(dist_cmd) / 0.05 + 2.5)
+        st_c = self._wait_motion_ev(self.move_done_ev, tout_c, stop_on_obstacle=True)
         crept_m = min(dist_cmd, math.hypot(float(self.odom_x) - ox0, float(self.odom_y) - oy0))
         if st_c == "done" and crept_m < 0.005 and not (self.stalled_ev.is_set() or self.bumper_ev.is_set()):
             crept_m = dist_cmd

@@ -493,7 +493,7 @@ class MissionHelpersMixin:
             safe_remove_path(os, p)
 
     def _driver_drift_aborted(self, st: str) -> bool:
-        if st in ("done:4", "cancelled", "fault", "brush_snag"):
-            return False
-        err = str((self.mgr.get_live_state()["status"] or {}).get("last_error") or "").lower()
-        return "localization drift unrecoverable" in err
+        from web.mission_phase_helpers import runner_fresh_status
+        if st in ("done:4", "cancelled", "fault", "brush_snag"): return False
+        cur, is_stale = runner_fresh_status(self, force=False)
+        return is_stale or ("localization drift unrecoverable" in str(cur.get("last_error") or "").lower())

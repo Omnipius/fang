@@ -438,7 +438,11 @@ class BridgeProtocolSession:
 
     def _dock_steer_blocked(self) -> list:
         if (haz := self._hazard_active()): return [haz]
-        return self._finish_motion("#E DOCKED") if self._docked_power_active() else []
+        if self._docked_power_active(): return self._finish_motion("#E DOCKED")
+        bmask = max(0, min(63, int(self.adapter.read_sensors().get("bmask", 0))))
+        if not bmask: return []
+        evs = bumper_dock_events(bmask, self._prev_bmask, True, False)
+        self._prev_bmask = bmask; self._halt_wheels_only(); return evs
 
     def _cmd_dock_steer(self, arg: str) -> list:
         if not self._in_dock_back_mode(): return []

@@ -2424,6 +2424,9 @@ test('Calib concurrency refcount, cancel err preservation, eventWorldXY null gua
       vm.runInContext('pollEpoch++;', sandbox);
       return { ok: true, status: 200, json: async () => ({ success: true }) };
     }
+    if (url === 'api/mapping/save') {
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, message: 'Saved', dock_calibration: { dock_wall_target_m: 0.4, dock_rear_angle_deg: 180 } }) });
+    }
     if (url === 'api/zones') {
       zonesRefreshCalls++;
       if (badZonesMode === 'bad_json') return { ok: true, status: 200, json: async () => { throw new SyntaxError('HTML'); } };
@@ -5610,6 +5613,9 @@ test('robot-switch asset recovery, mapping refresh ordering, cleaned abort, and 
       floorCalls++;
       return floorFail ? Promise.reject(new Error('floors-down')) : Promise.resolve({ ok: true, json: async () => ({ active_floor: 'f1', floors: [{ id: 'f1', name: 'Main' }] }) });
     }
+    if (url === 'api/mapping/save') {
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, message: 'Saved', dock_calibration: { dock_wall_target_m: 0.4, dock_rear_angle_deg: 180 } }) });
+    }
     if (url === 'api/zones') {
       return Promise.resolve({ ok: true, json: async () => ({ cleaning_zones: [], keepout_zones: [], brush_off_zones: [], room_dividers: [] }) });
     }
@@ -5679,5 +5685,19 @@ test('robot-switch asset recovery, mapping refresh ordering, cleaned abort, and 
   await pExit;
   assert.equal(vm.runInContext('activeMapImgReq', ctx.sandbox), exitUserImg);
   assert.equal(vm.runInContext('lastMapRefresh', ctx.sandbox), 200300);
+  // callApi with silentToast:true leaves #foot untouched on success, failure, and error
+  foot.innerText = 'Keep active hint';
+  await ctx.sandbox.callApi('api/robots/r1', {}, 'POST', { silentToast: true });
+  assert.equal(foot.innerText, 'Keep active hint');
+  ctx.sandbox.handleCallApiFail('api/robots/r1', { success: false, message: 'modal err' }, true);
+  assert.equal(foot.innerText, 'Keep active hint');
+  ctx.sandbox.handleCallApiError('api/robots/r1', new Error('net'), true);
+  assert.equal(foot.innerText, 'Keep active hint');
+  assert.equal(ctx.sandbox.handleStopDockError({ docking: false, dock_error: 'dock err' }, true), true);
+  assert.equal(foot.innerText, 'Keep active hint');
+  // saveMap preserves Map metadata refresh failed: when api/meta fails even if dock_calibration is returned
+  metaFail = true;
+  await ctx.sandbox.saveMap();
+  assert.match(foot.innerText, /^Map metadata refresh failed:/);
   assert.ok(metaCalls >= 0);
 });
