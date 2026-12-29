@@ -15,7 +15,7 @@ from std_msgs.msg import String
 
 from driver.follow_path_helpers import (
     apply_follow_path_goal, apply_follow_path_result,
-    build_follow_path_msg, cancel_follow_path_handle,
+    build_follow_path_msg, bump_stop_cancel_seq, cancel_follow_path_handle,
 )
 from driver.geom_utils import quat_to_yaw, wrap_angle
 
@@ -25,7 +25,7 @@ class PathFollowerMixin:
         return GoalResponse.ACCEPT if self._goal_conn_ready() else GoalResponse.REJECT
 
     def cancel_nav_cb(self, _goal_handle):
-        self.goal_cancel_ev.set()
+        bump_stop_cancel_seq(self)
         return CancelResponse.ACCEPT
 
     def on_ros_goal_pose(self, msg: PoseStamped):

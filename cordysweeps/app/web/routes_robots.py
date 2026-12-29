@@ -91,23 +91,24 @@ def _reset_standby_cache(mgr) -> None:
 
 
 def _prev_mgr_target(mgr) -> tuple:
-    if getattr(mgr, "_robot_target_synced", False): return (getattr(mgr, "robot_host", None), getattr(mgr, "robot_port", None), getattr(mgr, "bridge_switch_entity", None), getattr(mgr, "robot_backend", None))
-    from robot_tuning_env import normalize_robot_backend; from web.config import BRIDGE_SWITCH, ROBOT_HOST, ROBOT_PORT
-    return (ROBOT_HOST, ROBOT_PORT, BRIDGE_SWITCH, normalize_robot_backend(None))
-def _target_changed(mgr, host, port, sw, backend) -> bool: return _prev_mgr_target(mgr) != (host, port, sw, backend)
+    if getattr(mgr, "_robot_target_synced", False): return (getattr(mgr, "robot_host", None), getattr(mgr, "robot_port", None), getattr(mgr, "bridge_switch_entity", None), getattr(mgr, "robot_backend", None), getattr(mgr, "battery_profile", ""))
+    from battery_cal import effective_battery_profile; from robot_tuning_env import normalize_robot_backend; from web.config import BRIDGE_SWITCH, ROBOT_HOST, ROBOT_PORT
+    bk = normalize_robot_backend(None); return (ROBOT_HOST, ROBOT_PORT, BRIDGE_SWITCH, bk, effective_battery_profile({"robot_backend": bk}))
+def _target_changed(mgr, target: tuple) -> bool: return _prev_mgr_target(mgr) != target
 def _resolved_robot_target(mgr, robot: dict) -> tuple:
-    from robot_tuning_env import normalize_robot_backend; bk = normalize_robot_backend(robot.get("robot_backend"), robot.get("model", ""))
+    from battery_cal import effective_battery_profile; from robot_tuning_env import normalize_robot_backend
+    bk = normalize_robot_backend(robot.get("robot_backend"), robot.get("model", ""))
     sw = "" if bk == "ros2_cmd_vel" else str(robot.get("bridge_switch_entity") or "").strip()
-    return (robot.get("host", getattr(mgr, "robot_host", "")), safe_robot_port(robot.get("port"), safe_robot_port(getattr(mgr, "robot_port", 9100))), sw, bk)
+    return (robot.get("host", getattr(mgr, "robot_host", "")), safe_robot_port(robot.get("port"), safe_robot_port(getattr(mgr, "robot_port", 9100))), sw, bk, effective_battery_profile(robot))
 def _robot_id_or_default(robot: dict) -> str:
     return str(robot.get("id") or "default")
 def _sync_active_mgr_fields(mgr, calibrator, robot: dict, clear_draft: bool = False) -> None:
     _sync_calibrator_target(calibrator, robot, clear_draft=clear_draft)
     if mgr is None or not isinstance(robot, dict): return
     from robot_profiles_helpers import sync_mqtt_robot_name
-    host, port, sw, backend = _resolved_robot_target(mgr, robot)
-    if _target_changed(mgr, host, port, sw, backend): _reset_standby_cache(mgr)
-    mgr.robot_host, mgr.robot_port, mgr.bridge_switch_entity, mgr.robot_backend, mgr.active_robot_id, mgr._robot_target_synced = host, port, sw, backend, _robot_id_or_default(robot), True
+    target = _resolved_robot_target(mgr, robot); host, port, sw, backend, bprof = target
+    if _target_changed(mgr, target): _reset_standby_cache(mgr)
+    mgr.robot_host, mgr.robot_port, mgr.bridge_switch_entity, mgr.robot_backend, mgr.battery_profile, mgr.active_robot_id, mgr._robot_target_synced = host, port, sw, backend, bprof, _robot_id_or_default(robot), True
     sync_mqtt_robot_name(mgr, robot.get("name")); _forward_suction_preset(mgr, (robot.get("tuning") or {}).get("suction_preset"))
 
 

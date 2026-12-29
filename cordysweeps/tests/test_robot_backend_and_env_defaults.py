@@ -105,7 +105,7 @@ class RobotBackendAndEnvDefaultsTests(unittest.TestCase):
                 rm_mgr.stop_stack.assert_not_called()
             unsynced = SimpleNamespace(_robot_target_synced=False, robot_backend="esp32_bridge")
             with patch.dict(os.environ, {"NEATO_ROBOT_BACKEND": "esp32_bridge"}, clear=False):
-                self.assertTrue(rr._target_changed(unsynced, "h", 9100, "", "ros2_cmd_vel"))
+                self.assertTrue(rr._target_changed(unsynced, ("h", 9100, "", "ros2_cmd_vel", "raw")))
             with self.assertRaises(ValueError):
                 rte.validate_robot_backend("invalid_backend")
             with self.assertRaises(ValueError):

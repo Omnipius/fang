@@ -5938,6 +5938,46 @@ test('robot-switch asset recovery, mapping refresh ordering, cleaned abort, and 
   toast.innerText = '';
   ctx.sandbox.handleDirtyFloorListErr('floors-503');
   assert.equal(toast.innerText, '');
+  // reloadRobotSwitchAssets aligns primaryErr prefix with tryLoadMissingFloorAssets for loadMeta failure deduplication
+  toast.innerText = '';
+  const origLF1 = ctx.sandbox.loadFloors;
+  ctx.sandbox.loadFloors = async () => true;
+  ctx.sandbox.loadMeta = async () => { throw new Error('meta-500'); };
+  const metaFailSw = await ctx.sandbox.reloadRobotSwitchAssets();
+  assert.equal(metaFailSw.primaryErr, 'Floor asset reload failed: meta-500');
+  assert.match(metaFailSw.toastMsg, /meta-500/);
+  ctx.sandbox.handleSwitchAssetsFail(metaFailSw);
+  toast.innerText = '';
+  ctx.sandbox.handleDirtyFloorListErr('meta-500', 'Floor asset reload failed');
+  assert.equal(toast.innerText, '');
+  ctx.sandbox.loadFloors = origLF1;
+  ctx.sandbox.loadMeta = origLoadMeta;
+  // refreshFloorsAfterCrud runs quiet reload on same-robot floor switch, marks unloaded when dirty, and skips cross-robot
+  let lfQuietArgs = [];
+  const origLF2 = ctx.sandbox.loadFloors;
+  ctx.sandbox.loadFloors = async (o) => { lfQuietArgs.push(!!o?.quiet); return true; };
+  vm.runInContext('floorReloadDirty = false; floorsLoaded = true;', ctx.sandbox);
+  await ctx.sandbox.refreshFloorsAfterCrud(vm.runInContext('pollEpoch', ctx.sandbox) - 1, 'r1');
+  assert.deepEqual(lfQuietArgs, [true]);
+  vm.runInContext('floorReloadDirty = true;', ctx.sandbox);
+  await ctx.sandbox.refreshFloorsAfterCrud(vm.runInContext('pollEpoch', ctx.sandbox) - 1, 'r1');
+  assert.equal(vm.runInContext('floorsLoaded', ctx.sandbox), false);
+  await ctx.sandbox.refreshFloorsAfterCrud(vm.runInContext('pollEpoch', ctx.sandbox), 'other_bot');
+  assert.deepEqual(lfQuietArgs, [true]);
+  ctx.sandbox.loadFloors = origLF2;
+  // clearFloorPollLoadErr preserves Status poll error while clearing floor asset errors
+  vm.runInContext('pollLoadError = "Status poll error: 503";', ctx.sandbox);
+  ctx.sandbox.clearFloorPollLoadErr();
+  assert.equal(vm.runInContext('pollLoadError', ctx.sandbox), 'Status poll error: 503');
+  vm.runInContext('pollLoadError = "Floor asset reload failed: 500";', ctx.sandbox);
+  ctx.sandbox.clearFloorPollLoadErr();
+  assert.equal(vm.runInContext('pollLoadError', ctx.sandbox), '');
+  // cross-tab active_robot divergence on same pollEpoch keeps bot_b preview and open calib_modal untouched
+  vm.runInContext('preview = { segments: [1] }; document.getElementById("calib_modal").open = true; calibModalEpoch = 1; calibLoadSeq = 1;', ctx.sandbox);
+  ctx.sandbox.setCalibStatusText('Bot B status');
+  await ctx.sandbox.finishCalibSaveRes({ success: true, status: { error: '' } }, 'Bot A preset', 'fail', 1, 1, true, null, vm.runInContext('pollEpoch', ctx.sandbox), 'bot_a');
+  assert.ok(vm.runInContext('preview', ctx.sandbox));
+  assert.equal(ctx.getEl('calib_status').innerText, 'Bot B status');
   ctx.sandbox.apiRequest = origApi;
   assert.ok(metaCalls >= 0);
 });

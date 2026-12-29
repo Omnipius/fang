@@ -168,6 +168,22 @@ def battery_profile_for_robot(rec: dict, is_ros2: bool = False) -> str:
     return "raw" if _clean_lower(rec, "model") in ("generic_round", "generic_rect") else ""
 
 
+def effective_battery_profile(rec: dict, environ=None) -> str:
+    """Resolve effective battery calibration profile including backend/model defaults."""
+    from robot_tuning_env import normalize_robot_backend
+    if not isinstance(rec, dict):
+        return ""
+    bk = normalize_robot_backend(rec.get("robot_backend"), rec.get("model", ""), environ=environ)
+    return battery_profile_for_robot(rec, is_ros2=(bk == "ros2_cmd_vel"))
+
+
+def battery_profile_changed(existing: dict, body: dict) -> bool:
+    """Return True when body changes the effective battery profile compared to existing."""
+    if not isinstance(existing, dict) or not isinstance(body, dict) or "battery_profile" not in body:
+        return False
+    return effective_battery_profile({**existing, **body}) != effective_battery_profile(existing)
+
+
 def calibrate_battery_pct(
     raw_pct: float,
     empty_raw: Optional[float] = None,

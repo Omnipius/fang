@@ -356,5 +356,49 @@ class TestRos2BackendAndBoardGeometry(unittest.TestCase):
             PathFollowerMixin._run_nav_pose_locked(d, gh, 1.0, 2.0, 0.0)
         self.assertEqual(gh.status, GoalStatus.STATUS_CANCELED)
 
+    def test_sequenced_cancel_check_dock_pre_seq_and_effective_battery_profile_sync(self):
+        import threading
+        from driver.dock_controller import DockControllerMixin
+        from driver.follow_path_helpers import clear_goal_cancel_for_seq
+        from driver.frame_events import FrameEventsMixin
+        from driver.path_follower import PathFollowerMixin
+        from robot_profiles_helpers import robot_target_changes
+        from web.routes_robots import _sync_active_mgr_fields
+        ev = threading.Event(); ev.set()
+        d = type("D", (), {
+            "_stop_cancel_seq": 3, "goal_cancel_ev": ev, "dock_ev": threading.Event(), "move_done_ev": threading.Event(),
+            "rotate_done_ev": threading.Event(), "_notify_motion": lambda self: None, "get_logger": lambda self: type("L", (), {"info": lambda *a: None, "warning": lambda *a: None})(),
+        })()
+        self.assertFalse(clear_goal_cancel_for_seq(d, 3)); self.assertTrue(ev.is_set())
+        self.assertTrue(clear_goal_cancel_for_seq(d, None)); self.assertFalse(ev.is_set())
+        with patch("driver.path_follower.CancelResponse", type("CR", (), {"ACCEPT": 2})):
+            s0 = d._stop_cancel_seq; PathFollowerMixin.cancel_nav_cb(d, None); self.assertGreater(d._stop_cancel_seq, s0)
+        s1 = d._stop_cancel_seq; FrameEventsMixin._on_watchdog_ev(d); self.assertGreater(d._stop_cancel_seq, s1)
+        s2 = d._stop_cancel_seq; FrameEventsMixin._wake_motion_interlock(d); self.assertGreater(d._stop_cancel_seq, s2)
+        seen_seq = []
+        dk = type("DK", (), {
+            "engaged": True, "auto_mode": True, "sock": object(), "wheel_drops": False, "cliff_active": False,
+            "ext_pwr": 0, "vext_v": 0.0, "vacuum_on": False, "brush_on": False, "side_brush_on": False,
+            "goal_cancel_ev": threading.Event(), "_stop_cancel_seq": 7, "busy_maneuver": None, "dock_result": "",
+            "_send_line": lambda self, _l: True, "_wait_fresh_scan": lambda self, timeout=3.0: None,
+            "_measure_dock_walls": lambda self, _s: None, "_in_dock_staging": lambda self, _m: False,
+            "_navigate_to_dock_staging": lambda self, pre_stop_seq=None: (seen_seq.append(pre_stop_seq), 5)[1],
+            "_ensure_in_staging": DockControllerMixin._ensure_in_staging, "_run_dock_sequence": DockControllerMixin._run_dock_sequence,
+        })()
+        dk._ensure_in_staging = dk._ensure_in_staging.__get__(dk)
+        dk._run_dock_sequence = dk._run_dock_sequence.__get__(dk)
+        res = type("R", (), {"success": False, "message": ""})()
+        DockControllerMixin._run_dock_locked(dk, res, 7); self.assertEqual(seen_seq, [7])
+        self.assertEqual(robot_target_changes({"model": "generic_round", "battery_profile": ""}, {"battery_profile": "raw"}), (False, False))
+        self.assertEqual(robot_target_changes({"model": "neato_d8_d10", "robot_backend": "ros2_cmd_vel"}, {"battery_profile": "raw"}), (False, False))
+        self.assertEqual(robot_target_changes({"model": "generic_round", "battery_profile": "raw"}, {"battery_profile": "neato_d3_liion_degraded"}), (True, False))
+        mgr = type("M", (), {
+            "_robot_target_synced": True, "robot_host": "h", "robot_port": 9100, "bridge_switch_entity": "",
+            "robot_backend": "esp32_bridge", "battery_profile": "raw", "last_known_fuel_pct": 88.0, "standby_fuel_live": True,
+        })()
+        with patch("robot_profiles_helpers.sync_mqtt_robot_name"), patch("web.routes_robots._forward_suction_preset"):
+            _sync_active_mgr_fields(mgr, None, {"id": "r1", "host": "h", "port": 9100, "robot_backend": "esp32_bridge", "battery_profile": "neato_d3_liion_degraded"})
+        self.assertEqual((mgr.battery_profile, mgr.last_known_fuel_pct), ("neato_d3_liion_degraded", None))
+
 if __name__ == "__main__":
     unittest.main()

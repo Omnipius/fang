@@ -167,11 +167,13 @@ class FrameEventsMixin:
         FrameEventsMixin._wake_motion_interlock(self)
 
     def _on_watchdog_ev(self):
+        from driver.follow_path_helpers import bump_stop_cancel_seq
         self.vacuum_on = False
         self.brush_on = False
         self.side_brush_on = False
         self.dock_result = "WATCHDOG"
         self.last_error = "ESP32 deadman watchdog triggered"
+        bump_stop_cancel_seq(self)
         for flag in (self.dock_ev, self.move_done_ev, self.rotate_done_ev, self.goal_cancel_ev):
             flag.set()
         self._notify_motion()
@@ -296,6 +298,8 @@ class FrameEventsMixin:
         return None
 
     def _wake_motion_interlock(self):
+        from driver.follow_path_helpers import bump_stop_cancel_seq
+        bump_stop_cancel_seq(self)
         for attr in ("goal_cancel_ev", "move_done_ev", "rotate_done_ev", "dock_ev"):
             ev_obj = getattr(self, attr, None)
             if ev_obj is not None:

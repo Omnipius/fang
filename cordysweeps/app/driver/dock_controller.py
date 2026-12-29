@@ -419,12 +419,12 @@ class DockControllerMixin:
     def _staging_stop_now(self, st) -> bool:
         return st == GoalStatus.STATUS_SUCCEEDED or not self.engaged or dock_hazard_active(self) or self.goal_cancel_ev.is_set()
 
-    def _navigate_to_dock_staging(self):
+    def _navigate_to_dock_staging(self, pre_stop_seq=None):
         offsets, st, no_progress, i, done = ((0.0, 0.0), (0.10, 0.05), (0.17, 0.0), (0.07, -0.05)), GoalStatus.STATUS_ABORTED, 0, 0, False
         while i < 6 and not done:
             sx, sy = dock_staging_xy(self, offsets, i)
             d_before = math.hypot(self.amcl_pose[0] - sx, self.amcl_pose[1] - sy)
-            st = self.execute_path_goal(sx, sy, yaw=self.dock_staging_yaw, has_yaw=True, timeout_s=max(150.0, min(420.0, d_before * 20.0 + 90.0)), allow_goal_nudge=True)
+            st = self.execute_path_goal(sx, sy, yaw=self.dock_staging_yaw, has_yaw=True, timeout_s=max(150.0, min(420.0, d_before * 20.0 + 90.0)), allow_goal_nudge=True, pre_stop_seq=pre_stop_seq)
             st, no_progress, done = staging_step_eval(self, sx, sy, i, d_before, st, no_progress, self._staging_stop_now)
             i += 1
         return st
@@ -443,7 +443,7 @@ class DockControllerMixin:
     def _pre_restage_pull_fwd(self) -> bool:
         return self._fresh_rear_tight_pull("Pre-restage")
 
-    def _maybe_restage_after_drift(self) -> bool:
+    def _maybe_restage_after_drift(self, pre_stop_seq=None) -> bool:
         self._stationary_pose_fix("post_stage", wait_timeout=4.5)
         if not in_staging_pose_err(self, wrap_angle):
             return True
@@ -451,21 +451,21 @@ class DockControllerMixin:
         if not self._pre_restage_pull_fwd():
             self.get_logger().warning("Dock re-staging aborted: pre-restage forward clearance/scan unavailable")
             return False
-        st = self.execute_path_goal(self.dock_staging_x, self.dock_staging_y, yaw=self.dock_staging_yaw, has_yaw=True, timeout_s=60.0, allow_goal_nudge=True)
+        st = self.execute_path_goal(self.dock_staging_x, self.dock_staging_y, yaw=self.dock_staging_yaw, has_yaw=True, timeout_s=60.0, allow_goal_nudge=True, pre_stop_seq=pre_stop_seq)
         if st != GoalStatus.STATUS_SUCCEEDED:
             self.get_logger().warning(f"Dock re-staging returned status={st}: {self.last_error}")
             return False
         return not self._dock_aborted()
 
-    def _ensure_in_staging(self):
+    def _ensure_in_staging(self, pre_stop_seq=None):
         if self._in_dock_staging(self._measure_dock_walls(self._wait_fresh_scan(timeout=3.0))):
             return None
-        st = self._navigate_to_dock_staging()
+        st = self._navigate_to_dock_staging(pre_stop_seq=pre_stop_seq)
         if st != GoalStatus.STATUS_SUCCEEDED or not self.engaged or self.goal_cancel_ev.is_set():
             return f"Failed to reach dock staging pose (status={st}): {self.last_error}"
         return None
 
-    def _run_dock_sequence(self) -> tuple:
+    def _run_dock_sequence(self, pre_stop_seq=None) -> tuple:
         self._send_line("#VAC 0")
         self._send_line("#BRUSH 0")
         self._send_line("#SIDE_BRUSH 0")
@@ -473,10 +473,10 @@ class DockControllerMixin:
         if self.ext_pwr == 1 or self.vext_v >= 10.0:
             self.dock_result = "DOCKED"
             return True, f"Already docked (ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V)"
-        err = self._ensure_in_staging()
+        err = self._ensure_in_staging(pre_stop_seq=pre_stop_seq)
         if err is not None:
             return False, err
-        if not self._maybe_restage_after_drift():
+        if not self._maybe_restage_after_drift(pre_stop_seq=pre_stop_seq):
             return False, f"Dock re-staging failed after drift: {self.last_error}"
         self.busy_maneuver = "dock_backup"
         docked, attempts_used = self._lidar_dock_servo()
@@ -488,7 +488,7 @@ class DockControllerMixin:
         if dock_abort_if_unengaged(self, res): return res
         if (err := activate_locked_maneuver(self, "dock_nav", pre_seq)): res.success, res.message = False, err; return res
         try:
-            if not maybe_ros2_dock(self, res): res.success, res.message = self._run_dock_sequence()
+            if not maybe_ros2_dock(self, res): res.success, res.message = self._run_dock_sequence(pre_stop_seq=pre_seq)
         except Exception as exc: self.last_error, res.success, res.message = str(exc), False, f"Dock error: {exc}"
         finally: self.busy_maneuver = None
         return res

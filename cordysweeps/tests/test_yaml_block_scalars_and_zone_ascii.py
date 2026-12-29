@@ -132,10 +132,10 @@ class TestYamlBlockScalarsAndZoneAscii(unittest.TestCase, _FakeDockDepsMixin):
             def _dock_aborted(self):
                 return self.aborted
 
-            def _ensure_in_staging(self):
+            def _ensure_in_staging(self, pre_stop_seq=None):
                 return None
 
-            def _maybe_restage_after_drift(self):
+            def _maybe_restage_after_drift(self, pre_stop_seq=None):
                 return False
 
             def _lidar_dock_servo(self):

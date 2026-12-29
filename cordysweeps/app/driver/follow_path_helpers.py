@@ -65,12 +65,13 @@ def check_and_clear_goal_cancel(drv, pre_stop_seq: int) -> bool:
 
 
 def clear_goal_cancel_for_seq(drv, pre_stop_seq) -> bool:
-    """Clear goal_cancel_ev unconditionally when pre_stop_seq is None, else require match."""
-    if pre_stop_seq is not None:
-        return check_and_clear_goal_cancel(drv, pre_stop_seq)
-    if (ev := getattr(drv, "goal_cancel_ev", None)) is not None:
-        ev.clear()
-    return True
+    """Verify cancel sequence and unset cancel event when sequenced; else clear unconditionally."""
+    ev = getattr(drv, "goal_cancel_ev", None)
+    if pre_stop_seq is None:
+        if ev is not None: ev.clear()
+        return True
+    with _cancel_seq_lock(drv):
+        return int(getattr(drv, "_stop_cancel_seq", 0)) == pre_stop_seq and not (ev is not None and ev.is_set())
 
 
 def ros2_dock_already_powered(owner, res) -> bool:
