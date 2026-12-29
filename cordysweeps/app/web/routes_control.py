@@ -84,20 +84,43 @@ def _dock_or_mission_busy(ctx: dict, mgr) -> bool:
     return mission_is_busy(ctx.get("mission")) or is_dock_job_running() or (getattr(mgr, "docking_active", False) is True)
 
 
-def run_undock_guarded(mgr) -> dict:
-    """Invoke /internal/undock while flagging _undock_active for cross-route mutual exclusion."""
-    mgr._undock_active = True
-    try:
-        return mgr.call_driver("POST", "/internal/undock", None, 35.0)
-    finally:
-        mgr._undock_active = False
+_BRIDGE_OP_LOCK = threading.Lock()
+
+
+def undock_is_active(mgr) -> bool:
+    """Return True while an undock RPC is executing (refcount or legacy flag)."""
+    cnt = getattr(mgr, "_undock_cnt", 0)
+    return (isinstance(cnt, int) and not isinstance(cnt, bool) and cnt > 0) or (getattr(mgr, "_undock_active", False) is True)
+
+
+def _bump_bridge_cnt(mgr, attr: str, delta: int) -> None:
+    cur = getattr(mgr, attr, 0)
+    base = cur if (isinstance(cur, int) and not isinstance(cur, bool)) else 0
+    setattr(mgr, attr, max(0, base + delta))
+
+
+def try_begin_bridge_op(ctx: dict, kind: str):
+    """Atomically check nav_busy_msg and reserve _nav_starting_cnt or _undock_cnt."""
+    attr = "_nav_starting_cnt" if kind == "engage" else "_undock_cnt"
+    with _BRIDGE_OP_LOCK:
+        if (busy := nav_busy_msg(ctx)) is not None:
+            return busy
+        _bump_bridge_cnt(ctx["mgr"], attr, 1)
+    return None
+
+
+def end_bridge_op(mgr, kind: str) -> None:
+    """Release an atomic bridge-op reservation acquired via try_begin_bridge_op."""
+    attr = "_nav_starting_cnt" if kind == "engage" else "_undock_cnt"
+    with _BRIDGE_OP_LOCK:
+        _bump_bridge_cnt(mgr, attr, -1)
 
 
 def _bridge_startup_busy_msg(mgr):
     from web.routes_floors import _nav_starting_active
     if _nav_starting_active(mgr):
         return "Wait for bridge startup to finish"
-    if getattr(mgr, "_undock_active", False) is True:
+    if undock_is_active(mgr):
         return "Wait for undock to finish"
     return None
 
@@ -187,6 +210,8 @@ def _async_dock_msg(existed: bool) -> dict:
 
 
 def _start_dock_job(mgr, mission, context: str, blocking: bool = False):
+    if (busy := _bridge_startup_busy_msg(mgr)) is not None:
+        return {"success": False, "message": busy, "_status": 409}
     mission.cancel()
     wait_t, holder, existed = _acquire_dock_thread(mgr, mission, context)
     if not blocking:
@@ -201,7 +226,7 @@ def _do_estop(mgr, mission) -> dict:
     res = mgr.disengage()
     if mgr.mqtt_bridge:
         mgr.mqtt_bridge.publish_state()
-    return {"success": True, "message": "E-Stop engaged — motors halted & disengaged", "disengage": res}
+    return {"success": True, "message": "E-Stop active — motors halted & bridge asleep", "disengage": res}
 
 
 def make_mqtt_handlers(mgr, mission):

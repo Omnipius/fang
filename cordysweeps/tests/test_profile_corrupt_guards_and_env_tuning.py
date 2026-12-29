@@ -173,9 +173,10 @@ class TestProfileCorruptGuardsAndEnvTuningBackend(unittest.TestCase):
         driver_calls = []
         mqtt = SimpleNamespace(published=0)
         mqtt.publish_state = lambda: setattr(mqtt, "published", mqtt.published + 1)
+        running = [True]
         mgr = SimpleNamespace(
             suction_preset="normal", stack_mode="nav", docking_active=False, calib_active=False,
-            mqtt_bridge=mqtt, is_running=lambda: True, stop_stack=MagicMock(),
+            mqtt_bridge=mqtt, is_running=lambda: running[0], stop_stack=MagicMock(side_effect=lambda: running.__setitem__(0, False)),
             call_driver=lambda m, p, d=None, t=5.0: (driver_calls.append((m, p, d)), {"success": True})[1],
         )
         cal = SimpleNamespace(

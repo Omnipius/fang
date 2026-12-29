@@ -649,10 +649,11 @@ function missionActionFlags(msState) {
   const docking = !!st.docking_active;
   const calibOn = activeCalibFlag || !!st.calib_active || isAutoCalBusy();
   const floorPending = floorSwitchInFlight || floorReloadDirty;
+  const navigating = st.nav_state === 'navigating';
   const bridgeBusy = bridgeOpBusy();
   return {
-    msState, active, stopping, inMap, docking, calibOn, floorPending, bridgeBusy,
-    mapBlocked: active || stopping || inMap || docking || calibOn || floorPending || bridgeBusy,
+    msState, active, stopping, inMap, docking, calibOn, floorPending, navigating, bridgeBusy,
+    mapBlocked: active || stopping || inMap || docking || calibOn || floorPending || navigating || bridgeBusy,
     unmapped: meta?.has_real_map === false,
     engaged: !!status.engaged,
     dockedEngaged: !!(status.engaged && isRobotDocked(status)),
@@ -660,7 +661,7 @@ function missionActionFlags(msState) {
   };
 }
 function syncCleanButtons(f) {
-  const blocked = f.active || f.stopping || f.inMap || f.unmapped || f.docking || f.calibOn || f.floorPending || f.bridgeBusy;
+  const blocked = f.active || f.stopping || f.inMap || f.unmapped || f.docking || f.calibOn || f.floorPending || f.navigating || f.bridgeBusy;
   setBtnDisabled('btn_clean_sel', blocked || !selectedRooms.size);
   setBtnDisabled('btn_clean_all', blocked || !f.zoneCount);
   setBtnDisabled('btn_preview', blocked || !f.zoneCount || !!planBusyKind);
@@ -711,6 +712,7 @@ function isCalibBlocked(engaged) {
   return isCalibEnvBlocked() || !!engaged || isCalibStackAwake();
 }
 function calibBlockedHint(engaged) {
+  if (bridgeOpBusy()) return 'Wait for bridge operation to finish before calibrating.';
   if (isCalibJobBlocked()) return 'Stop active job before calibrating.';
   if (engaged) return 'Bridge connected — sleep bridge for manual steps, or run Auto-Calibrate All.';
   return isCalibStackAwake() ? 'Sleep bridge for manual steps, or run Auto-Calibrate All.' : '';
@@ -722,6 +724,10 @@ function syncCalibBlockedHint(engaged) {
   if (hint) { calibBlockedHintShown = true; el.innerText = hint; el.style.color = 'var(--calib-warn)'; return; }
   if (calibBlockedHintShown) { calibBlockedHintShown = false; el.innerText = 'Ready'; el.style.color = 'var(--calib-ok)'; }
 }
+function floorDeleteTitle(floorLocked, inactiveCount) {
+  if (floorLocked) return bridgeOpBusy() ? 'Wait for bridge operation to finish before deleting floors' : 'Stop active job before deleting floors';
+  return inactiveCount > 0 ? 'Delete an inactive floor' : 'Switch to another floor before deleting';
+}
 function syncFloorDeleteButton() {
   const btn = document.getElementById('btn_floor_del');
   const floorLocked = floorSwitchInFlight || robotActionsBusy;
@@ -731,7 +737,7 @@ function syncFloorDeleteButton() {
   const hasActive = knownFloors.some((fl) => fl.id === activeFloorId);
   const inactiveCount = hasActive ? knownFloors.filter((fl) => fl.id !== activeFloorId).length : 0;
   setBtnDisabled('btn_floor_del', inactiveCount === 0 || floorLocked);
-  btn.title = inactiveCount > 0 ? 'Delete an inactive floor' : 'Switch to another floor before deleting';
+  btn.title = floorDeleteTitle(floorLocked, inactiveCount);
 }
 function isCalibOn() {
   return activeCalibFlag || !!st.calib_active || isAutoCalBusy();
@@ -777,11 +783,11 @@ function setRobotBtnState(id, disabled, title) {
   btn.title = title;
 }
 function robotDeleteTitle(busy, onlyOne) {
-  if (busy) return 'Stop active job before deleting robots';
+  if (busy) return bridgeOpBusy() ? 'Wait for bridge operation to finish before deleting robots' : 'Stop active job before deleting robots';
   return onlyOne ? 'Add another robot before deleting' : 'Delete an inactive robot';
 }
 function robotEditTitle(busy, hasActive) {
-  if (busy) return 'Stop active job before editing the active robot';
+  if (busy) return bridgeOpBusy() ? 'Wait for bridge operation to finish before editing the active robot' : 'Stop active job before editing the active robot';
   return hasActive ? 'Edit active robot' : 'Robot profiles unavailable';
 }
 function syncRobotActionButtons() {
@@ -794,7 +800,7 @@ function syncRobotActionButtons() {
   ['btn_calib', 'btn_tuning', 'btn_onboard_calib', 'btn_robot_add'].forEach((id) => setBtnDisabled(id, floorSwitchInFlight || deleteOpInFlight));
 }
 function syncFloorSelectLock(flags) {
-  const busy = floorSwitchInFlight || deleteOpInFlight || flags.active || flags.stopping || flags.inMap || flags.docking || flags.calibOn || bridgeOpBusy();
+  const busy = floorSwitchInFlight || deleteOpInFlight || flags.active || flags.stopping || flags.inMap || flags.docking || flags.calibOn || flags.navigating || bridgeOpBusy();
   robotActionsBusy = busy;
   setFloorSelectDisabled(busy);
   const rSel = document.getElementById('robot_select');
@@ -809,7 +815,7 @@ function syncDeleteOpLock() {
   ['btn_clean_sel', 'btn_clean_all', 'btn_map_home', 'btn_quiet_remap', 'btn_onboard_map', 'draw_save_btn', 'btn_dock', 'btn_preview', 'btn_sim'].forEach((id) => setBtnDisabled(id, true));
 }
 function sleepBridgeBlocked(inMap, flags) {
-  return inMap || flags.active || flags.stopping || flags.docking || flags.calibOn || floorSwitchInFlight || deleteOpInFlight || floorReloadDirty || bridgeOpBusy();
+  return inMap || flags.active || flags.stopping || flags.docking || flags.calibOn || flags.navigating || floorSwitchInFlight || deleteOpInFlight || floorReloadDirty || bridgeOpBusy();
 }
 function canSleepIdleBridge(engaged, inMap, flags) {
   if (sleepBridgeBlocked(inMap, flags)) return false;
@@ -2149,7 +2155,7 @@ function applyPreviewResponse(res) {
   draw();
 }
 function isRobotBusyForPlan() {
-  return isMissionBusyForCalib(st.mission?.state) || isMappingStackMode(st.stack_mode) || !!st.docking_active || st.status?.busy === 'auto_cal' || !!st.calib_active;
+  return isMissionBusyForCalib(st.mission?.state) || isMappingStackMode(st.stack_mode) || !!st.docking_active || st.status?.busy === 'auto_cal' || !!st.calib_active || bridgeOpBusy();
 }
 function isPlanOverlayStale(mySeq, myEp) {
   return mySeq !== planOverlaySeq || myEp !== pollEpoch || isRobotBusyForPlan();

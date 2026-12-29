@@ -14,7 +14,7 @@ from web.config import (
     ADDON_VERSION, DRIVER_URL, _default_status, _ha_button_for,
     _ha_press_button, _turn_bridge_switch_off, default_suction_preset, load_map_meta,
 )
-from web.mapping_mixin import MappingManagerMixin, _stop_target_or_stack, finish_disengage_switch
+from web.mapping_mixin import MappingManagerMixin, _bump_spawn_gen, _capture_disengage_target, _stop_target_or_stack, finish_disengage_switch
 from web.nav2_manager_helpers import (
     _reap_stale_proc_locked, apply_idle_if_stopped, apply_idle_mode, build_nav_goal_payload, cached_state_fresh, capture_fault_pose, checkpoint_before_fault,
     clean_outputs_exist, close_quiet, count_enabled_keepouts, current_state_snapshot,
@@ -51,6 +51,7 @@ class Nav2Manager(MappingManagerMixin):
         self.lock = self._proc_lock
         self._state_lock = threading.RLock()
         self.sync_lock = threading.Lock()
+        self._bridge_switch_lock, self._spawn_gen = threading.Lock(), 0
         self._http_local = threading.local()
         _u = urllib.parse.urlparse(DRIVER_URL)
         self._drv_host = _u.hostname or "127.0.0.1"
@@ -198,6 +199,7 @@ class Nav2Manager(MappingManagerMixin):
         from web.nav2_manager_helpers import build_launch_env
         self.logger.info("Waking on-demand ROS 2 + Nav2 stack...")
         self.proc = subprocess.Popen(["ros2", "launch", app_script_path("nav2_launch.py")], start_new_session=True, env=build_launch_env())
+        _bump_spawn_gen(self)
         with self._state_lock:
             self.last_activity_ts, self.stack_mode, self._bridge_switch_dirty = time.monotonic(), "nav", True
             self.keepout_sync_ok, self.keepout_sync_msg, self._keepout_sync_local_err = False, "Pending startup sync", False
@@ -205,11 +207,11 @@ class Nav2Manager(MappingManagerMixin):
         return self.proc
 
     def _launch_nav_stack_locked(self):
-        with self._proc_lock:
-            _reap_stale_proc_locked(self)
-            if self.proc is None:
-                self._spawn_nav_proc()
-            return self.proc
+        bslock = getattr(self, "_bridge_switch_lock", None)
+        if bslock is None:
+            with self._proc_lock: _reap_stale_proc_locked(self); return self._spawn_nav_proc() if self.proc is None else self.proc
+        with bslock, self._proc_lock:
+            _reap_stale_proc_locked(self); return self._spawn_nav_proc() if self.proc is None else self.proc
 
     def ensure_started(self, timeout_s: float = 45.0, allow_remap: bool = False, keep_stack_on_fail: bool = False, _lock_held: bool = False) -> dict:
         return self._run_ensure_started(timeout_s=timeout_s, allow_remap=allow_remap, keep_stack_on_fail=keep_stack_on_fail, _lock_held=_lock_held)
@@ -246,10 +248,8 @@ class Nav2Manager(MappingManagerMixin):
     def _handle_engage_fail(self, res: dict, keep_stack_on_fail: bool, expected_proc=None):
         if keep_stack_on_fail:
             self.logger.warning(f"[RECOVER_DISCONNECT] Engage attempt failed (keeping ROS2/Nav2 stack warm): {res.get('message')}")
-        elif expected_proc is not None:
-            self._stop_proc_if_current(expected_proc)
         else:
-            self.stop_stack()
+            _stop_target_or_stack(self, expected_proc)
 
     def _finish_engage_rpc(self, keep_stack_on_fail: bool, expected_proc) -> dict:
         eng_body = {"last_known_amcl": list(self.last_amcl)} if getattr(self, "has_known_pose", False) else None
@@ -280,12 +280,11 @@ class Nav2Manager(MappingManagerMixin):
             return True
 
     def disengage(self, _lock_held: bool = False) -> dict:
-        was_dirty = bool(getattr(self, "_bridge_switch_dirty", False)) or getattr(self, "stack_mode", "standby") not in ("standby", "error")
-        target_proc = self._current_proc() if hasattr(self, "_current_proc") else getattr(self, "proc", None)
+        target_proc, spawn_gen, was_dirty = _capture_disengage_target(self)
         need_switch_off = self._send_disengage_rpc() if self.is_running() else was_dirty
         _stop_target_or_stack(self, target_proc)
-        finish_disengage_switch(self, need_switch_off, _turn_bridge_switch_off, lock_held=_lock_held)
-        return {"success": True, "message": "Bridge asleep & Nav2 in standby"}
+        sw_ok = finish_disengage_switch(self, need_switch_off, _turn_bridge_switch_off, expected_gen=spawn_gen, lock_held=_lock_held)
+        return {"success": True, "bridge_switch_off_ok": sw_ok, "message": "Bridge asleep & Nav2 in standby"}
 
     def _is_dock_disconnect(self, dr: dict) -> bool:
         live = self.get_live_state(force=True).get("status") or {}

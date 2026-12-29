@@ -103,11 +103,12 @@ class TestFloorSwitchTuplesAndMqttSuctionBackend(unittest.TestCase):
             self.assertEqual(rp.get_active_robot(data_dir=td)["tuning"]["suction_preset"], "turbo")
 
     def test_route_guards_and_rollback(self):
+        running = [True]
         mgr = SimpleNamespace(
             suction_preset="normal", stack_mode="nav", docking_active=False, calib_active=False,
             last_known_fuel_pct=88.0, last_known_raw_fuel_pct=88.0, last_known_ext_pwr=1, last_known_charging=1,
             standby_fuel_live=True, _ha_standby_ts=123.0, _tcp_standby_ts=123.0,
-            is_running=lambda: True, stop_stack=MagicMock(),
+            is_running=lambda: running[0], stop_stack=MagicMock(side_effect=lambda: running.__setitem__(0, False)),
         )
         cal = SimpleNamespace(active=False, lock=threading.Lock(), draft={"fw": 0.1}, robot_host="old", robot_port=9100, bridge_switch_entity="", get_status=lambda: {"active": False})
         with tempfile.TemporaryDirectory() as td, \

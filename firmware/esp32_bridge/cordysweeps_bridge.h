@@ -379,6 +379,7 @@ inline float lds_edge_fit_ry_center_proj = 0.0f;
 inline float lds_edge_fit_ry_front_proj = 0.0f;
 inline float lds_scan_front_box_fit = 9.9f;
 inline float lds_scan_front_box_nofit = 9.9f;
+inline float lds_scan_front_box_sym = 9.9f;
 inline int lds_scan_fr_intrude_fit = 0;
 inline int lds_scan_fr_intrude_nofit = 0;
 inline bool lds_scan_fr_step_fit = false;
@@ -2672,6 +2673,7 @@ inline void clear_lds_scan_cache() {
   lds_edge_fit_valid = false;
   lds_scan_front_box_fit = 9.9f;
   lds_scan_front_box_nofit = 9.9f;
+  lds_scan_front_box_sym = 9.9f;
   lds_scan_fr_intrude_fit = 0;
   lds_scan_fr_intrude_nofit = 0;
   lds_scan_fr_step_fit = false;
@@ -2787,6 +2789,7 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
     float inv_s = 1.0f / (1.0f + 0.5f * u * u);
     float px = (px_raw + py_raw * u) * inv_s;
     float py = (py_raw - px_raw * u) * inv_s;
+    if (px > fb_x_min && fabsf(py + laser_y_offset) <= (d_half_w + 0.005f) && px < lds_scan_front_box_sym) lds_scan_front_box_sym = px;
     float ry_pt = -side_s * (py + laser_y_offset);
     float fb_wall_max = (px > fmaxf(0.06f, t_front - 0.105f)) ? (d_half_w - 0.022f) : (d_half_w - 0.004f);
     if (px > fb_x_min && ry_pt <= fb_wall_max && ry_pt >= -(d_half_w + 0.010f)) {
@@ -2886,8 +2889,12 @@ inline void ingest_lds_scan_360(
   for (int b = 0; b < 72; ++b) {
     float r = lds_ring[b];
     if (r >= r_min_m && r < r_ring_max) {
-      lds_ring_px[b] = laser_x_offset + r * lut_cos_ring[b];
-      lds_ring_py[b] = laser_y_offset + r * lut_sin_ring[b];
+      float px_raw = r * lut_cos_ring[b];
+      float py_raw = r * lut_sin_ring[b];
+      float u = lds_lat_offset_m / r;
+      float inv_s = 1.0f / (1.0f + 0.5f * u * u);
+      lds_ring_px[b] = laser_x_offset + (px_raw + py_raw * u) * inv_s;
+      lds_ring_py[b] = laser_y_offset + (py_raw - px_raw * u) * inv_s;
     } else {
       lds_ring_px[b] = 0.0f;
       lds_ring_py[b] = 0.0f;
@@ -4089,9 +4096,8 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             float slow_start = fmaxf(clean_prof ? 0.50f : 0.44f, front_stop + (clean_prof ? 0.25f : 0.20f));
             float half_w = clean_prof ? fmaxf(0.08f, d_half_w - 0.013f) : (d_half_w + 0.007f);
             float look_s = clean_prof ? 0.45f : 0.75f;
-            float eff_front = (motion_profile == PROFILE_EDGE && front_box_x < 9.0f)
-                ? fminf(lds_front_m, front_box_x)
-                : lds_front_m;
+            float box_front = (motion_profile == PROFILE_EDGE) ? front_box_x : lds_scan_front_box_sym;
+            float eff_front = (box_front < 9.0f) ? fminf(lds_front_m, box_front) : lds_front_m;
 
             if (eff_front < slow_start) {
               float cap = clampf(0.06f + 0.65f * (eff_front - front_stop), fminf(0.06f, prof_max_v), prof_max_v);
@@ -4264,12 +4270,13 @@ inline bool reject_if_cliff_hold() {
   return true;
 }
 
-inline void flush_standalone_clean_offs(esphome::uart::UARTComponent *uart, uint8_t mask) {
-  if (!uart || mask == 0) return;
+inline void flush_standalone_rejected_stops(esphome::uart::UARTComponent *uart, uint8_t off_mask, bool stop_wheels) {
+  if (!uart) return;
   uint8_t injected = 0;
-  if (mask & RAW_CLEAN_VAC) { write_uart_line(uart, "SetMotor VacuumOff"); injected++; }
-  if (mask & RAW_CLEAN_BRUSH) { write_uart_line(uart, "SetMotor BrushDisable"); injected++; }
-  if (mask & RAW_CLEAN_SIDE) { write_uart_line(uart, "SetMotor SideBrushDisable"); injected++; }
+  if (stop_wheels && wheels_moving) { stop_wheels_only(uart); injected++; }
+  if (off_mask & RAW_CLEAN_VAC) { write_uart_line(uart, "SetMotor VacuumOff"); injected++; }
+  if (off_mask & RAW_CLEAN_BRUSH) { write_uart_line(uart, "SetMotor BrushDisable"); injected++; }
+  if (off_mask & RAW_CLEAN_SIDE) { write_uart_line(uart, "SetMotor SideBrushDisable"); injected++; }
   if (!wheels_moving && raw_clean_motor_mask == 0) motors_active = false;
   if (injected > 0) {
     uint16_t tot = (uint16_t) standalone_suppress_replies + injected;
@@ -5002,7 +5009,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     uint32_t now_sm = esphome::millis();
     bool cliff_retr = cliff_retracting_now(now_sm);
     if (activates && reject_if_cliff_hold()) {
-      if (!managed_mode && final_off_mask != 0) flush_standalone_clean_offs(uart, final_off_mask);
+      if (!managed_mode) flush_standalone_rejected_stops(uart, final_off_mask, has_wheel_cmd && !wheel_nz && !cliff_retr);
       if (managed_wheel_stop && !cliff_retr) {
         rear_clear_until_ms = 0;
         clear_aux_wheel_cmds();
@@ -5022,7 +5029,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       return;
     }
     if (activates && (wheel_drops || raw_wheel_drop || is_docked_power())) {
-      if (!managed_mode && final_off_mask != 0) flush_standalone_clean_offs(uart, final_off_mask);
+      if (!managed_mode) flush_standalone_rejected_stops(uart, final_off_mask, has_wheel_cmd && !wheel_nz && !cliff_retr);
       if (managed_wheel_stop && !cliff_retr) {
         rear_clear_until_ms = 0;
         clear_aux_wheel_cmds();

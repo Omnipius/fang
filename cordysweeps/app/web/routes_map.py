@@ -325,8 +325,8 @@ def _launch_quiet_remap_mission(mgr, mission, opts: dict) -> dict:
 def _calibrator_active(mgr) -> bool:
     return getattr(getattr(mgr, "calibrator", None), "active", False) is True
 def _dock_or_undock_busy(mgr) -> bool:
-    from web.routes_control import is_dock_job_running
-    return (getattr(mgr, "docking_active", False) is True) or (getattr(mgr, "_undock_active", False) is True) or is_dock_job_running()
+    from web.routes_control import is_dock_job_running, undock_is_active
+    return (getattr(mgr, "docking_active", False) is True) or undock_is_active(mgr) or is_dock_job_running()
 def _map_start_precheck_err(mgr):
     from web.routes_floors import _nav_starting_active
     if _calibrator_active(mgr): return {"success": False, "message": "Stop hardware calibration before starting mapping", "_status": 409}

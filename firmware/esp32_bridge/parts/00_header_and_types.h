@@ -379,6 +379,7 @@ inline float lds_edge_fit_ry_center_proj = 0.0f;
 inline float lds_edge_fit_ry_front_proj = 0.0f;
 inline float lds_scan_front_box_fit = 9.9f;
 inline float lds_scan_front_box_nofit = 9.9f;
+inline float lds_scan_front_box_sym = 9.9f;
 inline int lds_scan_fr_intrude_fit = 0;
 inline int lds_scan_fr_intrude_nofit = 0;
 inline bool lds_scan_fr_step_fit = false;

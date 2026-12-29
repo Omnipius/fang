@@ -35,31 +35,48 @@ def clear_bridge_dirty_if_stopped(mgr) -> None:
 
 
 def _stop_target_or_stack(mgr, target_proc) -> None:
-    if target_proc is not None and callable(getattr(mgr, "stop_proc_if_same", None)):
-        mgr.stop_proc_if_same(target_proc)
+    if target_proc is not None:
+        if callable(getattr(mgr, "stop_proc_if_same", None)):
+            mgr.stop_proc_if_same(target_proc)
+        else:
+            mgr.stop_stack()
         return
-    mgr.stop_stack()
+    if getattr(mgr, "_proc_lock", None) is None:
+        mgr.stop_stack()
 
 
-def _finish_disengage_under_lock(mgr, need_switch_off: bool, turn_off_fn) -> None:
-    if not _proc_is_stopped(mgr):
-        return
+def _capture_disengage_target(mgr) -> tuple:
+    was_dirty = bool(getattr(mgr, "_bridge_switch_dirty", False)) or getattr(mgr, "stack_mode", "standby") not in ("standby", "error")
+    plock = getattr(mgr, "_proc_lock", None)
+    if plock is None:
+        return getattr(mgr, "proc", None), int(getattr(mgr, "_spawn_gen", 0) or 0), was_dirty
+    with plock:
+        return getattr(mgr, "proc", None), int(getattr(mgr, "_spawn_gen", 0) or 0), was_dirty
+
+
+def _disengage_gen_ok(mgr, expected_gen) -> bool:
+    return expected_gen is None or int(getattr(mgr, "_spawn_gen", 0) or 0) == expected_gen
+
+
+def _finish_disengage_under_lock(mgr, need_switch_off: bool, turn_off_fn, expected_gen=None) -> bool:
+    if not _proc_is_stopped(mgr) or not _disengage_gen_ok(mgr, expected_gen):
+        return False
     if need_switch_off and not bool(turn_off_fn(mgr.logger, mgr)):
-        return
+        return False
     clear_bridge_dirty_if_stopped(mgr)
+    return True
 
 
-def finish_disengage_switch(mgr, need_switch_off: bool, turn_off_fn, lock_held: bool = False) -> None:
-    if lock_held:
-        _finish_disengage_under_lock(mgr, need_switch_off, turn_off_fn)
-        return
-    from web.routes_map import _MAPPING_OP_LOCK
-    if not _MAPPING_OP_LOCK.acquire(timeout=2.0):
-        return
-    try:
-        _finish_disengage_under_lock(mgr, need_switch_off, turn_off_fn)
-    finally:
-        _MAPPING_OP_LOCK.release()
+def finish_disengage_switch(mgr, need_switch_off: bool, turn_off_fn, expected_gen=None, lock_held: bool = False) -> bool:
+    bslock = getattr(mgr, "_bridge_switch_lock", None)
+    if bslock is None:
+        return _finish_disengage_under_lock(mgr, need_switch_off, turn_off_fn, expected_gen=expected_gen)
+    with bslock:
+        return _finish_disengage_under_lock(mgr, need_switch_off, turn_off_fn, expected_gen=expected_gen)
+
+
+def _bump_spawn_gen(mgr) -> None:
+    mgr._spawn_gen = int(getattr(mgr, "_spawn_gen", 0) or 0) + 1
 
 
 def _resolve_expected_proc(mgr, launched: list):
@@ -135,6 +152,13 @@ class MappingManagerMixin:
             self._adjust_nav_starting(-1)
 
     def _spawn_stack_if_idle(self, launch_script: str, stack_mode: str):
+        bslock = getattr(self, "_bridge_switch_lock", None)
+        if bslock is None:
+            return self._spawn_stack_locked(launch_script, stack_mode)
+        with bslock:
+            return self._spawn_stack_locked(launch_script, stack_mode)
+
+    def _spawn_stack_locked(self, launch_script: str, stack_mode: str):
         from web.nav2_manager_helpers import build_launch_env
         with self._proc_lock:
             _reap_stale_proc_locked(self)
@@ -142,6 +166,7 @@ class MappingManagerMixin:
                 return None
             proc = subprocess.Popen(["ros2", "launch", app_script_path(launch_script)], start_new_session=True, env=build_launch_env())
             self.proc = proc
+            _bump_spawn_gen(self)
             with self._state_lock:
                 self.last_activity_ts = time.monotonic()
                 self.stack_mode = stack_mode

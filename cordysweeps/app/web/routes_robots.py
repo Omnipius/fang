@@ -219,6 +219,7 @@ def _update_robot_locked(mgr, mission, calibrator, rid: str, body: dict) -> tupl
     try:
         chg, model_chg = robot_target_changes(_existing_active_robot(rid), body)
         if chg and (busy := _calib_write_busy_msg(mgr, mission, calibrator)): raise RuntimeError(busy)
+        if chg: _stop_stack_if_running(mgr)
         robot = update_robot(rid, body)
         listing = list_robots()
         _sync_updated_robot(mgr, calibrator, rid, robot, model_chg, listing)
@@ -284,8 +285,6 @@ def _floor_switch_result(res) -> tuple:
     return (res.get("success") is False, _dict_err_msg(res)) if isinstance(res, dict) else (False, "")
 def _tuple_floor_result(res: tuple) -> tuple:
     body, code = res[0], int(res[1]); return (code >= 400 or (isinstance(body, dict) and body.get("success") is False)), _dict_err_msg(body)
-
-
 def _run_floor_switch(mgr, mission, want: str) -> tuple:
     from web.routes_floors import _activate_floor_locked
     if not _needs_floor_switch(want): return False, ""
@@ -297,10 +296,12 @@ def _switch_floor_or_rollback(mgr, mission, calibrator, prev_robot: dict, robot:
     if failed: _rollback_robot(mgr, calibrator, prev_robot); raise RuntimeError(msg or f"Failed to switch to default floor '{want}'")
 
 
+def _mgr_active_or_dirty(mgr) -> bool: return _mgr_is_running(mgr) or getattr(mgr, "_bridge_switch_dirty", False) is True
 def _stop_stack_if_running(mgr) -> None:
-    if (_mgr_is_running(mgr) or getattr(mgr, "_bridge_switch_dirty", False) is True):
-        if callable(getattr(mgr, "disengage", None)): mgr.disengage(_lock_held=True)
-        elif hasattr(mgr, "stop_stack"): mgr.stop_stack()
+    if not _mgr_active_or_dirty(mgr): return
+    if callable(getattr(mgr, "disengage", None)): mgr.disengage(_lock_held=True)
+    elif hasattr(mgr, "stop_stack"): mgr.stop_stack()
+    if _mgr_active_or_dirty(mgr): raise RuntimeError("Failed to turn off previous robot bridge switch; retry before switching robots")
 
 
 def _activate_busy_msg(mgr, mission, calibrator) -> str:

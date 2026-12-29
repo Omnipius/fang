@@ -276,6 +276,9 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         return {"success": True, "message": self.message, "stats": plan["stats"], "keepout_sync": sync_info}
 
     def _start_conflict_err(self, remap_mode: bool):
+        from web.routes_control import _bridge_startup_busy_msg
+        if (busy := _bridge_startup_busy_msg(self.mgr)) is not None:
+            return {"success": False, "message": busy, "_status": 409}
         if getattr(getattr(self.mgr, "calibrator", None), "active", False) is True:
             return {"success": False, "message": "Stop hardware calibration before cleaning", "_status": 409}
         if not remap_mode and getattr(self.mgr, "stack_mode", "") in ("mapping", "remap"):

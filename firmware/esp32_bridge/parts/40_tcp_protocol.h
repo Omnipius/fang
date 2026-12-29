@@ -4,12 +4,13 @@ inline bool reject_if_cliff_hold() {
   return true;
 }
 
-inline void flush_standalone_clean_offs(esphome::uart::UARTComponent *uart, uint8_t mask) {
-  if (!uart || mask == 0) return;
+inline void flush_standalone_rejected_stops(esphome::uart::UARTComponent *uart, uint8_t off_mask, bool stop_wheels) {
+  if (!uart) return;
   uint8_t injected = 0;
-  if (mask & RAW_CLEAN_VAC) { write_uart_line(uart, "SetMotor VacuumOff"); injected++; }
-  if (mask & RAW_CLEAN_BRUSH) { write_uart_line(uart, "SetMotor BrushDisable"); injected++; }
-  if (mask & RAW_CLEAN_SIDE) { write_uart_line(uart, "SetMotor SideBrushDisable"); injected++; }
+  if (stop_wheels && wheels_moving) { stop_wheels_only(uart); injected++; }
+  if (off_mask & RAW_CLEAN_VAC) { write_uart_line(uart, "SetMotor VacuumOff"); injected++; }
+  if (off_mask & RAW_CLEAN_BRUSH) { write_uart_line(uart, "SetMotor BrushDisable"); injected++; }
+  if (off_mask & RAW_CLEAN_SIDE) { write_uart_line(uart, "SetMotor SideBrushDisable"); injected++; }
   if (!wheels_moving && raw_clean_motor_mask == 0) motors_active = false;
   if (injected > 0) {
     uint16_t tot = (uint16_t) standalone_suppress_replies + injected;
@@ -742,7 +743,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     uint32_t now_sm = esphome::millis();
     bool cliff_retr = cliff_retracting_now(now_sm);
     if (activates && reject_if_cliff_hold()) {
-      if (!managed_mode && final_off_mask != 0) flush_standalone_clean_offs(uart, final_off_mask);
+      if (!managed_mode) flush_standalone_rejected_stops(uart, final_off_mask, has_wheel_cmd && !wheel_nz && !cliff_retr);
       if (managed_wheel_stop && !cliff_retr) {
         rear_clear_until_ms = 0;
         clear_aux_wheel_cmds();
@@ -762,7 +763,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       return;
     }
     if (activates && (wheel_drops || raw_wheel_drop || is_docked_power())) {
-      if (!managed_mode && final_off_mask != 0) flush_standalone_clean_offs(uart, final_off_mask);
+      if (!managed_mode) flush_standalone_rejected_stops(uart, final_off_mask, has_wheel_cmd && !wheel_nz && !cliff_retr);
       if (managed_wheel_stop && !cliff_retr) {
         rear_clear_until_ms = 0;
         clear_aux_wheel_cmds();

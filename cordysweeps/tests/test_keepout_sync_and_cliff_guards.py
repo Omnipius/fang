@@ -58,7 +58,10 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         self.assertIn("standalone_suppress_replies--;", p20)
         p40 = _read_part("40_tcp_protocol.h")
         self.assertIn("if (!managed_mode) {\n      standalone_suppress_replies = 0;", p40)
-        self.assertEqual(p40.count("if (!managed_mode && final_off_mask != 0) flush_standalone_clean_offs(uart, final_off_mask);"), 2)
+        self.assertEqual(p40.count("if (!managed_mode) flush_standalone_rejected_stops(uart, final_off_mask, has_wheel_cmd && !wheel_nz && !cliff_retr);"), 2)
+        self.assertIn("lds_scan_front_box_sym", _read_part("00_header_and_types.h"))
+        self.assertIn("lds_lat_offset_m / r", p20[p20.index("ingest_lds_scan_360"):])
+        self.assertIn("float box_front = (motion_profile == PROFILE_EDGE) ? front_box_x : lds_scan_front_box_sym;", _read_part("35_motion_control.h"))
         self.assertIn("if (managed_wheel_stop && !cliff_retr)", p40)
         self.assertIn("if (is_wheel_stop && cliff_retr)", p40)
         p50 = _read_part("50_scheduler_and_wifi.h")
@@ -282,8 +285,10 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         from web import config as wcfg, routes_control as rc_mod, routes_floors as rf, routes_robots as rr
         with patch.object(wcfg, "BRIDGE_SWITCH", ""), patch.object(wcfg, "SUPERVISOR_TOKEN", "tok"):
             self.assertTrue(wcfg._turn_bridge_switch_off(MagicMock()))
-        dmgr = SimpleNamespace(is_running=lambda: False, _bridge_switch_dirty=True, disengage=MagicMock(), stop_stack=MagicMock())
+        dmgr = SimpleNamespace(is_running=lambda: False, _bridge_switch_dirty=True, stop_stack=MagicMock())
+        dmgr.disengage = MagicMock(side_effect=lambda **_kw: setattr(dmgr, "_bridge_switch_dirty", False))
         rr._stop_stack_if_running(dmgr)
+        dmgr._bridge_switch_dirty = True
         rf._stop_stack_if_running(dmgr)
         self.assertEqual(dmgr.disengage.call_count, 2)
         dmgr.disengage.assert_called_with(_lock_held=True)
@@ -308,6 +313,42 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         self.assertEqual(seen, [1])
         self.assertEqual(emgr._nav_starting_cnt, 0)
         emgr.stop_proc_if_same.assert_called_once_with(emgr.proc)
+
+    def test_bridge_switch_lock_spawn_gen_robot_abort_and_deadband_vext(self):
+        from driver.esp_transport import EspTransportMixin
+        from web import mapping_mixin as mm, mission_runner as mr, routes_control as rc_mod, routes_control_helpers as rch, routes_robots as rr
+        p2 = SimpleNamespace(poll=lambda: None)
+        real_mgr = SimpleNamespace(_proc_lock=threading.RLock(), _bridge_switch_lock=threading.Lock(), _spawn_gen=1, proc=p2, _bridge_switch_dirty=True, stop_stack=MagicMock(), logger=MagicMock())
+        mm._stop_target_or_stack(real_mgr, None)
+        real_mgr.stop_stack.assert_not_called()
+        real_mgr.proc = None
+        sw_fn = MagicMock(return_value=True)
+        rm._MAPPING_OP_LOCK.acquire()
+        try:
+            self.assertTrue(mm.finish_disengage_switch(real_mgr, True, sw_fn, expected_gen=1))
+        finally:
+            rm._MAPPING_OP_LOCK.release()
+        sw_fn.assert_called_once()
+        bad_sw = SimpleNamespace(is_running=lambda: False, _bridge_switch_dirty=True, disengage=lambda **_kw: {"success": True})
+        with self.assertRaises(RuntimeError):
+            rr._stop_stack_if_running(bad_sw)
+        et = object.__new__(EspTransportMixin)
+        et.bridge_switch_entity, et.sup_token, et._esphome_http_switch = "", "tok", MagicMock()
+        et.ha_switch(False)
+        et._esphome_http_switch.assert_not_called()
+        self.assertTrue(bool(rch._auto_cal_busy_msg(SimpleNamespace(_undock_cnt=1), None, None)))
+        self.assertEqual(rc_mod._start_dock_job(SimpleNamespace(_nav_starting_cnt=1), MagicMock(), "t")["_status"], 409)
+        mrun = object.__new__(mr.CleanMissionRunner)
+        mrun.mgr = SimpleNamespace(_undock_cnt=1)
+        self.assertEqual(mrun._start_conflict_err(False)["_status"], 409)
+        ctx = {"mgr": SimpleNamespace(_nav_starting_cnt=0, _undock_cnt=0, calibrator=None, stack_mode="nav", docking_active=False), "mission": SimpleNamespace(get_status=lambda: {"state": "idle"}), "calibrator": None}
+        self.assertIsNone(rc_mod.try_begin_bridge_op(ctx, "undock"))
+        self.assertIsNotNone(rc_mod.try_begin_bridge_op(ctx, "undock"))
+        rc_mod.end_bridge_op(ctx["mgr"], "undock")
+        self.assertFalse(rc_mod.undock_is_active(ctx["mgr"]))
+        dm = SimpleNamespace(last_known_ext_pwr=0, last_known_charging=0)
+        sh._apply_tcp_power_flags(dm, {"VExtV": "7.5", "ChargingActive": "1"})
+        self.assertEqual((dm.last_known_ext_pwr, dm.last_known_charging), (None, 1))
 
 
 if __name__ == "__main__":

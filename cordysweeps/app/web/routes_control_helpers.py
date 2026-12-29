@@ -225,6 +225,7 @@ def _parse_since_path_idx(query):
 
 
 def build_state_payload(mgr, mission, since_path_idx: int = None) -> dict:
+    from web.routes_control import undock_is_active
     from web.routes_floors import _nav_starting_active
     live, ms = mgr.get_live_state(), mission.get_status()
     show_prev = ms["state"] in ("running", "recharging", "stopping", "paused") or bool(ms.get("actual_path"))
@@ -232,7 +233,7 @@ def build_state_payload(mgr, mission, since_path_idx: int = None) -> dict:
     return {
         "version": ADDON_VERSION, "status": live["status"], "scan": live["scan"],
         "nav_state": live["nav_state"], "stack_mode": mgr.stack_mode, "nav_starting": _nav_starting_active(mgr),
-        "docking_active": bool(getattr(mgr, "docking_active", False)), "undock_active": getattr(mgr, "_undock_active", False) is True,
+        "docking_active": bool(getattr(mgr, "docking_active", False)), "undock_active": undock_is_active(mgr),
         "calib_active": bool(getattr(getattr(mgr, "calibrator", None), "active", False)),
         "zones_version": int(getattr(mgr, "zones_version", 0)),
         "preview_gen": int(getattr(mgr, "preview_gen", 0)),
@@ -269,11 +270,15 @@ def _ensure_engaged_for_cal(mgr):
     return None if eng.get("success") else eng
 
 
-def _auto_cal_busy_msg(mgr, mission, calibrator) -> str:
-    if getattr(calibrator, "active", False) is True: return "Stop active calibration step before starting auto-calibration"
+def _auto_cal_job_busy_msg(mgr, mission) -> str:
     if mission_is_busy(mission): return "Stop active cleaning mission before starting auto-calibration"
     if _dock_or_lock_busy(mgr, check_lock=False): return "Stop active dock or mapping job before starting auto-calibration"
     return "Stop active mapping run before starting auto-calibration" if getattr(mgr, "stack_mode", "") in ("mapping", "remap") else ""
+def _auto_cal_busy_msg(mgr, mission, calibrator) -> str:
+    from web.routes_control import _bridge_startup_busy_msg
+    if (b := _bridge_startup_busy_msg(mgr)) is not None: return b
+    if getattr(calibrator, "active", False) is True: return "Stop active calibration step before starting auto-calibration"
+    return _auto_cal_job_busy_msg(mgr, mission)
 def _do_auto_cal_start_locked(mgr, mission, calibrator) -> dict:
     busy = _auto_cal_busy_msg(mgr, mission, calibrator)
     if busy: return {"success": False, "message": busy, "_status": 409}
@@ -475,13 +480,15 @@ async def h_relocalize(request):
 
 
 async def h_engage(request):
-    from web.routes_control import nav_busy_msg; ctx = _ctx(request)
-    if (busy := nav_busy_msg(ctx)) is not None: return web.json_response({"success": False, "message": busy}, status=409)
-    return await json_bg(ctx["mgr"].engage)
+    from web.routes_control import end_bridge_op, try_begin_bridge_op; ctx = _ctx(request)
+    if (busy := try_begin_bridge_op(ctx, "engage")) is not None: return web.json_response({"success": False, "message": busy}, status=409)
+    try: return await json_bg(ctx["mgr"].engage)
+    finally: end_bridge_op(ctx["mgr"], "engage")
 async def h_undock(request):
-    from web.routes_control import nav_busy_msg, run_undock_guarded; ctx = _ctx(request)
-    if (busy := nav_busy_msg(ctx)) is not None: return web.json_response({"success": False, "message": busy}, status=409)
-    return await json_bg(run_undock_guarded, ctx["mgr"])
+    from web.routes_control import end_bridge_op, try_begin_bridge_op; ctx = _ctx(request)
+    if (busy := try_begin_bridge_op(ctx, "undock")) is not None: return web.json_response({"success": False, "message": busy}, status=409)
+    try: return await json_bg(ctx["mgr"].call_driver, "POST", "/internal/undock", None, 35.0)
+    finally: end_bridge_op(ctx["mgr"], "undock")
 
 
 async def h_uart_recover(request): return await json_bg(_ctx(request)["mgr"].call_driver, "POST", "/internal/uart_recover", {}, 35.0)

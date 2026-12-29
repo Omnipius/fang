@@ -69,9 +69,11 @@ class EspTransportMixin:
         except OSError: return False
     def _direct_tcp_ready(self, turn_on: bool) -> bool:
         return bool(not self.bridge_switch_entity and turn_on and self._tcp_bridge_reachable())
+    def _skip_ha_switch(self, turn_on: bool) -> bool:
+        return bool((not self.bridge_switch_entity and self.sup_token) or self._direct_tcp_ready(turn_on))
     def ha_switch(self, turn_on: bool):
+        if self._skip_ha_switch(turn_on): return
         svc = "turn_on" if turn_on else "turn_off"
-        if self._direct_tcp_ready(turn_on): return
         if not self.sup_token or not self.bridge_switch_entity:
             self._esphome_http_switch(svc); return
         supervisor_request("POST", f"/core/api/services/switch/{svc}", self.sup_token, {"entity_id": self.bridge_switch_entity}, timeout=8.0)

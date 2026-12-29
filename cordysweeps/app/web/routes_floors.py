@@ -132,7 +132,8 @@ def _auto_cal_busy(mgr) -> bool:
 
 
 def _dock_or_undock_flag(mgr) -> bool:
-    return bool(getattr(mgr, "docking_active", False)) or (getattr(mgr, "_undock_active", False) is True)
+    from web.routes_control import undock_is_active
+    return bool(getattr(mgr, "docking_active", False)) or undock_is_active(mgr)
 
 
 def _dock_or_calib_busy(mgr) -> bool:

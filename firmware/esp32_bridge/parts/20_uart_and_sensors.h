@@ -805,6 +805,7 @@ inline void clear_lds_scan_cache() {
   lds_edge_fit_valid = false;
   lds_scan_front_box_fit = 9.9f;
   lds_scan_front_box_nofit = 9.9f;
+  lds_scan_front_box_sym = 9.9f;
   lds_scan_fr_intrude_fit = 0;
   lds_scan_fr_intrude_nofit = 0;
   lds_scan_fr_step_fit = false;
@@ -920,6 +921,7 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
     float inv_s = 1.0f / (1.0f + 0.5f * u * u);
     float px = (px_raw + py_raw * u) * inv_s;
     float py = (py_raw - px_raw * u) * inv_s;
+    if (px > fb_x_min && fabsf(py + laser_y_offset) <= (d_half_w + 0.005f) && px < lds_scan_front_box_sym) lds_scan_front_box_sym = px;
     float ry_pt = -side_s * (py + laser_y_offset);
     float fb_wall_max = (px > fmaxf(0.06f, t_front - 0.105f)) ? (d_half_w - 0.022f) : (d_half_w - 0.004f);
     if (px > fb_x_min && ry_pt <= fb_wall_max && ry_pt >= -(d_half_w + 0.010f)) {
@@ -1019,8 +1021,12 @@ inline void ingest_lds_scan_360(
   for (int b = 0; b < 72; ++b) {
     float r = lds_ring[b];
     if (r >= r_min_m && r < r_ring_max) {
-      lds_ring_px[b] = laser_x_offset + r * lut_cos_ring[b];
-      lds_ring_py[b] = laser_y_offset + r * lut_sin_ring[b];
+      float px_raw = r * lut_cos_ring[b];
+      float py_raw = r * lut_sin_ring[b];
+      float u = lds_lat_offset_m / r;
+      float inv_s = 1.0f / (1.0f + 0.5f * u * u);
+      lds_ring_px[b] = laser_x_offset + (px_raw + py_raw * u) * inv_s;
+      lds_ring_py[b] = laser_y_offset + (py_raw - px_raw * u) * inv_s;
     } else {
       lds_ring_px[b] = 0.0f;
       lds_ring_py[b] = 0.0f;

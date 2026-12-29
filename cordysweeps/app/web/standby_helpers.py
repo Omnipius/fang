@@ -179,8 +179,13 @@ def _apply_tcp_flag(mgr, kv: dict, key: str, attr: str) -> None:
         setattr(mgr, attr, 1 if str(kv.get(key)).strip() in ("1", "true", "on") else 0)
 
 
+def _vext_decisive(kv: dict) -> bool:
+    vext = parse_ha_float(kv.get("VExtV"))
+    return vext is not None and (vext >= 10.0 or vext < 5.0)
+
+
 def _has_tcp_power_key(kv: dict) -> bool:
-    return ("ExtPwrPresent" in kv) or (parse_ha_float(kv.get("VExtV")) is not None)
+    return ("ExtPwrPresent" in kv) or _vext_decisive(kv)
 
 
 def _clear_charging_if_unpowered(mgr, kv: dict) -> None:

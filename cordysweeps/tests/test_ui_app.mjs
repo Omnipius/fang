@@ -4256,4 +4256,17 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.equal(getEl('draw_save_btn').disabled, true);
   assert.equal(sandbox.guardDrawFloorReady(), false);
   vm.runInContext('deleteOpInFlight = false;', sandbox);
+  // bridgeOpBusy blocks nav/pose planning; standalone navigating locks controls; lock hints stay accurate
+  vm.runInContext('st = { stack_mode: "nav", nav_state: "idle", nav_starting: true, mission: { state: "idle" }, status: { engaged: false } };', sandbox);
+  assert.equal(sandbox.isRobotBusyForPlan(), true);
+  assert.equal(sandbox.poseCommitBlocked(), true);
+  assert.match(sandbox.calibBlockedHint(false), /bridge operation/i);
+  assert.match(sandbox.robotDeleteTitle(true, false), /bridge operation/i);
+  assert.match(sandbox.robotEditTitle(true, true), /bridge operation/i);
+  vm.runInContext('st = { stack_mode: "nav", nav_state: "navigating", nav_starting: false, mission: { state: "idle" }, status: { engaged: true } };', sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_disengage').disabled, true);
+  assert.equal(getEl('btn_clean_all').disabled, true);
+  assert.equal(getEl('floor_select').disabled, true);
+  assert.equal(getEl('robot_select').disabled, true);
 });
