@@ -355,9 +355,12 @@ function restoreFootAfterRecovery(pred) {
 function isFloorAssetErrTxt(txt) {
   return txt.startsWith('Map metadata refresh failed:') || txt.startsWith('Zone refresh failed:');
 }
+function isFloorListRecovered(prevPollErr, recoveredFloor) {
+  return (recoveredFloor && floorsLoaded) || prevPollErr.startsWith('Floor list refresh failed:');
+}
 function isFloorRecoveryFootErr(txt, prevPollErr, recoveredFloor) {
   if (recoveredFloor && isFloorAssetErrTxt(txt)) return true;
-  if (txt.startsWith('Floor list refresh failed:')) return prevPollErr.startsWith('Floor list refresh failed:');
+  if (txt.startsWith('Floor list refresh failed:')) return isFloorListRecovered(prevPollErr, recoveredFloor);
   return txt.startsWith('Switched to ') && txt.includes('reloading map/zones failed:');
 }
 function isRecoveredPollFootErr(txt, prevPollErr = '', recoveredFloor = false) {
@@ -1455,6 +1458,7 @@ async function applyActivatedFloor(floorId, res) {
   if (!(await loadMeta()) || !(await refreshZones())) return;
   lastActiveFloor = activeFloorId;
   floorReloadDirty = false;
+  restoreFootAfterRecovery((t) => isFloorAssetErrTxt(t) || t.startsWith('Floor list refresh failed:'));
   syncFloorSelectVal();
   syncButtonStates();
   refreshMapImgAt(buildMapUrl('t=' + Date.now()));
@@ -1710,7 +1714,7 @@ async function refreshMappingMap(now, expectedEp) {
   const m = await apiRequest('api/meta', null, 'GET');
   if (expectedEp !== undefined && expectedEp !== pollEpoch) return;
   applyPolledMeta(m);
-  if (lastMapRefresh <= now && !isMapLoadBusy(now)) refreshMapImg(buildMapUrl('t=' + now), now);
+  if (lastMapRefresh <= now && !isMapLoadBusy(now)) refreshMapImg(buildMapUrl('t=' + now));
 }
 function exitedMappingStack() {
   return (lastStackMode === 'mapping' || lastStackMode === 'remap') && st.stack_mode !== lastStackMode;
@@ -1723,10 +1727,14 @@ function epochStale(expectedEp) {
 }
 async function refreshExitedMappingMap(now, expectedEp) {
   await loadMeta();
-  if (epochStale(expectedEp)) return;
+  if (epochStale(expectedEp)) return false;
   await refreshZones();
   if (epochStale(expectedEp)) return false;
-  refreshMapImgAt(buildMapUrl('t=' + now), now);
+  if (lastMapRefresh <= now && !isMapLoadBusy(now)) {
+    const ts = Math.max(now, Date.now());
+    lastMapRefresh = ts;
+    refreshMapImg(buildMapUrl('t=' + ts));
+  }
   return true;
 }
 function shouldRefreshMappingMap(now) {
@@ -4444,6 +4452,7 @@ async function finishSwitchRobotOk(res, robotId) {
   }
   lastActiveFloor = activeFloorId;
   floorReloadDirty = false;
+  restoreFootAfterRecovery((t) => isFloorAssetErrTxt(t) || t.startsWith('Floor list refresh failed:'));
   syncFloorSelectVal();
   refreshMapImgAt(buildMapUrl(`t=${Date.now()}`));
   showToast(`Active robot: ${res.robot?.name || robotId}`);

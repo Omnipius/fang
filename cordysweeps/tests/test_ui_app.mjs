@@ -5610,6 +5610,9 @@ test('robot-switch asset recovery, mapping refresh ordering, cleaned abort, and 
       floorCalls++;
       return floorFail ? Promise.reject(new Error('floors-down')) : Promise.resolve({ ok: true, json: async () => ({ active_floor: 'f1', floors: [{ id: 'f1', name: 'Main' }] }) });
     }
+    if (url === 'api/zones') {
+      return Promise.resolve({ ok: true, json: async () => ({ cleaning_zones: [], keepout_zones: [], brush_off_zones: [], room_dividers: [] }) });
+    }
     return Promise.resolve({ ok: true, json: async () => ({}) });
   });
   ctx.sandbox.Image = function MockImage() { this.src = ''; this.onload = null; this.onerror = null; createdImgs.push(this); };
@@ -5648,5 +5651,33 @@ test('robot-switch asset recovery, mapping refresh ordering, cleaned abort, and 
   floorFail = false; metaFail = true; foot.innerText = 'Floor list refresh failed: floors-down';
   await ctx.sandbox.loadFloors();
   assert.equal(foot.innerText, 'Floor list refresh failed: floors-down');
+  // Dirty-floor recovery clears Floor list refresh failed: even when pollLoadError was empty or generic retry
+  vm.runInContext(`floorsLoaded = true; pollLoadError = '';`, ctx.sandbox);
+  foot.innerText = 'Floor list refresh failed: HTTP 500';
+  ctx.sandbox.clearRecoveredPollErr(true);
+  assert.notEqual(foot.innerText, 'Floor list refresh failed: HTTP 500');
+  vm.runInContext(`pollLoadError = 'Floor reload failed; retrying...';`, ctx.sandbox);
+  foot.innerText = 'Floor list refresh failed: HTTP 500';
+  ctx.sandbox.clearRecoveredPollErr(true);
+  assert.notEqual(foot.innerText, 'Floor list refresh failed: HTTP 500');
+  // finishSwitchRobotOk clears stale Floor list refresh failed: after reload succeeds
+  vm.runInContext(`floorReloadDirty = true; floorsLoaded = true; metaLoaded = true; zonesLoaded = true;`, ctx.sandbox);
+  foot.innerText = 'Floor list refresh failed: HTTP 500';
+  await ctx.sandbox.finishSwitchRobotOk({ robot: { id: 'b2', name: 'Bot2' }, robots: [{ id: 'b2', name: 'Bot2' }] }, 'b2');
+  assert.notEqual(foot.innerText, 'Floor list refresh failed: HTTP 500');
+  // refreshMappingMap stamps mapLoadStartedAt with fresh Date.now() instead of stale pre-await now
+  metaFail = false;
+  vm.runInContext(`mapLoadInFlight = false; mapLoadStartedAt = 0; lastMapRefresh = 0;`, ctx.sandbox);
+  const oldNow = Date.now() - 20000;
+  await ctx.sandbox.refreshMappingMap(oldNow, vm.runInContext('pollEpoch', ctx.sandbox));
+  assert.ok(vm.runInContext('mapLoadStartedAt', ctx.sandbox) >= oldNow + 19000);
+  // refreshExitedMappingMap does not abort a newer user-triggered map load or rewind lastMapRefresh
+  vm.runInContext(`mapLoadInFlight = false; mapLoadStartedAt = 0; lastMapRefresh = 0;`, ctx.sandbox);
+  const pExit = ctx.sandbox.refreshExitedMappingMap(200000, vm.runInContext('pollEpoch', ctx.sandbox));
+  ctx.sandbox.refreshMapImgAt('api/map.png?t=200300', 200300);
+  const exitUserImg = vm.runInContext('activeMapImgReq', ctx.sandbox);
+  await pExit;
+  assert.equal(vm.runInContext('activeMapImgReq', ctx.sandbox), exitUserImg);
+  assert.equal(vm.runInContext('lastMapRefresh', ctx.sandbox), 200300);
   assert.ok(metaCalls >= 0);
 });

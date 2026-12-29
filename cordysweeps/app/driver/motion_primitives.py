@@ -9,6 +9,7 @@ import time
 from driver.dock_controller_helpers import _dock_hazard_err, dock_hazard_active
 
 MAX_DOCKED_UNDOCK_M = 0.60
+_MOTION_FAIL_STATUSES = ("cancelled", "fault", "snag", "timeout", "uart_recovered")
 
 
 class MotionPrimitivesMixin:
@@ -156,7 +157,7 @@ class MotionPrimitivesMixin:
         self.bumper_ev.clear()
         self._send_move_m(d_m, spd)
         res_st = self._wait_ir_falloff_loop(max(3.5, abs(d_m) / spd + 2.5), zero + 125.0)
-        return {"success": res_st not in ("cancelled", "fault", "snag", "timeout"), "status": res_st}
+        return {"success": res_st not in _MOTION_FAIL_STATUSES, "status": res_st}
 
     def _ir_snag_or_stall(self):
         if self.stalled_ev.is_set():
@@ -222,7 +223,7 @@ class MotionPrimitivesMixin:
         self._send_move_m(d_m, spd, allow_rear_touch=allow_rear_touch)
         tout = max(3.5, abs(d_m) / spd + 2.5)
         st_m = self._wait_motion_ev(self.move_done_ev, tout, stop_on_obstacle=bool(stop_on_obstacle), allow_dock_power=(0.0 < d_m <= MAX_DOCKED_UNDOCK_M))
-        return {"success": st_m not in ("cancelled", "fault", "snag"), "status": st_m}
+        return {"success": st_m not in _MOTION_FAIL_STATUSES, "status": st_m}
 
     def execute_move_primitive(
         self, dist_m: float, speed_mps: float = 0.06,
@@ -319,7 +320,7 @@ class MotionPrimitivesMixin:
         post_front_gap = self._measure_post_creep_gap(crept_m, pre_front_gap, t_front)
         rec_back_m = self._recommended_corner_back(corner_r, d_front_x, post_front_gap)
         return {
-            "success": st_c not in ("cancelled", "fault", "snag"), "crept_m": round(crept_m, 3),
+            "success": st_c not in _MOTION_FAIL_STATUSES, "crept_m": round(crept_m, 3),
             "front_gap_m": round(post_front_gap, 4), "recommended_back_m": round(rec_back_m, 3),
             "status": st_c,
         }

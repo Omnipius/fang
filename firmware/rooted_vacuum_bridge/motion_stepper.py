@@ -159,6 +159,13 @@ def step_rotate_move(session, m: dict, odom: tuple) -> list:
     return []
 
 
+def bumper_dock_events(bmask: int, prev_bmask: int, was_dock: bool, docked_pwr: bool) -> list:
+    out = [f"#E BUMPER {bmask}"] if (bmask & ~prev_bmask) else []
+    if bmask and was_dock and not docked_pwr:
+        out.append("#E DOCK_MISS")
+    return out
+
+
 def clamp_dock_steer_target(backed: float, rem_m: float, init_max_m: float) -> float:
     hard_cap = min(float(init_max_m) + 0.12, 1.50)
     return -clamp(backed + rem_m, min(backed + 0.06, hard_cap), hard_cap)

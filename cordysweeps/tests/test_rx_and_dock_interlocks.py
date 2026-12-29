@@ -105,7 +105,7 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         self.assertIn('emit_frame("#E BLOCKED docked\\x1A");', sensors)
         self.assertIn("if (is_docked_power() && !dock_drive_allowed)", motion)
         self.assertIn("(!auto_power_polled && !is_bounded_undock_move())", motion)
-        self.assertIn("if ((dist_mm <= 0.0f || dist_mm > 605.0f) && is_docked_power())", proto)
+        self.assertIn("if ((dist_mm <= 0.0f || dist_mm > 600.0f) && is_docked_power())", proto)
         self.assertIn("if (v == 0.0f && w == 0.0f && is_docked_power())", proto)
 
     def test_undock_move_allowed_and_creep_reverse_oversized_uart_blocked_on_dock_power(self):
@@ -208,6 +208,12 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         self.assertIn("stop_clean_motors_for_dock(uart);", fw40)
         self.assertGreaterEqual(fw40.count("ctrl_mode == MODE_DOCK_BACK || uart_recovering || uart_dead"), 3)
         self.assertIn("uart_recovering || uart_dead || (managed_mode && final_on_mask != 0 && ctrl_mode == MODE_DOCK_BACK)", fw40)
+        self.assertIn("if (wheel_drops || raw_wheel_drop) {\n      emit_frame(\"#E BLOCKED wheel_drop\\x1A\");", fw40)
+        self.assertIn("} else if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) {\n        stop_wheels_only(uart);", fw40)
+        tm_off = fw40[fw40.index("if (is_testmode_off_cmd(line))"):fw40.index('} else if (istarts_with_word(line, "setmotor"))')]
+        self.assertNotIn("uart_recovering = false;", tm_off)
+        pwr_fn = fw20[fw20.index("inline void maybe_stop_clean_motors_on_pwr()"):fw20.index("inline bool handle_cliff_sensor(")]
+        self.assertNotIn("analog_refresh_pending = false;", pwr_fn)
 
     def test_rooted_bridge_dock_steer_cap_and_bumper_dock_miss(self):
         import sys
@@ -228,6 +234,22 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         ev = sess.tick_motion(0.05)
         self.assertIn("#E BUMPER 2", ev)
         self.assertIn("#E DOCK_MISS", ev)
+        # Held bumper bit during dock_back still halts with #E DOCK_MISS; negative rem_mm ignored
+        self.assertEqual(sess.handle_line("#DOCK_BACK 400 25 20"), ["#ACK DOCK_BACK"])
+        self.assertEqual(sess.handle_line("#VAC 70"), ["#E MOTOR_INTERLOCK vac"])
+        self.assertEqual(sess.handle_line("#BRUSH 1200"), ["#E MOTOR_INTERLOCK brush"])
+        self.assertEqual(sess.handle_line("#SIDE_BRUSH 50"), ["#E MOTOR_INTERLOCK side_brush"])
+        sess.handle_line("#DOCK_STEER 0 25 -500")
+        self.assertEqual(sess._motion["target"], -0.4)
+        self.assertIn("#E DOCK_MISS", sess.tick_motion(0.05))
+        # step() setting ext_pwr + wheel_drops in same tick reports WHEEL_DROP, not DOCKED
+        ad.sensors["bmask"] = 0; sess._prev_bmask = 0; ad.ext_pwr = 0; ad.vext_v = 0.0
+        self.assertEqual(sess.handle_line("#DOCK_BACK 400 25 20"), ["#ACK DOCK_BACK"])
+        ad.step = lambda _dt: (setattr(ad, "ext_pwr", 1), ad.sensors.__setitem__("wheel_drops", True))
+        ev2 = sess.tick_motion(0.05)
+        self.assertIn("#E WHEEL_DROP", ev2)
+        self.assertNotIn("#E DOCKED", ev2)
+        self.assertTrue(sess._wheel_drop_hold)
 
     def test_ir_falloff_poll_uart_fault_and_timeout_stops_wheels(self):
         from driver.motion_primitives import MotionPrimitivesMixin
@@ -235,7 +257,7 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         mp.engaged, mp.wheel_drops, mp.cliff_active = True, False, False
         mp.ext_pwr, mp.vext_v, mp.sock = 0, 0.0, object()
         mp.wall_sensor_mm = 20.0
-        mp.goal_cancel_ev, mp.stalled_ev, mp.snag_ev, mp.move_done_ev, mp.uart_fault_ev = (threading.Event() for _ in range(5))
+        mp.goal_cancel_ev, mp.stalled_ev, mp.snag_ev, mp.move_done_ev, mp.uart_fault_ev, mp.obstacle_ev, mp.bumper_ev = (threading.Event() for _ in range(7))
         sent = []
         mp._send_line = lambda line: (sent.append(line), True)[1]
         mp._wait_motion_cond = lambda _t: None
@@ -246,6 +268,21 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         mp.uart_fault_ev.clear()
         self.assertEqual(mp._wait_ir_falloff_loop(0.0, 125.0), "timeout")
         self.assertEqual(sent, ["#STOP_WHEELS"])
+        # All three motion primitives report success=False on timeout and uart_recovered
+        mp._send_move_m = MagicMock(return_value=True)
+        mp._wait_fresh_scan = MagicMock()
+        mp._front_min_lidar = MagicMock(return_value=9.9)
+        mp._recommended_corner_back = MagicMock(return_value=0.05)
+        mp.odom_x = mp.odom_y = 0.0
+        mp.bridge_caps = {"wall": True}
+        mp.kinematics = {"wall_sensor_side": "right"}
+        mp.get_logger = lambda: MagicMock()
+        for bad_st in ("timeout", "uart_recovered"):
+            mp._wait_motion_ev = MagicMock(return_value=bad_st)
+            mp._wait_ir_falloff_loop = MagicMock(return_value=bad_st)
+            self.assertFalse(mp._run_move_primitive_body(0.2, 0.1, False, False)["success"])
+            self.assertFalse(mp._do_corner_creep_drive(0.05, 0.1, 0.15, 0.15, 0.05)["success"])
+            self.assertFalse(mp._move_reverse_with_ir_falloff(-0.1, 0.06, 0.0)["success"])
 
     def test_stale_live_state_aborts_edge_furn_stripe_and_recovery_loops(self):
         from web.mission_phase_helpers import post_recover_fresh_status, runner_fresh_status
@@ -289,14 +326,16 @@ class RxAndDockInterlocksTests(unittest.TestCase):
                 with patch("driver.robot_backend_ros2.ros2_undock_service_configured", return_value=False):
                     self.assertFalse(can_mid_mission_recharge(SimpleNamespace(), True))
         self.assertFalse(can_mid_mission_recharge(SimpleNamespace(), False))
+        diag = SimpleNamespace(clear_error=MagicMock())
         mgr = SimpleNamespace(
             preview_gen=1, last_preview={"w": 1}, error_state="boom", last_motion_summary="bad",
             stack_mode="error", nav_state="error", last_amcl=[1.0, 2.0, 0.5], has_known_pose=True,
             _last_pose_save_ts=5.0, _last_saved_pose=[1.0, 2.0, 0.5], _dock_snap_ext_pwr=1,
             _state_cache_val={"x": 1}, _state_cache_ts=9.0, latest_status={"amcl": [1.0, 2.0, 0.5]},
-            is_running=lambda: False,
+            is_running=lambda: False, diag=diag,
         )
         mission = SimpleNamespace(state="fault", message="err", active_tracker=None, completed_zones=set(), active_zones=[], active_zone_id=None, active_phase="", wp_index=0, wp_total=0)
         reset_shared_floor_robot_state(mgr, mission, {"id": "a"}, {"id": "b"}, switched=False)
         self.assertIsNone(mgr.error_state)
+        diag.clear_error.assert_called_once()
         self.assertEqual((mgr.stack_mode, mgr.nav_state, mgr.has_known_pose, mission.state), ("standby", "standby", False, "idle"))

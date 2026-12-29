@@ -7,6 +7,7 @@ import time
 
 try:
     from .motion_stepper import (
+        bumper_dock_events,
         clamp,
         clamp_dock_steer_target,
         format_caps_frame,
@@ -26,6 +27,7 @@ try:
     )
 except ImportError:
     from motion_stepper import (
+        bumper_dock_events,
         clamp,
         clamp_dock_steer_target,
         format_caps_frame,
@@ -168,10 +170,8 @@ class BridgeProtocolSession:
 
     def _sync_bumper_hazard(self, sensors: dict, events: list, was_dock: bool = False) -> None:
         bmask = max(0, min(63, int(sensors.get("bmask", 0))))
-        if bmask & ~self._prev_bmask:
-            self._halt_wheels_only()
-            events.append(f"#E BUMPER {bmask}")
-            if was_dock and not self._docked_power_active(): events.append("#E DOCK_MISS")
+        if (evs := bumper_dock_events(bmask, self._prev_bmask, was_dock, self._docked_power_active())):
+            self._halt_wheels_only(); events.extend(evs)
         self._prev_bmask = bmask
 
     def _is_undock_move(self) -> bool:
@@ -326,9 +326,8 @@ class BridgeProtocolSession:
 
     def _motor_interlock_events(self, kind: str) -> list:
         haz = self._hazard_active()
-        if haz:
-            return [haz, f"#E MOTOR_INTERLOCK {kind}"]
-        return [f"#E MOTOR_INTERLOCK {kind}"] if self._docked_power_active() else []
+        if haz: return [haz, f"#E MOTOR_INTERLOCK {kind}"]
+        return [f"#E MOTOR_INTERLOCK {kind}"] if (self._docked_power_active() or self._in_dock_back_mode()) else []
 
     def _stop_if_docked_power(self, kind: str, setter) -> None:
         if self._docked_power_active():
@@ -447,7 +446,7 @@ class BridgeProtocolSession:
         parts = arg.split()
         dyaw = clamp(safe_float(parts[0]) if parts else 0.0, -0.45, 0.45)
         spd = _parse_speed_mms(parts, 1, 0.024, 0.015, 0.10)
-        rem_m = (abs(safe_float(parts[2], 0.0)) / 1000.0) if len(parts) >= 3 else 0.0
+        rem_m = (safe_float(parts[2], 0.0) / 1000.0) if len(parts) >= 3 else 0.0
         self._apply_dock_steer_motion(dyaw, spd, rem_m)
         self.adapter.set_wheel_velocity(-spd, dyaw); return []
 
@@ -470,15 +469,15 @@ class BridgeProtocolSession:
         self._halt_on_hazard()
         return ["#E HW_DISCONNECTED"]
 
+    def _step_and_sync(self, dt_s: float) -> list:
+        step_fn = getattr(self.adapter, "step", None)
+        if not callable(step_fn): return []
+        step_fn(dt_s); return self._sync_hazards()
+
     def tick_motion(self, dt_s: float) -> list:
         """Advance simulator step (if supported), enforce hazards, and progress active motion."""
-        if not self.adapter.is_healthy():
-            return self._handle_hw_unhealthy_tick()
-        self._hw_disc_emitted = False
-        events = self._sync_hazards()
-        step_fn = getattr(self.adapter, "step", None)
-        if callable(step_fn):
-            step_fn(dt_s)
+        if not self.adapter.is_healthy(): return self._handle_hw_unhealthy_tick()
+        self._hw_disc_emitted = False; events = self._sync_hazards() or self._step_and_sync(dt_s)
         return events if (events or self._motion is None) else self._dispatch_active_motion(self.adapter.read_odometry())
 
     def _sensors_with_holds(self) -> dict:

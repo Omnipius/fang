@@ -2660,8 +2660,6 @@ inline void maybe_stop_clean_motors_on_pwr() {
     clear_aux_wheel_cmds();
     rear_clear_until_ms = 0;
     rear_clear_recovery_cmd.clear();
-    analog_refresh_pending = false;
-    analog_refresh_until_ms = 0;
   }
   bool any_vac = (desired_vac_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_VAC) != 0);
   bool any_brush = (desired_brush_rpm > 0) || ((raw_clean_motor_mask & RAW_CLEAN_BRUSH) != 0);
@@ -4967,7 +4965,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     int touch = 0;
     if (sscanf(line.c_str() + 6, "%f %f %d", &dist_mm, &spd_mms, &touch) >= 1 &&
         std::isfinite(dist_mm) && std::isfinite(spd_mms)) {
-      if ((dist_mm <= 0.0f || dist_mm > 605.0f) && is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
+      if ((dist_mm <= 0.0f || dist_mm > 600.0f) && is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
       uint32_t now = esphome::millis();
       if (dist_mm >= 0.0f) last_reverse_ms = 0;
       move_start_ox = odom_x;
@@ -5054,12 +5052,20 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (reject_if_cliff_hold()) return;
     if (reject_if_analog_refresh_pending()) return;
     stop_clean_motors_for_dock(uart);
+    if (wheel_drops || raw_wheel_drop) {
+      emit_frame("#E BLOCKED wheel_drop\x1A");
+      return;
+    }
     if (is_docked_power()) {
       ctrl_mode = MODE_IDLE;
       dock_seat_stage = 0;
       dock_rock_start_ms = 0;
-      pending_stop_wheels = true;
-      clear_aux_wheel_cmds();
+      if (auto_mode || passive_mode) {
+        pending_stop_wheels = true;
+        clear_aux_wheel_cmds();
+      } else if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) {
+        stop_wheels_only(uart);
+      }
       motors_active = false;
       emit_telemetry();
       emit_frame("#E DOCKED\x1A");
@@ -5332,7 +5338,6 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     passive_mode = false;
     wait_state = WAIT_NONE;
     wait_interrupted_by_stop = false;
-    uart_recovering = false;
     ctrl_mode = MODE_IDLE;
     v_cmd = 0.0f;
     w_cmd = 0.0f;

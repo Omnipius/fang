@@ -410,7 +410,7 @@ class RootedVacuumBridgeTests(unittest.TestCase):
         self.assertTrue(sess.is_motion_or_motor_active())
         sess.handle_line("#DOCK_BACK 300 25 20")
         self.assertFalse(sess._active_motors)
-        sess.handle_line("#VAC 70")
+        self.assertEqual(sess.handle_line("#VAC 70"), ["#E MOTOR_INTERLOCK vac"]); self.assertFalse(sess._active_motors)
         ad.ext_pwr = 2
         self.assertTrue(sess._docked_power_active())
         self.assertIn("#E DOCKED", sess.tick_motion(0.05))

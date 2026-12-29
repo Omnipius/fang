@@ -651,8 +651,6 @@ inline void maybe_stop_clean_motors_on_pwr() {
     clear_aux_wheel_cmds();
     rear_clear_until_ms = 0;
     rear_clear_recovery_cmd.clear();
-    analog_refresh_pending = false;
-    analog_refresh_until_ms = 0;
   }
   bool any_vac = (desired_vac_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_VAC) != 0);
   bool any_brush = (desired_brush_rpm > 0) || ((raw_clean_motor_mask & RAW_CLEAN_BRUSH) != 0);

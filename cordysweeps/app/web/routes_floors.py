@@ -71,6 +71,7 @@ def reset_shared_floor_robot_state(mgr, mission, prev: dict, robot: dict, switch
     if mgr is None or switched or _same_robot_id(prev, robot):
         return
     _reset_floor_overlays(mgr, mission=mission, pose_path=None, bump_zones=False)
+    _clear_persisted_diag_error(mgr)
 
 
 def _load_floor_meta(fp: dict, floor_id: str = "") -> tuple:
