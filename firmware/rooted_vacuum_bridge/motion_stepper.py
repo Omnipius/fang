@@ -159,8 +159,14 @@ def step_rotate_move(session, m: dict, odom: tuple) -> list:
     return []
 
 
-def bumper_dock_events(bmask: int, prev_bmask: int, was_dock: bool, docked_pwr: bool) -> list:
-    out = [f"#E BUMPER {bmask}"] if (bmask & ~prev_bmask) else []
+def _should_emit_bumper(bmask: int, prev_bmask: int, was_dock: bool, active_motion: bool) -> bool:
+    if bmask & ~prev_bmask:
+        return True
+    return bool(bmask and active_motion and not was_dock)
+
+
+def bumper_dock_events(bmask: int, prev_bmask: int, was_dock: bool, docked_pwr: bool, active_motion: bool = False) -> list:
+    out = [f"#E BUMPER {bmask}"] if _should_emit_bumper(bmask, prev_bmask, was_dock, active_motion) else []
     if bmask and was_dock and not docked_pwr:
         out.append("#E DOCK_MISS")
     return out

@@ -392,3 +392,16 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         ev = sess.handle_line("#DOCK_STEER 0 25 200")
         self.assertIn("#E BUMPER 2", ev); self.assertIn("#E DOCK_MISS", ev)
         self.assertIsNone(sess._motion)
+        # Corner creep skips safely when front LIDAR returns sentinel 9.9
+        self.assertEqual(mp._corner_creep_after_scan(0.012, 0.095)["status"], "no_front_lidar")
+        self.assertFalse(mp._corner_creep_after_scan(0.012, 0.095)["success"])
+        # Rooted bridge blocks held bumper on #VEL/#MOVE/#PATH and handles health drop in step()
+        ad.sensors["bmask"] = 2; sess._prev_bmask = 2
+        self.assertEqual(sess.handle_line("#VEL 0.2 0"), ["#E BUMPER 2"])
+        self.assertEqual(sess.handle_line("#MOVE 200 100"), ["#E BUMPER 2"])
+        self.assertEqual(sess.handle_line("#PATH 0 0 0.5,0.0"), ["#E BUMPER 2"])
+        ad.sensors["bmask"] = 0; sess._prev_bmask = 0
+        sess.handle_line("#MOVE 200 100")
+        ad.step = lambda _dt: setattr(ad, "_healthy", False)
+        ad.is_healthy = lambda: getattr(ad, "_healthy", True)
+        self.assertEqual(sess.tick_motion(0.05), ["#E HW_DISCONNECTED"])

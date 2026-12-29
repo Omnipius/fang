@@ -170,7 +170,7 @@ class BridgeProtocolSession:
 
     def _sync_bumper_hazard(self, sensors: dict, events: list, was_dock: bool = False) -> None:
         bmask = max(0, min(63, int(sensors.get("bmask", 0))))
-        if (evs := bumper_dock_events(bmask, self._prev_bmask, was_dock, self._docked_power_active())):
+        if (evs := bumper_dock_events(bmask, self._prev_bmask, was_dock, self._docked_power_active(), self._wheels_active or self._motion is not None)):
             self._halt_wheels_only(); events.extend(evs)
         self._prev_bmask = bmask
 
@@ -348,23 +348,21 @@ class BridgeProtocolSession:
         setter(val)
         return [f"#ACK {kind.upper()}"]
 
-    def _cmd_vac(self, arg: str) -> list:
-        return self._cmd_motor("vac", max(0, min(100, safe_int(arg))), self.adapter.set_vacuum)
-
-    def _cmd_brush(self, arg: str) -> list:
-        return self._cmd_motor("brush", max(0, safe_int(arg)), self.adapter.set_brush)
-
+    def _cmd_vac(self, arg: str) -> list: return self._cmd_motor("vac", max(0, min(100, safe_int(arg))), self.adapter.set_vacuum)
+    def _cmd_brush(self, arg: str) -> list: return self._cmd_motor("brush", max(0, safe_int(arg)), self.adapter.set_brush)
     def _cmd_side_brush(self, arg: str) -> list:
-        if not self.side_brush_enabled and safe_int(arg) > 0:
-            return ["#E CAP_DISABLED side_brush"]
-        return self._cmd_motor("side_brush", max(0, min(100, safe_int(arg))), self.adapter.set_side_brush)
+        return ["#E CAP_DISABLED side_brush"] if (not self.side_brush_enabled and safe_int(arg) > 0) else self._cmd_motor("side_brush", max(0, min(100, safe_int(arg))), self.adapter.set_side_brush)
 
+    def _bumper_blk(self) -> list:
+        bmask = max(0, min(63, int(self.adapter.read_sensors().get("bmask", 0))))
+        return [] if not bmask else (self._halt_wheels_only(), [f"#E BUMPER {bmask}"])[1]
+    def _vel_cmd_blk(self, nonzero: bool) -> list:
+        if not nonzero: return (self._halt_wheels_only(), [])[1] if self._docked_power_active() else []
+        return self._finish_motion("#E BLOCKED docked") if self._docked_power_active() else self._bumper_blk()
     def _apply_vel_cmd(self, lin: float, ang: float) -> list:
         nonzero = (lin != 0.0 or ang != 0.0)
-        if self._docked_power_active():
-            return self._finish_motion("#E BLOCKED docked") if nonzero else (self._halt_wheels_only(), [])[1]
-        self._motion, self._path_wps, self.mode, self._wheels_active = None, [], 0, nonzero
-        self.adapter.set_wheel_velocity(lin, ang); return []
+        if (blk := self._vel_cmd_blk(nonzero)): return blk
+        self._motion, self._path_wps, self.mode, self._wheels_active = None, [], 0, nonzero; self.adapter.set_wheel_velocity(lin, ang); return []
 
     def _cmd_vel(self, arg: str) -> list:
         parts = arg.split()
@@ -372,11 +370,13 @@ class BridgeProtocolSession:
         if (haz := self._hazard_active()): return [haz]
         return self._apply_vel_cmd(clamp(safe_float(parts[0]), -self.max_lin, self.max_lin), clamp(safe_float(parts[1]), -self.max_ang, self.max_ang))
 
-    def _move_cmd_blocked(self, kind: str, dist: float) -> list:
-        if (haz := self._hazard_active()): return [haz]
+    def _dock_or_bumper_blk(self, kind: str, dist: float) -> list:
         if self._docked_power_active() and not _is_bounded_undock_move(kind, dist):
             return self._finish_motion("#E DOCKED" if kind == "dock_back" else "#E BLOCKED docked")
-        return []
+        return self._bumper_blk() if kind in ("move", "dock_back") else []
+    def _move_cmd_blocked(self, kind: str, dist: float) -> list:
+        haz = self._hazard_active()
+        return [haz] if haz else self._dock_or_bumper_blk(kind, dist)
 
     def _start_move_cmd(self, kind: str, dist: float, speed: float, mode: int, extra: dict = None) -> list:
         if (blk := self._move_cmd_blocked(kind, dist)): return blk
@@ -404,11 +404,9 @@ class BridgeProtocolSession:
         return self._start_move_cmd("rotate_rel", delta, _parse_rot_speed(parts, self.max_ang), 3)
 
     def _cmd_path(self, arg: str) -> list:
-        haz = self._hazard_active()
-        if haz:
-            return [haz]
-        if self._docked_power_active():
-            return self._finish_motion("#E BLOCKED docked")
+        if (haz := self._hazard_active()): return [haz]
+        if self._docked_power_active(): return self._finish_motion("#E BLOCKED docked")
+        if (blk := self._bumper_blk()): return blk
         wps = parse_path_points(arg)
         if not wps:
             return ["#E BAD_PATH"]
@@ -476,7 +474,8 @@ class BridgeProtocolSession:
     def _step_and_sync(self, dt_s: float) -> list:
         step_fn = getattr(self.adapter, "step", None)
         if not callable(step_fn): return []
-        step_fn(dt_s); return self._sync_hazards()
+        step_fn(dt_s)
+        return self._handle_hw_unhealthy_tick() if not self.adapter.is_healthy() else self._sync_hazards()
 
     def tick_motion(self, dt_s: float) -> list:
         """Advance simulator step (if supported), enforce hazards, and progress active motion."""

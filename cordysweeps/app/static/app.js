@@ -1999,11 +1999,11 @@ async function stopMapping() {
   });
 }
 async function loadMetaSafe() {
-  try { await loadMeta(); return true; }
+  try { return await loadMeta(); }
   catch (e) { const msg = `Map metadata refresh failed: ${e.message || e}`; setFoot(msg); showToast(msg); return false; }
 }
 async function refreshZonesSafe() {
-  try { await refreshZones(); return true; }
+  try { return await refreshZones(); }
   catch (e) { const msg = `Zone refresh failed: ${e.message || e}`; setFoot(msg); showToast(msg); return false; }
 }
 async function saveMap() {
@@ -2579,12 +2579,19 @@ function handlePlanAbort(req, mySeq, myEp) {
   clearPreviewStats();
   setFoot('Path planning cancelled.');
 }
+function surfacePlanApiFeedback(url, res) {
+  if (!res) return;
+  if (res.success === false) { const m = formatFailMsg(url, res); setFoot(m); showToast(m); return; }
+  if (res.message) setFoot(res.message);
+}
 async function execPlanRequest(url, req, applyFn) {
   const mySeq = ++planOverlaySeq, myEp = pollEpoch;
-  const reqOpts = req.ctrl ? { signal: req.ctrl.signal } : {};
+  const reqOpts = req.ctrl ? { signal: req.ctrl.signal, silentToast: true } : { silentToast: true };
   const res = await callApi(url, { zone_ids: Array.from(selectedRooms) }, 'POST', reqOpts);
   if (res?.aborted) { handlePlanAbort(req, mySeq, myEp); return; }
-  if (activePlanReq === req && !isPlanOverlayStale(mySeq, myEp)) applyFn(res);
+  if (activePlanReq !== req || isPlanOverlayStale(mySeq, myEp)) return;
+  surfacePlanApiFeedback(url, res);
+  applyFn(res);
 }
 async function runPlanAction(btnId, kind, waitLabel, startMsg, url, applyFn) {
   if (busyIds.has(btnId) || planBusyKind) return;

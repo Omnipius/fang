@@ -435,12 +435,11 @@ async def _h_tuning_reset(mgr, request):
 
 def _calib_manual_locked(mgr, mission, calibrator, body: dict) -> dict:
     return _run_calib_write_locked(mgr, mission, calibrator, apply_manual_kinematics, body, clear_draft=True, clear_msg="Manual calibration saved")
-
-
 def _calib_preset_locked(mgr, mission, calibrator, model: str) -> tuple:
     def _do():
-        mid, saved = apply_preset_kinematics(model)
-        _sync_active_mgr_fields(mgr, calibrator, get_active_robot(), clear_draft=False)
+        prev = get_active_robot(); mid, saved = apply_preset_kinematics(model); robot = get_active_robot(); _sync_active_mgr_fields(mgr, calibrator, robot, clear_draft=False)
+        if (prev.get("model"), prev.get("robot_backend")) != (robot.get("model"), robot.get("robot_backend")):
+            from web.routes_floors import reset_shared_floor_robot_state; reset_shared_floor_robot_state(mgr, mission, {"id": "__prev__"}, robot, False)
         return mid, saved
     return _run_calib_write_locked(mgr, mission, calibrator, _do, clear_draft=True, clear_msg="Loaded model preset defaults")
 

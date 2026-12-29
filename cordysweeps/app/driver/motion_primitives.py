@@ -285,7 +285,9 @@ class MotionPrimitivesMixin:
     def _corner_creep_after_scan(self, target_gap_m: float, max_creep_m: float) -> dict:
         t_front, d_front_x, corner_r = self._corner_creep_dims()
         front_min = self._front_min_lidar()
-        pre_front_gap = max(0.0, front_min - t_front) if front_min < 5.0 else 0.020
+        if front_min >= 5.0:
+            return {"success": False, "crept_m": 0.0, "front_min": round(front_min, 3), "front_gap_m": 0.020, "recommended_back_m": 0.065, "status": "no_front_lidar"}
+        pre_front_gap = max(0.0, front_min - t_front)
         creep = front_min - (t_front + max(0.008, float(target_gap_m)))
         if creep < 0.012:
             rec_back_m = self._recommended_corner_back(corner_r, d_front_x, pre_front_gap)

@@ -5699,5 +5699,20 @@ test('robot-switch asset recovery, mapping refresh ordering, cleaned abort, and 
   metaFail = true;
   await ctx.sandbox.saveMap();
   assert.match(foot.innerText, /^Map metadata refresh failed:/);
+  // loadMetaSafe and refreshZonesSafe propagate false when loadMeta/refreshZones are superseded
+  metaFail = false;
+  const origLoadMeta = ctx.sandbox.loadMeta;
+  ctx.sandbox.loadMeta = async () => false;
+  assert.equal(await ctx.sandbox.loadMetaSafe(), false);
+  ctx.sandbox.loadMeta = origLoadMeta;
+  // execPlanRequest does not overwrite #foot when superseded before resolving
+  foot.innerText = 'Active mission hint';
+  const req = { ctrl: null };
+  let applied = false;
+  const pPlan = ctx.sandbox.execPlanRequest('api/mapping/save', req, () => { applied = true; });
+  vm.runInContext(`activePlanReq = null; planOverlaySeq++;`, ctx.sandbox);
+  await pPlan;
+  assert.equal(applied, false);
+  assert.equal(foot.innerText, 'Active mission hint');
   assert.ok(metaCalls >= 0);
 });
