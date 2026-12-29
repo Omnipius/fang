@@ -743,6 +743,7 @@ inline void clear_interlocked_cmd_state(const std::string &cmd) {
   }
   if (aux_has_wheel_activate(cmd)) {
     rear_clear_until_ms = 0;
+    rear_clear_recovery_cmd.clear();
     if (!aux_queue_has_wheel_activate() && ctrl_mode == MODE_IDLE) {
       clear_wheels_after_stop();
     }

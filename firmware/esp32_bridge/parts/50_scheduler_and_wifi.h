@@ -32,12 +32,21 @@ inline bool drain_aux_if_safe(esphome::uart::UARTComponent *uart, uint32_t now_m
       wait_sent_ms = now_ms;
       return true;
     }
-    if (wheel_drops || raw_wheel_drop || is_docked_power()) {
+    if (rear_clear_until_ms == 0 || !ms_before(now_ms, rear_clear_until_ms)) {
+      rear_clear_recovery_cmd.clear();
+    }
+    bool is_single_drop_recovery =
+        (strcmp(tag, "wheels") == 0 && !rear_clear_recovery_cmd.empty() &&
+         peek_cmd == rear_clear_recovery_cmd &&
+         rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms) &&
+         !wheel_drops && !is_docked_power() && !cliff_hold_active(now_ms));
+    if (wheel_drops || is_docked_power() || (raw_wheel_drop && !is_single_drop_recovery)) {
       cmd = aux_queue[aux_head];
       aux_head = (aux_head + 1) % AUX_CAP;
       clear_interlocked_cmd_state(cmd);
       return true;
     }
+    if (is_single_drop_recovery) rear_clear_recovery_cmd.clear();
   }
   cmd = aux_queue[aux_head];
   aux_head = (aux_head + 1) % AUX_CAP;

@@ -330,13 +330,18 @@ def _has_ha_fuel_target(mgr, os_mod) -> bool:
     return bool(sw or str(os_mod.environ.get(fuel_entity_override_key()) or "").strip())
 
 
+def _has_sup_token(os_mod) -> bool:
+    return bool(str(os_mod.environ.get("SUPERVISOR_TOKEN") or "").strip())
+
+
 def _should_poll_tcp(runner, os_mod) -> bool:
+    from web.standby_helpers import _is_ros2_cmd_vel_backend
+    if _is_ros2_cmd_vel_backend():
+        return False
     mgr = getattr(runner, "mgr", None)
     if mgr is None or not _robot_host_port(mgr)[0]:
         return False
-    if not str(os_mod.environ.get("SUPERVISOR_TOKEN") or "").strip():
-        return True
-    return not _has_ha_fuel_target(mgr, os_mod)
+    return (not _has_sup_token(os_mod)) or (not _has_ha_fuel_target(mgr, os_mod))
 
 
 def poll_recharge_reading(runner, os_mod, parse_float, norm_state, valid_fuel, ha_entity_for, ha_get_state, ha_press_button):

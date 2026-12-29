@@ -294,6 +294,11 @@ class FrameEventsMixin:
         return None
 
     def _handle_motor_cutoff_ev(self, ev: str) -> bool:
+        if ev == "MOTOR_INTERLOCK wheels":
+            self._rear_clear_until_ts = 0.0
+            self.last_error = f"Motor cutoff ({ev})"
+            self.get_logger().warning(f"[MOTOR_CUTOFF] {ev} -> cleared rear clear window")
+            return True
         attr = self._motor_cutoff_attr(ev)
         if not attr:
             return False

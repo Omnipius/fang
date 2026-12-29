@@ -4453,6 +4453,27 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   // disengageBtnTitle reports active job (not floor reload) when Retry Switch Off ignores floorReloadDirty
   vm.runInContext('st = { stack_mode: "standby", nav_state: "standby", bridge_switch_dirty: true, mission: { state: "running" }, status: { engaged: false } }; floorReloadDirty = true;', sandbox);
   assert.equal(sandbox.disengageBtnTitle(false, false, { active: true }), 'Stop active job before retrying switch off');
+  // Keepout Unsynced badge is an actionable button with accessible label, focus restore, and SR status
+  const koCtx = loadAppSandbox();
+  let koStop = false, koSumFocused = false, koFbFocused = false;
+  koCtx.getEl('sec_diag').querySelector = () => ({ focus: () => { koSumFocused = true; } });
+  koCtx.getEl('m_select').focus = () => { koFbFocused = true; };
+  vm.runInContext('lastSrKey = ""; st = { keepout_sync: { ok: false, message: "sync timeout" }, status: { engaged: false, fuel_valid: true, fuel_pct: 90, ext_pwr: 1 } };', koCtx.sandbox);
+  koCtx.sandbox.renderBadges(vm.runInContext('st.status', koCtx.sandbox), null);
+  const koBtn = koCtx.getEl('badges').children.find((n) => n.textContent === 'Keepout Unsynced');
+  assert.ok(koBtn && koBtn.tagName === 'BUTTON' && koBtn.className === 'badge warn badge-btn');
+  assert.match(koBtn.getAttribute('aria-label'), /sync timeout/);
+  assert.match(koCtx.getEl('sr_status').textContent, /Keepout: sync timeout/);
+  koBtn.onclick({ stopPropagation: () => { koStop = true; } });
+  assert.equal(koStop, true);
+  assert.equal(koCtx.getEl('menu_settings').open, true);
+  assert.equal(koCtx.getEl('sec_diag').open, true);
+  assert.equal(koSumFocused, true);
+  koCtx.sandbox.document.activeElement = koBtn;
+  vm.runInContext('st.keepout_sync = { ok: true, message: "" };', koCtx.sandbox);
+  koCtx.sandbox.renderBadges(vm.runInContext('st.status', koCtx.sandbox), null);
+  assert.equal(koFbFocused, true);
+  assert.doesNotMatch(koCtx.getEl('sr_status').textContent, /Keepout:/);
   sandbox.renderDiagnosticBadges(vm.runInContext('st.status', sandbox), null);
   assert.ok(getEl('diag_badges').children.some((n) => n.textContent === 'Bridge: Switch Still On' && n.className === 'badge warn'));
   sandbox.updateSrStatus(vm.runInContext('st.status', sandbox), null);

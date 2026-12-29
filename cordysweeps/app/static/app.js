@@ -2801,21 +2801,31 @@ function resolveRawFuelPct(s) {
   if (s.fuel_valid && isFiniteNum(s.raw_fuel_pct)) return s.raw_fuel_pct;
   return isFiniteNum(st.last_known_raw_fuel_pct) ? st.last_known_raw_fuel_pct : null;
 }
-function focusSwitchRetryTarget() {
-  const disBtn = document.getElementById('btn_disengage');
-  if (disBtn && !disBtn.disabled) { disBtn.focus?.(); return; }
+function focusDiagSummary() {
   const secSum = document.getElementById('sec_diag')?.querySelector?.('summary');
   const menuSum = document.getElementById('menu_settings')?.querySelector?.('summary');
   (secSum || menuSum)?.focus?.();
 }
-function openSwitchRetryPanel(ev) {
+function focusSwitchRetryTarget() {
+  const disBtn = document.getElementById('btn_disengage');
+  if (disBtn && !disBtn.disabled) { disBtn.focus?.(); return; }
+  focusDiagSummary();
+}
+function openDiagMenu(ev) {
   ev?.stopPropagation?.();
   closeMenus('menu_settings');
   const menu = document.getElementById('menu_settings');
   const sec = document.getElementById('sec_diag');
   if (menu) { menu.open = true; alignMenuBody(menu); }
   if (sec) sec.open = true;
+}
+function openSwitchRetryPanel(ev) {
+  openDiagMenu(ev);
   focusSwitchRetryTarget();
+}
+function openDiagSummaryPanel(ev) {
+  openDiagMenu(ev);
+  focusDiagSummary();
 }
 function makeSwitchWarnBtn() {
   const btn = document.createElement('button');
@@ -2840,30 +2850,33 @@ function updateBadgeSpan(el, text, cls) {
   el.textContent = text;
   el.className = cls ? `badge ${cls}` : 'badge';
 }
+function removeWarnBadge(host, prop) {
+  const el = host[prop];
+  if (!el) return;
+  const hadFocus = document.activeElement === el;
+  host.removeChild(el);
+  host[prop] = null;
+  if (hadFocus) fallbackFocusEl()?.focus?.();
+}
 function appendKoBadge(host) {
-  const el = makeBadgeSpan('Keepout Unsynced', 'warn');
-  if (host._swBtn && typeof host.insertBefore === 'function') host.insertBefore(el, host._swBtn);
-  else host.appendChild(el);
-  return el;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'badge warn badge-btn';
+  btn.textContent = 'Keepout Unsynced';
+  btn.onclick = openDiagSummaryPanel;
+  if (host._swBtn && typeof host.insertBefore === 'function') host.insertBefore(btn, host._swBtn);
+  else host.appendChild(btn);
+  return btn;
 }
 function syncKoBadge(host, b) {
-  if (!b.koBad) {
-    if (host._koBadge) { host.removeChild(host._koBadge); host._koBadge = null; }
-    return;
-  }
+  if (!b.koBad) { removeWarnBadge(host, '_koBadge'); return; }
   host._koBadge = host._koBadge || appendKoBadge(host);
-  host._koBadge.title = b.koMsg;
+  host._koBadge.title = `${b.koMsg} — click to open Diagnostics`;
+  host._koBadge.setAttribute?.('aria-label', `Keepout Unsynced: ${b.koMsg} — open Diagnostics`);
 }
 function syncSwitchBadge(host, swDirty) {
-  if (swDirty) {
-    if (!host._swBtn) { host._swBtn = makeSwitchWarnBtn(); host.appendChild(host._swBtn); }
-    return;
-  }
-  if (!host._swBtn) return;
-  const hadFocus = document.activeElement === host._swBtn;
-  host.removeChild(host._swBtn);
-  host._swBtn = null;
-  if (hadFocus) fallbackFocusEl()?.focus?.();
+  if (!swDirty) { removeWarnBadge(host, '_swBtn'); return; }
+  if (!host._swBtn) { host._swBtn = makeSwitchWarnBtn(); host.appendChild(host._swBtn); }
 }
 function headerBadgeState(s, err) {
   const [statusTxt, statusCls] = formatHeaderStatus(s, err);
@@ -2921,15 +2934,20 @@ function renderDiagnosticBadges(s, err) {
   appendKeepoutSyncBadge(nodes);
   appendChildren(diagHost, nodes);
 }
+function keepoutSrText() {
+  return (st.keepout_sync && st.keepout_sync.ok === false) ? (st.keepout_sync.message || 'Keepout sync failed') : '';
+}
 function updateSrStatus(s, err) {
   const srEl = document.getElementById('sr_status');
   const navLbl = formatNavLabel(err);
   const brLbl = bridgeStatusLabel(s);
-  const srKey = `${brLbl}|${navLbl}|${err?.code || ''}`;
+  const koTxt = keepoutSrText();
+  const srKey = `${brLbl}|${navLbl}|${err?.code || ''}|${koTxt}`;
   if (!srEl || srKey === lastSrKey) return;
   lastSrKey = srKey;
   const faultTxt = err ? `. Fault: ${err.message || err.code}` : '';
-  srEl.textContent = `Bridge: ${brLbl}. Nav: ${navLbl}${faultTxt}.`;
+  const koPart = koTxt ? `. Keepout: ${koTxt}` : '';
+  srEl.textContent = `Bridge: ${brLbl}. Nav: ${navLbl}${faultTxt}${koPart}.`;
 }
 function renderBadges(s, err) {
   renderHeaderBadges(s, err);

@@ -353,6 +353,7 @@ inline uint8_t side_graze_last_mask = 0;
 inline uint32_t side_graze_emit_ms = 0;
 inline uint32_t last_reverse_ms = 0;
 inline uint32_t rear_clear_until_ms = 0;
+inline std::string rear_clear_recovery_cmd;
 inline uint32_t rear_clear_cooldown_ms = 0;
 inline uint32_t forward_snag_cooldown_ms = 0;
 inline bool drop_clear_is_fwd = true;
@@ -1269,6 +1270,7 @@ inline void clear_interlocked_cmd_state(const std::string &cmd) {
   }
   if (aux_has_wheel_activate(cmd)) {
     rear_clear_until_ms = 0;
+    rear_clear_recovery_cmd.clear();
     if (!aux_queue_has_wheel_activate() && ctrl_mode == MODE_IDLE) {
       clear_wheels_after_stop();
     }
@@ -2187,6 +2189,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
   if (rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms)) {
     if ((left_drop && right_drop) || (!both_drops_seen && raw_drop)) {
       rear_clear_until_ms = 0;
+      rear_clear_recovery_cmd.clear();
       wheel_drops = true;
       ctrl_mode = MODE_IDLE;
       send_safe_stop(uart);
@@ -2195,6 +2198,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
     }
     if (bmask != 0 && (drop_clear_is_fwd || (bmask & 48) != 0)) {
       rear_clear_until_ms = 0;
+      rear_clear_recovery_cmd.clear();
       send_safe_stop(uart);
       emit_bumper_event(bmask);
       return;
@@ -2209,6 +2213,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
   }
   if (rear_clear_until_ms != 0 && ms_reached(now_ms, rear_clear_until_ms)) {
     rear_clear_until_ms = 0;
+    rear_clear_recovery_cmd.clear();
   }
 
   if (raw_drop) {
@@ -2262,9 +2267,11 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
             drop_clear_is_fwd = true;
             last_motion_ms = now_ms;
             motors_active = true;
-            queue_aux("SetMotor LWheelDist 70 RWheelDist 70 Speed 60");
+            rear_clear_recovery_cmd = "SetMotor LWheelDist 70 RWheelDist 70 Speed 60";
+            queue_aux(rear_clear_recovery_cmd);
           } else {
             rear_clear_until_ms = 0;
+            rear_clear_recovery_cmd.clear();
           }
           emit_frame(wheel_drop_ctx_dock_back ? "#E DOCK_REAR_BUMP\x1A" : "#E REAR_COLLISION\x1A");
         }
@@ -2285,13 +2292,13 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
           drop_clear_is_fwd = true;
           last_motion_ms = now_ms;
           motors_active = true;
-          if (wheel_drop_ctx_w >= 0.0f) {
-            queue_aux("SetMotor LWheelDist 30 RWheelDist -30 Speed 55");
-          } else {
-            queue_aux("SetMotor LWheelDist -30 RWheelDist 30 Speed 55");
-          }
+          rear_clear_recovery_cmd = (wheel_drop_ctx_w >= 0.0f)
+              ? "SetMotor LWheelDist 30 RWheelDist -30 Speed 55"
+              : "SetMotor LWheelDist -30 RWheelDist 30 Speed 55";
+          queue_aux(rear_clear_recovery_cmd);
         } else {
           rear_clear_until_ms = 0;
+          rear_clear_recovery_cmd.clear();
         }
         emit_frame("#E WHEEL_SNAG\x1A");
       } else if (single_drop && wheel_drop_ctx_fwd) {
@@ -2310,9 +2317,11 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
           drop_clear_is_fwd = false;
           last_motion_ms = now_ms;
           motors_active = true;
-          queue_aux("SetMotor LWheelDist -60 RWheelDist -60 Speed 65");
+          rear_clear_recovery_cmd = "SetMotor LWheelDist -60 RWheelDist -60 Speed 65";
+          queue_aux(rear_clear_recovery_cmd);
         } else {
           rear_clear_until_ms = 0;
+          rear_clear_recovery_cmd.clear();
         }
         emit_frame("#E WHEEL_SNAG\x1A");
       }
@@ -2503,6 +2512,7 @@ inline bool handle_cliff_sensor(esphome::uart::UARTComponent *uart, char side_ch
     brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0, true);
   }
   rear_clear_until_ms = 0;
+  rear_clear_recovery_cmd.clear();
   last_reverse_ms = 0;
   disable_clean_motors_queue();
   if (cliff_cooldown_ms == 0 || (now_ms - cliff_cooldown_ms) > 1500) {
@@ -5186,12 +5196,21 @@ inline bool drain_aux_if_safe(esphome::uart::UARTComponent *uart, uint32_t now_m
       wait_sent_ms = now_ms;
       return true;
     }
-    if (wheel_drops || raw_wheel_drop || is_docked_power()) {
+    if (rear_clear_until_ms == 0 || !ms_before(now_ms, rear_clear_until_ms)) {
+      rear_clear_recovery_cmd.clear();
+    }
+    bool is_single_drop_recovery =
+        (strcmp(tag, "wheels") == 0 && !rear_clear_recovery_cmd.empty() &&
+         peek_cmd == rear_clear_recovery_cmd &&
+         rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms) &&
+         !wheel_drops && !is_docked_power() && !cliff_hold_active(now_ms));
+    if (wheel_drops || is_docked_power() || (raw_wheel_drop && !is_single_drop_recovery)) {
       cmd = aux_queue[aux_head];
       aux_head = (aux_head + 1) % AUX_CAP;
       clear_interlocked_cmd_state(cmd);
       return true;
     }
+    if (is_single_drop_recovery) rear_clear_recovery_cmd.clear();
   }
   cmd = aux_queue[aux_head];
   aux_head = (aux_head + 1) % AUX_CAP;

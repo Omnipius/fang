@@ -353,6 +353,7 @@ inline uint8_t side_graze_last_mask = 0;
 inline uint32_t side_graze_emit_ms = 0;
 inline uint32_t last_reverse_ms = 0;
 inline uint32_t rear_clear_until_ms = 0;
+inline std::string rear_clear_recovery_cmd;
 inline uint32_t rear_clear_cooldown_ms = 0;
 inline uint32_t forward_snag_cooldown_ms = 0;
 inline bool drop_clear_is_fwd = true;

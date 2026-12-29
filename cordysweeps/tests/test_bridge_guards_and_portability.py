@@ -279,13 +279,24 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
             self.assertFalse(sh._tcp_standby_enabled(sm_r2))
             self.assertFalse(sh._tcp_standby_poll_due(sm_r2, 999.0))
             self.assertFalse(Nav2Manager._clear_via_tcp_standby(sm_r2, ""))
-        # Partial round <-> rect transitions preserve custom blind_sectors_deg
+        # Partial round <-> rect transitions preserve custom blind_sectors_deg; unnormalized/omitted clear to []
         r_cust = normalize_kin_updates({"chassis_shape": "rect", "blind_sectors_deg": [[170, 190]]}, {"chassis_shape": "round"})
         self.assertEqual(r_cust["blind_sectors_deg"], [[170, 190]])
         rect_cust = normalize_kin_updates({"chassis_shape": "round", "blind_sectors_deg": [[170, 190]]}, {"chassis_shape": "rect"})
         self.assertEqual(rect_cust["blind_sectors_deg"], [[170, 190]])
+        self.assertEqual(normalize_kin_updates({"chassis_shape": "round"}, {"chassis_shape": "rect"})["blind_sectors_deg"], [])
+        self.assertEqual(normalize_kin_updates({"chassis_shape": "round", "blind_sectors_deg": "bad"}, {"chassis_shape": "rect"})["blind_sectors_deg"], [])
         d_to_r = normalize_kin_updates({"chassis_shape": "d_shape", "blind_sectors_deg": [[248, 258], [294, 302]]}, {"chassis_shape": "round"})
         self.assertEqual(d_to_r["blind_sectors_deg"], [])
+        # _should_poll_tcp returns False on ros2_cmd_vel backend
+        from web import mission_helpers_ops as mho
+        with patch.dict(os.environ, {"NEATO_ROBOT_BACKEND": "ros2_cmd_vel"}, clear=False):
+            self.assertFalse(mho._should_poll_tcp(SimpleNamespace(mgr=sm_r2), os))
+        # MOTOR_INTERLOCK wheels clears host rear-clear window
+        from driver.frame_events import FrameEventsMixin
+        fe = SimpleNamespace(_rear_clear_until_ts=99.0, last_error="", get_logger=lambda: MagicMock(), _motor_cutoff_attr=lambda ev: FrameEventsMixin._motor_cutoff_attr(fe, ev))
+        self.assertTrue(FrameEventsMixin._handle_motor_cutoff_ev(fe, "MOTOR_INTERLOCK wheels"))
+        self.assertEqual(fe._rear_clear_until_ts, 0.0)
         with open(os.path.join(os.path.dirname(__file__), "..", "run.sh"), encoding="utf-8") as rf_h:
             self.assertIn("tr '[:upper:]' '[:lower:]'", rf_h.read())
         # Strict wheel-drop validation requires BOTH left and right keys with strict '0'/'1'
@@ -309,7 +320,13 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         self.assertIn("(!both_drops_seen && raw_drop)", fw20)
         with open(os.path.join(fw_p, "10_lds_tap_and_transport.h"), encoding="utf-8") as f:
             fw10 = f.read()
-        self.assertIn("if (aux_has_wheel_activate(cmd)) {\n    rear_clear_until_ms = 0;", fw10)
+        self.assertIn("if (aux_has_wheel_activate(cmd)) {\n    rear_clear_until_ms = 0;\n    rear_clear_recovery_cmd.clear();", fw10)
+        with open(os.path.join(fw_p, "00_header_and_types.h"), encoding="utf-8") as f:
+            self.assertIn("inline std::string rear_clear_recovery_cmd;", f.read())
+        with open(os.path.join(fw_p, "50_scheduler_and_wifi.h"), encoding="utf-8") as f:
+            fw50 = f.read()
+        self.assertIn("bool is_single_drop_recovery =", fw50)
+        self.assertIn("(raw_wheel_drop && !is_single_drop_recovery)", fw50)
 
 
 if __name__ == "__main__":
