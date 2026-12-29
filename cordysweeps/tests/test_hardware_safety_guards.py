@@ -3,6 +3,7 @@
 """Unit tests for non-finite velocity safety, wrap_angle NaN guard, and calibration interlocks."""
 
 import math
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock
@@ -382,3 +383,56 @@ class HardwareSafetyGuardsTests(unittest.TestCase):
         self.assertTrue(EspTransportMixin._finish_tier2_restore(drv, True, False, "clean", [0, 0, 0], False))
         self.assertFalse(drv.vacuum_on)
         drv._send_line.assert_any_call("#STOP")
+
+    def test_invalidate_passive_reconnect_and_engage_teardown_passive_session(self):
+        from driver.driver_services import DriverServicesMixin
+        from driver.mapping_lifecycle_helpers import invalidate_passive_reconnect
+        obj = SimpleNamespace(_passive_reconnect_gen=2, _passive_reconnecting=True)
+        invalidate_passive_reconnect(obj)
+        self.assertEqual((obj._passive_reconnect_gen, obj._passive_reconnecting), (3, False))
+        sent, closed = [], []
+        drv = DriverServicesMixin.__new__(DriverServicesMixin)
+        drv.ctrl_lock, drv.rx_stop_ev = threading.Lock(), threading.Event()
+        drv.passive_mapping, drv.sock, drv.engaged, drv.auto_mode = True, object(), False, False
+        drv.backend, drv.last_known_amcl = SimpleNamespace(uses_nav2_controller=False), None
+        drv._passive_reconnect_gen, drv._passive_reconnecting = 1, True
+        drv._send_line = lambda line: (sent.append(line), True)[1]
+        drv._handshake_cmd = lambda cmd, **_kw: (sent.append(cmd), "")[1]
+        drv._close_sock_quiet = lambda: (closed.append(True), setattr(drv, "sock", None))
+        drv._start_engage_handshake = lambda _saved: setattr(drv, "engaged", True)
+        drv.ext_pwr, drv.vext_v, drv.fuel_pct, drv.valid_rays = 0, 0.0, 80.0, 360
+        res = SimpleNamespace(success=False, message="")
+        drv.srv_engage(SimpleNamespace(), res)
+        self.assertTrue(res.success and closed and not drv.passive_mapping)
+        self.assertIn("Clean Stop", sent)
+        self.assertIn("#PASSIVE OFF", sent)
+
+    def test_tier2_pre_motor_uart_fault_and_power_off_stop_failure_abort(self):
+        from driver.dock_controller_helpers import finish_tier2_restore_impl
+        from driver.path_follower import PathFollowerMixin
+        uf, ud, st = threading.Event(), threading.Event(), threading.Event()
+        set_prof, restore_mot = MagicMock(), MagicMock()
+        drv = SimpleNamespace(
+            uart_fault_ev=uf, uart_dead_ev=ud, stalled_ev=st, goal_cancel_ev=threading.Event(),
+            wheel_drops=False, cliff_active=False, ext_pwr=0, vext_v=0.0, sock=object(),
+            engaged=False, auto_mode=False, uart_fault_active=True, uart_recoveries=0,
+            _uart_fault_seq=5, _tier2_uart_seq=4, vacuum_on=True, brush_on=False, side_brush_on=False,
+            _tier2_sensors_verified=True, _tier2_restore_blocked=lambda: False,
+            set_motion_profile=set_prof, _restore_tier2_motors=restore_mot,
+            _wait_fresh_scan=lambda **_kw: None, _send_line=lambda _l: True,
+            _handshake_cmd=lambda *_a, **_kw: "", _handle_disconnect=MagicMock(),
+        )
+        self.assertFalse(finish_tier2_restore_impl(drv, True, False, "clean", [0, 0, 0], False))
+        self.assertFalse(drv.engaged)
+        set_prof.assert_not_called(); restore_mot.assert_not_called()
+        drv._uart_fault_seq, drv._tier2_uart_seq, drv.vacuum_on = 4, 4, True
+        drv._wait_fresh_scan = lambda **_kw: setattr(drv, "ext_pwr", 1)
+        drv._send_line = lambda _l: False
+        self.assertFalse(finish_tier2_restore_impl(drv, True, False, "clean", [0, 0, 0], False))
+        self.assertEqual(drv.uart_recoveries, 0)
+        pf = PathFollowerMixin.__new__(PathFollowerMixin)
+        pf.wheel_drops, pf.cliff_active, pf.ext_pwr, pf.vext_v = False, False, 1, 19.0
+        pf._goal_dock_power_blocked = lambda: True
+        self.assertEqual(pf._goal_blocked_msg(), "Robot is docked on external power \u2014 undock first")
+        pf.cliff_active = True
+        self.assertEqual(pf._goal_blocked_msg(), "Robot hazard active (cliff or wheel drop)")

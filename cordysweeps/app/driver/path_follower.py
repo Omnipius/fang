@@ -427,7 +427,11 @@ class PathFollowerMixin:
         self.goal_thread.start()
 
     def _goal_blocked_msg(self) -> str:
-        return "Robot hazard active (cliff or wheel drop)" if self._goal_hazard_blocked() else "Engage robot first"
+        if getattr(self, "wheel_drops", False) or getattr(self, "cliff_active", False):
+            return "Robot hazard active (cliff or wheel drop)"
+        if self._goal_dock_power_blocked():
+            return "Robot is docked on external power — undock first"
+        return "Engage robot first"
 
     def start_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None, line_start: list = None, via_points: list = None, mid_goal: bool = False) -> dict:
         if not self._goal_conn_ready():

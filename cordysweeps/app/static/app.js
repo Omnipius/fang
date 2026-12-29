@@ -6,7 +6,7 @@ let lastMapRefresh = 0, lastStackMode = 'standby', zoomFactor = 1.0, baseDispW =
 let lastCleanedVer = -1, lastLiveEnvVer = -1, manualPreview = false, pollInFlight = false;
 let pollTimer = null, accumulatedPath = [], simPath = null, calibTimer = null;
 let animPose = null, animFrom = null, targetPose = null, animStartTs = 0, animRafId = 0;
-let mapLoadSeq = 0, cleanedLoadSeq = 0, metaLoadSeq = 0, zonesLoadSeq = 0, floorsLoadSeq = 0, calibLoadSeq = 0, drawEpoch = 0, busyIds = new Set(), activeCalibFlag = false;
+let mapLoadSeq = 0, mapLoadFailed = false, cleanedLoadSeq = 0, metaLoadSeq = 0, zonesLoadSeq = 0, floorsLoadSeq = 0, calibLoadSeq = 0, drawEpoch = 0, busyIds = new Set(), activeCalibFlag = false;
 let dragVertexIdx = -1, panState = null, pinchStartDist = 0, pinchStartZoom = 1, pinchAnchor = null, touchPinching = false, suppressClickOnce = false, suppressClickUntil = 0;
 let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '', lastPreviewGen = -1, overlayZonesVer = -1;
 let viewRotated = false, activeDialogPromise = null, toastTimer = null, lastSrKey = '';
@@ -334,7 +334,7 @@ function loadBufferedImg(url, seqRef, onReady, onErr) {
 }
 function refreshMapImg(url) {
   const mySeq = ++mapLoadSeq;
-  loadBufferedImg(url, { ok: () => mySeq === mapLoadSeq }, (img) => { mapImg = img; }, () => setFoot('Map image failed to load; retrying on next refresh.'));
+  loadBufferedImg(url, { ok: () => mySeq === mapLoadSeq }, (img) => { mapImg = img; mapLoadFailed = false; }, () => { mapLoadFailed = true; setFoot('Map image failed to load; retrying on next refresh.'); });
 }
 function refreshCleanedImg(url, onErr) {
   const mySeq = ++cleanedLoadSeq;
@@ -1365,7 +1365,7 @@ function resetFloorUiState() {
   if (animRafId) { cancelAnimationFrame(animRafId); animRafId = 0; }
   lastMapRefresh = 0;
   animPose = null; animFrom = null; targetPose = null; lastPoseFixSeq = -1;
-  lastCleanedVer = -1; mapImg = new Image(); cleanedImg = new Image();
+  lastCleanedVer = -1; mapLoadFailed = false; mapImg = new Image(); cleanedImg = new Image();
   if (cv && cv.width && cv.height) ctx.clearRect(0, 0, cv.width, cv.height);
   clearPreviewStats();
   renderLists();
@@ -1653,13 +1653,25 @@ async function refreshExitedMappingMap(now, expectedEp) {
   if (epochStale(expectedEp)) return;
   refreshMapImg(buildMapUrl('t=' + now));
 }
+function shouldRefreshMappingMap(now) {
+  return isMappingStackMode(st.stack_mode) && (now - lastMapRefresh) > 2000;
+}
+function shouldRefreshLiveObsMap(envVer) {
+  return envVer !== lastLiveEnvVer && lastLiveEnvVer >= 0 && mapLayers.live_obs;
+}
+function shouldRetryMapImg(now) {
+  return mapLoadFailed && (now - lastMapRefresh) > 3000;
+}
 async function syncMapFromPoll(envVer, now, expectedEp) {
-  if (isMappingStackMode(st.stack_mode) && (now - lastMapRefresh) > 2000) {
+  if (shouldRefreshMappingMap(now)) {
     await refreshMappingMap(now, expectedEp);
   } else if (exitedMappingStack()) {
     await refreshExitedMappingMap(now, expectedEp);
-  } else if (envVer !== lastLiveEnvVer && lastLiveEnvVer >= 0 && mapLayers.live_obs) {
+  } else if (shouldRefreshLiveObsMap(envVer)) {
     refreshMapImg(buildMapUrl('e=' + envVer + '_' + now));
+  } else if (shouldRetryMapImg(now)) {
+    lastMapRefresh = now;
+    refreshMapImg(buildMapUrl('r=' + now));
   }
 }
 function handlePollError(e) {

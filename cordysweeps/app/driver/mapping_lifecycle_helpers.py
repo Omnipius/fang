@@ -320,6 +320,25 @@ def _teardown_failed_mapping_cmds(ctrl, force_passive: bool = False) -> None:
 
 def invalidate_passive_reconnect(drv) -> None:
     drv._passive_reconnect_gen = int(getattr(drv, "_passive_reconnect_gen", 0)) + 1
+    drv._passive_reconnecting = False
+
+
+def _stop_rx_and_close_sock(drv) -> None:
+    if (rx_ev := getattr(drv, "rx_stop_ev", None)) is not None:
+        rx_ev.set()
+    close_fn = getattr(drv, "_close_sock_quiet", None)
+    if callable(close_fn):
+        close_fn()
+
+
+def teardown_stale_passive_for_engage(drv) -> None:
+    was_passive = bool(getattr(drv, "passive_mapping", False))
+    drv.passive_mapping = False
+    if not getattr(drv, "sock", None):
+        return
+    if was_passive:
+        _teardown_failed_mapping_cmds(drv, force_passive=True)
+    _stop_rx_and_close_sock(drv)
 
 
 def reconnect_session_busy(ctrl) -> bool:

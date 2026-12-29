@@ -210,7 +210,7 @@ def _dock_live_engaged_fresh(runner) -> bool:
 def ensure_dock_engaged_impl(runner, rs: dict, remap_save_fn) -> bool:
     if _dock_live_engaged_fresh(runner): return True
     runner._ensure_engaged(max_tries=2)
-    if runner.mgr.latest_status.get("engaged"): return True
+    if _dock_live_engaged_fresh(runner): return True
     if dock_cancelled_without_hazard(runner): record_dock_cancelled(runner.mgr, rs); return False
     _record_dock_reengage_failed(runner.mgr, rs, remap_save_fn); return False
 

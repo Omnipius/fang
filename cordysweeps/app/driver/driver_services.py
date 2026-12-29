@@ -167,7 +167,7 @@ class DriverServicesMixin:
         from driver.dock_controller_helpers import dock_hazard_active
         self._accumulate_slam_odom_before_reset(zero_odom=True)
         self._last_telem_ts = 0.0
-        self.vacuum_on = self.brush_on = self.side_brush_on = self.uart_fault_active = False
+        self.passive_mapping = self.vacuum_on = self.brush_on = self.side_brush_on = self.uart_fault_active = False
         for ev in (self.uart_fault_ev, self.uart_dead_ev, self.uart_recovered_ev): ev.clear()
         if not dock_hazard_active(self): self.last_error = ""
         self.nav_state = "idle"
@@ -305,7 +305,8 @@ class DriverServicesMixin:
                 res.success, res.message = True, "Already engaged"
                 return res
             try:
-                from driver.mapping_lifecycle_helpers import invalidate_passive_reconnect; invalidate_passive_reconnect(self)
+                from driver.mapping_lifecycle_helpers import invalidate_passive_reconnect, teardown_stale_passive_for_engage
+                invalidate_passive_reconnect(self); teardown_stale_passive_for_engage(self)
                 saved = list(self.last_known_amcl) if self.last_known_amcl else None
                 self._start_engage_handshake(saved)
                 self._last_engage_ok_ts = time.monotonic()

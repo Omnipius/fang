@@ -5462,3 +5462,27 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.equal(fdCtx.sandbox.makeDividerRow({ id: 'd1', name: 'Hall', points: [[0, 0], [1, 0]] }, 0).children[1].textContent, '\u00d7');
   }
 });
+
+test('Failed map image load retries after throttle window and clears on recovery', async () => {
+  const createdImgs = [];
+  const ctx = loadAppSandbox(() => Promise.resolve({ ok: true, json: async () => ({}) }));
+  ctx.sandbox.Image = function MockImage() {
+    this.onload = null;
+    this.onerror = null;
+    this.src = '';
+    createdImgs.push(this);
+  };
+  vm.runInContext(`st = { stack_mode: 'standby' }; lastStackMode = 'standby'; lastLiveEnvVer = 1; lastMapRefresh = 1000;`, ctx.sandbox);
+  ctx.sandbox.refreshMapImg('api/map.png?t=1000');
+  createdImgs.at(-1).onerror();
+  assert.equal(vm.runInContext('mapLoadFailed', ctx.sandbox), true);
+  await ctx.sandbox.syncMapFromPoll(1, 2500);
+  assert.equal(createdImgs.length, 1);
+  await ctx.sandbox.syncMapFromPoll(1, 5000);
+  assert.equal(createdImgs.length, 2);
+  assert.match(createdImgs.at(-1).src, /r=5000/);
+  createdImgs.at(-1).onload();
+  assert.equal(vm.runInContext('mapLoadFailed', ctx.sandbox), false);
+  await ctx.sandbox.syncMapFromPoll(1, 10000);
+  assert.equal(createdImgs.length, 2);
+});

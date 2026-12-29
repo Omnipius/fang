@@ -157,3 +157,11 @@ def edge_goal_yaw(target_wp: dict, line_s):
     lyaw = _line_yaw_if_far(target_wp, line_s) if line_s is not None else None
     return target_wp.get("yaw") if lyaw is None else lyaw
 
+
+def live_engaged_fresh(mgr) -> bool:
+    raw = mgr.get_live_state(force=True)
+    if not isinstance(raw, dict) or raw.get("stale"):
+        return False
+    st = raw.get("status")
+    return bool(st.get("engaged")) if isinstance(st, dict) else False
+

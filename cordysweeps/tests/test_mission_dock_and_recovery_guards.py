@@ -319,3 +319,23 @@ class MissionDockAndRecoveryGuardsTests(unittest.TestCase):
         old_st = [{"x": float(i) * 0.2, "y": 0.0} for i in range(8)]
         mr._maybe_replan_furniture_live("z0", "Den", 2, 1, (0.0, 0.0), None, [{"stripe_waypoints": old_st}], 0, 0)
         self.assertTrue(mr_clr and mr_clr[0] > 0.10)
+
+    def test_engage_and_dock_engage_reject_stale_live_snapshots(self):
+        from web.mission_helpers import MissionHelpersMixin
+        mh = MissionHelpersMixin.__new__(MissionHelpersMixin)
+        mh._set_msg = lambda _m: None
+        mh.cancel_ev = threading.Event()
+        mh.mgr = SimpleNamespace(
+            is_running=lambda: True,
+            latest_status={},
+            engage=MagicMock(return_value={"success": True}),
+            get_live_state=lambda force=True: {"status": {"engaged": True}, "stale": True},
+        )
+        self.assertFalse(mh._try_engage_once(1, 2, False))
+        self.assertFalse(mh._ensure_engaged(max_tries=1))
+        self.assertEqual(mh.mgr.engage.call_count, 2)
+        r_st, rs_st = _make_recovery_runner(latest_status={"engaged": True}, live_raw={"status": {"engaged": True}, "stale": True})
+        r_st._ensure_engaged = MagicMock()
+        r_st._finalize_remap_save = MagicMock()
+        self.assertFalse(ensure_dock_engaged_impl(r_st, rs_st, r_st._finalize_remap_save))
+        r_st._ensure_engaged.assert_called_once()

@@ -19,7 +19,7 @@ from web.mission_helpers_ops import (
     should_track_eco, step_wait_nav_deadline, transit_dist_or_zero, undock_if_on_dock, wait_nav_pause,
 )
 from web.mission_ops_helpers import battery_glitch_hit, engage_blocked, estimate_dock_return_dist_m, fuel_display_tag, pose3_valid, recharge_ready_eval, status_pose
-from web.mission_phase_helpers import disconnect_abort_reason, resume_goal_outcome, should_skip_motor_off, valid_fuel_percent
+from web.mission_phase_helpers import disconnect_abort_reason, live_engaged_fresh, resume_goal_outcome, should_skip_motor_off, valid_fuel_percent
 
 
 def _norm_state(val) -> str:
@@ -158,15 +158,15 @@ class MissionHelpersMixin:
     def _try_engage_once(self, attempt: int, max_tries: int, keep_stack_on_fail: bool) -> bool:
         self._set_msg(f"Starting Nav2 & engaging robot (attempt {attempt}/{max_tries})...")
         r = self.mgr.engage(keep_stack_on_fail=keep_stack_on_fail, allow_remap=True)
-        return bool(r.get("success") and self.mgr.get_live_state(force=True)["status"].get("engaged"))
+        return bool(r.get("success") and live_engaged_fresh(self.mgr))
 
     def _ensure_engaged(self, max_tries: int = 3, keep_stack_on_fail: bool = False) -> bool:
-        if self.mgr.get_live_state(force=True)["status"].get("engaged"):
+        if live_engaged_fresh(self.mgr):
             return True
         attempt, res = 1, None
         while attempt <= max_tries and res is None:
             res, attempt = engage_step_outcome(self, attempt, max_tries, keep_stack_on_fail, engage_blocked), attempt + 1
-        return bool(self.mgr.get_live_state(force=True)["status"].get("engaged")) if res is None else res
+        return live_engaged_fresh(self.mgr) if res is None else res
 
     def _post_disconnect_safe(self, context: str, pre_xy, live_st: dict, vacuum: bool, brush: bool) -> bool:
         reason = disconnect_abort_reason(pre_xy, live_st)
