@@ -12,7 +12,7 @@ from web.paths import active_paths as _ap
 from web.mission_eco import pause_motors_for_replan, wp_already_passed_or_covered
 from web.mission_phase_helpers import can_final_dock, next_drive_wp
 from web.mission_phases import _line_start_for_wp
-from web.mission_phases_helpers import res_is_fault, scaled_wp_clr
+from web.mission_phases_helpers import scaled_wp_clr
 from web.mission_stripes_helpers import (
     build_mission_run_record, check_stripe_pre_hazard, classify_mission_fault_code, empty_replan_candidates, ensure_dock_engaged_impl,
     ensure_stripe_engaged_impl, finalize_remap_auto_save, finalize_remap_no_save,
@@ -21,7 +21,7 @@ from web.mission_stripes_helpers import (
     is_lane_stepover, is_remap_stack, live_pose_xy_from_status, prepare_furn_step_impl,
     publish_outcome, q_loop_failed, record_dock_failure, record_dock_success,
     run_furn_corner_impl, save_sig_if_avail, segment_brush_cleaned, should_commit_furniture,
-    should_resume_motors, stripe_lookahead_step, stripe_yaw_for, try_checkpoint_mapping,
+    should_resume_motors, stripe_lookahead_step, stripe_rotate_hard_fault, stripe_rotate_needs_fault, stripe_yaw_for, try_checkpoint_mapping,
     try_commit_furniture_impl,
 )
 from web.replan_guard import ReplanGuard
@@ -395,20 +395,23 @@ class MissionStripesMixin:
     def _handle_stripe_rotate_fault(self, rs: dict, ctx: dict, zname: str) -> bool: return handle_stripe_rotate_fault_impl(self, rs, ctx, zname)
     def _keep_motors_after_rotate(self, rs: dict) -> bool: return self._motors_desired_on or not (rs["vacuum"] or rs["brush"])
 
-    def _post_rotate_stop_check(self, rs: dict, zname: str):
+    def _post_rotate_stop_check(self, rs: dict, zname: str, rr=None, cur_after=None):
         if self.cancel_ev.is_set():
             return self._abort(rs, "cancelled", f"Stopped during {zname} (cancelled)")
+        if stripe_rotate_hard_fault(rr, cur_after):
+            return None
         return handle_stripe_pause_impl(self, rs, zname) if self.pause_ev.is_set() else None
 
     def _exec_stripe_rotate(self, rs: dict, ctx: dict, stripes: list, wp: dict, cur: dict, zname: str) -> bool:
         if self._skip_orphan_stripe_rotate(stripes, ctx["idx"], cur, rs["tracker"]):
             return self._advance_stripe_skip(ctx, ctx["idx"] + 1)
         rr = self.mgr.call_driver("POST", "/internal/rotate", {"yaw": wp["yaw"], "wait_scan": True}, timeout=28.0)
-        self._record_tracker_from_status(rs["tracker"], self.mgr.get_live_state(force=True)["status"], self._keep_motors_after_rotate(rs))
-        stopped = self._post_rotate_stop_check(rs, zname)
+        cur_after = self.mgr.get_live_state(force=True)["status"]
+        self._record_tracker_from_status(rs["tracker"], cur_after, self._keep_motors_after_rotate(rs))
+        stopped = self._post_rotate_stop_check(rs, zname, rr, cur_after)
         if stopped is not None:
             return stopped
-        if res_is_fault(rr):
+        if stripe_rotate_needs_fault(rr, cur_after):
             return self._handle_stripe_rotate_fault(rs, ctx, zname)
         ctx["rec_tries"], ctx["snag_tries"], ctx["idx"] = 0, 0, ctx["idx"] + 1
         return True

@@ -281,14 +281,31 @@ def handle_stripe_fault_impl(runner, rs: dict, ctx: dict, zname: str) -> bool:
     return runner._abort(rs, "fault", _stripe_post_recover_abort_msg(runner.mgr, zname))
 
 
+def _furn_corner_fault_msg(mgr, zname: str, act: str) -> str:
+    haz = _stripe_hazard_reason(mgr.latest_status)
+    return f"Fault during {zname} furniture {act} ({haz})" if haz else f"Fault during {zname} furniture {act}"
+
+
+def stripe_rotate_hard_fault(rr, cur_after) -> bool:
+    from web.mission_phases_helpers import res_is_hard_fault
+    if res_is_hard_fault(rr):
+        return True
+    return isinstance(cur_after, dict) and (not cur_after.get("engaged", True) or bool(_stripe_hazard_reason(cur_after)))
+
+
+def stripe_rotate_needs_fault(rr, cur_after) -> bool:
+    from web.mission_phases_helpers import res_is_fault
+    return res_is_fault(rr) or stripe_rotate_hard_fault(rr, cur_after)
+
+
 def run_furn_corner_impl(runner, rs: dict, wpt: dict, w_idx: int, zname: str) -> tuple:
     rc_st = runner._run_corner_action_with_recovery(rs, wpt["action"], wpt, f"{zname} furniture", zname, profile="edge")
+    if rc_st == "paused":
+        return w_idx, True
     if rc_st == "cancelled":
         return w_idx + 1, runner._abort(rs, "cancelled", f"Cancelled edging furniture in {zname}")
     if rc_st == "fault":
-        haz = _stripe_hazard_reason(runner.mgr.latest_status)
-        msg = f"Fault during {zname} furniture {wpt['action']} ({haz})" if haz else f"Fault during {zname} furniture {wpt['action']}"
-        return w_idx + 1, runner._abort(rs, "fault", msg, capture_snap=True)
+        return w_idx + 1, runner._abort(rs, "fault", _furn_corner_fault_msg(runner.mgr, zname, wpt["action"]), capture_snap=True)
     return w_idx + 1, True
 
 

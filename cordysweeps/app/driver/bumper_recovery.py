@@ -479,7 +479,7 @@ class BumperRecoveryMixin:
         from driver.bumper_tap_actions_helpers import halt_bumper_wheels
         haz = bool(self.wheel_drops or getattr(self, "cliff_active", False))
         halt_bumper_wheels(self, haz)
-        return (GoalStatus.STATUS_ABORTED if haz else GoalStatus.STATUS_CANCELED, None, False)
+        return (GoalStatus.STATUS_ABORTED if (haz or not getattr(self, "engaged", True)) else GoalStatus.STATUS_CANCELED, None, False)
 
     def _handle_bumper_tap(self, x: float, y: float, yaw: float, ls_xy: tuple, allow_goal_nudge: bool, consec_collisions: int, is_snag: bool, abort_check, has_yaw: bool = False) -> tuple:
         """Stop -> fresh LIDAR scan -> LIDAR-validated minimal trim + proportionate backup -> replan."""

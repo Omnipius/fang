@@ -189,7 +189,7 @@ class MissionHelpersMixin:
         return (float(p[0]), float(p[1])) if isinstance(p, (list, tuple)) and len(p) >= 2 else None
 
     def _disconnect_blocked(self) -> bool:
-        return self.cancel_ev.is_set() or status_hazard_active(self.mgr.latest_status)
+        return self.cancel_ev.is_set() or bool(getattr(self, "pause_ev", None) and self.pause_ev.is_set()) or status_hazard_active(self.mgr.latest_status)
 
     def _recover_disconnect(self, context: str, rearm_clean: bool = False, vacuum: bool = True, brush: bool = True, profile: str = None) -> bool:
         """Re-engage and restore motion profile / cleaning motors after a transient TCP disconnect."""

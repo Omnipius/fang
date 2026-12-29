@@ -455,7 +455,7 @@ class RootedVacuumBridgeTests(unittest.TestCase):
         sess.tick_motion(0.05)
         self.assertTrue(sess._cliff_hold)
         sess.on_client_connected()
-        self.assertEqual(sess.handle_line("#AUTO ON"), ["#ACK AUTO_ON", "#E CLIFF front 0"])
+        self.assertEqual(sess.handle_line("#AUTO ON"), ["#E CLIFF front 0", "#ACK AUTO_ON"])
         self.assertEqual(sess.handle_line("#VAC 60"), ["#E CLIFF_HOLD", "#E MOTOR_INTERLOCK vac"])
         sess.handle_line("#CLEAR_ERR")
         ad.sensors["cliff"] = False
@@ -489,7 +489,7 @@ class RootedVacuumBridgeTests(unittest.TestCase):
         ad.sensors["cliff"] = True
         sess.tick_motion(0.05)
         sess.on_client_connected()
-        self.assertEqual(sess.handle_line("#PASSIVE ON"), ["#ACK PASSIVE_ON", "#E CLIFF front 0"])
+        self.assertEqual(sess.handle_line("#PASSIVE ON"), ["#E CLIFF front 0", "#ACK PASSIVE_ON"])
         self.assertEqual(sess.handle_line("#PASSIVE ON"), ["#ACK PASSIVE_ON"])
         ad.sensors["cliff"] = False; sess.handle_line("#CLEAR_ERR")
         ad.ext_pwr, ad.vext_v = 1, 19.0; self.assertEqual(sess.handle_line("#MOVE 5000 220"), ["#E DOCKED"])
@@ -497,4 +497,4 @@ class RootedVacuumBridgeTests(unittest.TestCase):
         ad.ext_pwr, ad.vext_v = 1, 19.0; self.assertIn("#E DOCKED", sess.tick_motion(0.05)); self.assertIsNone(sess._motion)
         ad.sensors["wheel_drops"] = True; sess.tick_motion(0.05)
         ad.sensors["wheel_drops"] = False; sess.on_client_connected()
-        self.assertEqual((sess.handle_line("#AUTO ON"), sess.handle_line("#PASSIVE ON")), (["#ACK AUTO_ON", "#E WHEEL_DROP"], ["#ACK PASSIVE_ON"]))
+        self.assertEqual((sess.handle_line("#AUTO ON"), sess.handle_line("#PASSIVE ON")), (["#E WHEEL_DROP", "#ACK AUTO_ON"], ["#ACK PASSIVE_ON"]))

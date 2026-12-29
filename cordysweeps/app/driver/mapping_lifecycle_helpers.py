@@ -200,9 +200,13 @@ def build_save_response(w: int, h: int, res: float, ox: float, oy: float, cardin
 def open_and_ping_mapping(ctrl, hot_reconnect: bool) -> None:
     if getattr(getattr(ctrl, "backend", None), "uses_nav2_controller", False):
         raise RuntimeError("Mapping not supported on ros2_cmd_vel backend")
+    from driver.dock_controller_helpers import dock_hazard_active
     s = ctrl._open_bridge_socket(hot_reconnect)
     ctrl.rx_stop_ev.clear()
     ctrl.auto_mode = ctrl.passive_mapping = ctrl.engaged = False
+    ctrl._frontier_explorer = None
+    if not dock_hazard_active(ctrl):
+        ctrl.last_error = ""
     start_rx_thread(ctrl, s)
     pong = ctrl._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")
     if "#PONG" not in pong:

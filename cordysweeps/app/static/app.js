@@ -3674,8 +3674,8 @@ function captureCalibOpener() {
 }
 function setElInert(el, active) {
   el.inert = active;
-  if (active) el.setAttribute?.('aria-hidden', 'true');
-  else el.removeAttribute?.('aria-hidden');
+  if (active) { el.setAttribute?.('inert', ''); el.setAttribute?.('aria-hidden', 'true'); }
+  else { el.removeAttribute?.('inert'); el.removeAttribute?.('aria-hidden'); }
 }
 function setFallbackModalInert(active) {
   document.body?.classList?.toggle?.('fallback-modal-open', active);
@@ -3697,17 +3697,42 @@ function fallbackFocusableEls(dlg) {
   if (tbtn && !out.includes(tbtn)) out.push(tbtn);
   return out;
 }
-function fallbackTabTarget(ev, els, inside) {
-  const first = els[0], last = els[els.length - 1], act = document.activeElement;
-  if (ev.shiftKey) return (!inside || act === first) ? last : null;
-  return (!inside || act === last) ? first : null;
+function fallbackShiftTabTarget(els, act, inside, tbtn) {
+  const first = els[0], last = els[els.length - 1];
+  if (!inside || act === first) return last;
+  return (tbtn && act === tbtn && els.length > 1) ? els[els.length - 2] : null;
+}
+function fallbackFwdTabTarget(els, act, inside, tbtn) {
+  const first = els[0], last = els[els.length - 1];
+  if (!inside || act === last) return first;
+  return (tbtn && els.length > 1 && act === els[els.length - 2]) ? tbtn : null;
+}
+function fallbackTabTarget(ev, els, inside, tbtn = null) {
+  const act = document.activeElement;
+  return ev.shiftKey ? fallbackShiftTabTarget(els, act, inside, tbtn) : fallbackFwdTabTarget(els, act, inside, tbtn);
 }
 function trapFallbackModalTab(ev, dlg) {
   const els = fallbackFocusableEls(dlg);
   if (!els.length) { ev.preventDefault?.(); return; }
   const act = document.activeElement;
-  const target = fallbackTabTarget(ev, els, els.includes(act) || !!dlg?.contains?.(act));
+  const tbtn = fallbackToastCloseBtn();
+  const target = fallbackTabTarget(ev, els, els.includes(act) || !!dlg?.contains?.(act), tbtn);
   if (target) { ev.preventDefault?.(); target.focus?.(); }
+}
+function isInsideVisibleToast(target) {
+  const box = document.getElementById('toast_box');
+  if (!box || box.hidden) return false;
+  return target === box || !!box.contains?.(target);
+}
+function isInsideFallbackModal(target, dlg) {
+  if (!target || !dlg) return false;
+  return target === dlg || !!dlg.contains?.(target) || isInsideVisibleToast(target);
+}
+function onFallbackModalFocusIn(ev) {
+  if (!isFallbackCalibOpen()) return;
+  const dlg = document.getElementById('calib_modal');
+  if (isInsideFallbackModal(ev?.target, dlg)) return;
+  (fallbackFocusableEls(dlg)[0] || dlg)?.focus?.();
 }
 function showCalibDialog(dlg) {
   if (!dlg) return;
@@ -3717,6 +3742,7 @@ function showCalibDialog(dlg) {
   dlg.setAttribute?.('role', 'dialog');
   dlg.setAttribute?.('aria-modal', 'true');
   setFallbackModalInert(true);
+  document.addEventListener?.('focusin', onFallbackModalFocusIn, true);
   document.getElementById('btn_calib_close')?.focus?.();
 }
 function hideCalibDialog(dlg) {
@@ -3727,6 +3753,7 @@ function hideCalibDialog(dlg) {
   dlg.removeAttribute?.('role');
   dlg.removeAttribute?.('aria-modal');
   setFallbackModalInert(false);
+  document.removeEventListener?.('focusin', onFallbackModalFocusIn, true);
   restoreToastHost();
 }
 function openCalib() {

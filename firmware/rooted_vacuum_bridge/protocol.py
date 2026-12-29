@@ -273,12 +273,12 @@ class BridgeProtocolSession:
         return ev
 
     def _cmd_auto_on(self) -> list:
-        self.auto_mode = True; return ["#ACK AUTO_ON"] + self._unreported_hazards()
+        self.auto_mode = True; return self._unreported_hazards() + ["#ACK AUTO_ON"]
 
     def _cmd_auto_off(self) -> list: self.on_disconnect(); return ["#ACK AUTO_OFF"]
 
     def _cmd_passive_on(self) -> list:
-        self.passive_mode = True; return ["#ACK PASSIVE_ON"] + self._unreported_hazards()
+        self.passive_mode = True; return self._unreported_hazards() + ["#ACK PASSIVE_ON"]
 
     def _cmd_passive_off(self) -> list:
         self.passive_mode = False

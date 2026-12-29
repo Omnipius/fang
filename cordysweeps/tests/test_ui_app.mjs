@@ -5279,7 +5279,7 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   const tb = apCtx.getEl('toast_box');
   tb.parentElement = apCtx.sandbox.document.body;
   assert.equal(apCtx.sandbox.toastHostEl(), apCtx.sandbox.document.body);
-  // trapFallbackModalTab wraps Shift+Tab from first element to last element and includes summary & visible toast close button
+  // trapFallbackModalTab wraps Shift+Tab from first element to last element, bridges toast seam, and traps focusin
   let tabWrapped = false;
   let capturedSel = '';
   const lastBtn = apCtx.getEl('btn_calib_cancel');
@@ -5287,7 +5287,8 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   tb.hidden = false; tb.parentElement = apCtx.sandbox.document.body;
   tClose.disabled = false; tClose.hidden = false; tClose.style = {}; tClose.parentElement = tb;
   dlg.querySelectorAll = (sel) => { capturedSel = sel; return [ccBtn, lastBtn]; };
-  dlg.contains = () => true;
+  dlg.contains = (el) => el === ccBtn || el === lastBtn || el === dlg;
+  tb.contains = (el) => el === tClose || el === tb;
   const focEls = apCtx.sandbox.fallbackFocusableEls(dlg);
   assert.match(capturedSel, /\bsummary\b/);
   assert.ok(focEls.includes(tClose));
@@ -5295,6 +5296,33 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   tClose.focus = () => { tabWrapped = true; };
   apCtx.sandbox.trapFallbackModalTab({ key: 'Tab', shiftKey: true, preventDefault: () => {} }, dlg);
   assert.equal(tabWrapped, true);
+  let fwdToToast = false;
+  tClose.focus = () => { fwdToToast = true; };
+  apCtx.sandbox.document.activeElement = lastBtn;
+  apCtx.sandbox.trapFallbackModalTab({ key: 'Tab', shiftKey: false, preventDefault: () => {} }, dlg);
+  assert.equal(fwdToToast, true);
+  let shiftFromToast = false;
+  lastBtn.focus = () => { shiftFromToast = true; };
+  apCtx.sandbox.document.activeElement = tClose;
+  apCtx.sandbox.trapFallbackModalTab({ key: 'Tab', shiftKey: true, preventDefault: () => {} }, dlg);
+  assert.equal(shiftFromToast, true);
+  let strayFocused = 0;
+  ccBtn.focus = () => { strayFocused++; };
+  apCtx.sandbox.onFallbackModalFocusIn({ target: tClose });
+  assert.equal(strayFocused, 0);
+  apCtx.sandbox.onFallbackModalFocusIn({ target: { tagName: 'BUTTON', id: 'outside_btn' } });
+  assert.equal(strayFocused, 1);
+  // setElInert mirrors inert attribute alongside aria-hidden
+  const inertAttrs = new Map();
+  const inertTarget = { inert: false, setAttribute: (k, v) => inertAttrs.set(k, v), removeAttribute: (k) => inertAttrs.delete(k) };
+  apCtx.sandbox.setElInert(inertTarget, true);
+  assert.equal(inertTarget.inert, true);
+  assert.equal(inertAttrs.get('inert'), '');
+  assert.equal(inertAttrs.get('aria-hidden'), 'true');
+  apCtx.sandbox.setElInert(inertTarget, false);
+  assert.equal(inertTarget.inert, false);
+  assert.equal(inertAttrs.has('inert'), false);
+  assert.equal(inertAttrs.has('aria-hidden'), false);
   // setFallbackModalInert includes #api_banner and #err_banner
   const inertSeen = [];
   const origQsa = apCtx.sandbox.document.querySelectorAll;

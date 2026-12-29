@@ -135,3 +135,104 @@ class MissionPauseAndFaultPropagationTests(unittest.TestCase):
         ms.mgr = SimpleNamespace(call_driver=lambda *_a, **_kw: drv_cxl, get_live_state=lambda **_kw: {"status": {}})
         self.assertFalse(ms._exec_stripe_rotate({"tracker": None}, {"idx": 0}, [{}], {"yaw": 0.0}, {}, "Den"))
         self.assertEqual(rec, [True])
+
+    def test_corner_pause_and_resume_ordering_and_disconnect_block(self):
+        from web.mission_helpers import MissionHelpersMixin
+        from web.mission_phases import MissionPhasesMixin
+        from web.mission_phases_helpers import _resume_paused_quick_step, quick_wp_call_status
+        from web.mission_stripes_helpers import run_furn_corner_impl
+        pause_ev, cancel_ev = threading.Event(), threading.Event()
+        pause_ev.set()
+        self.assertEqual(quick_wp_call_status(cancel_ev, {"success": False, "status": "fault"}, pause_ev), "fault")
+        resumed, rec = [], []
+        mp = MissionPhasesMixin.__new__(MissionPhasesMixin)
+        mp.cancel_ev, mp.pause_ev = cancel_ev, pause_ev
+        mp.mgr = SimpleNamespace(get_live_state=lambda: {"status": {"engaged": True}})
+        mp.resume_from_pause = lambda _rs, profile="edge": (resumed.append(profile), True)[1]
+        mp._exec_corner_action = lambda *_a: {"success": False, "status": "cancelled"}
+        mp._recover_corner_action = lambda *_a: (rec.append(True), "fault")[1]
+        self.assertEqual(mp._run_corner_action_with_recovery({}, "rotate", {}, "lbl", "Den"), "paused")
+        pause_ev.clear()
+        mp._exec_corner_action = lambda *_a: (pause_ev.set(), {"success": False, "status": "cancelled"})[1]
+        self.assertEqual(mp._run_corner_action_with_recovery({}, "rotate", {}, "lbl", "Den"), "paused")
+        pause_ev.clear()
+        mp._exec_corner_action = lambda *_a: (pause_ev.set(), {"success": True})[1]
+        self.assertEqual(mp._run_corner_action_with_recovery({}, "rotate", {}, "lbl", "Den"), "ok")
+        mp._run_corner_action_with_recovery = lambda *_a, **_kw: "paused"
+        self.assertEqual(mp._step_edge_corner_wp({}, "rotate", {}, 3, 5, "Den"), ("paused", 3, None, True))
+        self.assertEqual(run_furn_corner_impl(mp, {}, {"action": "rotate"}, 2, "Den"), (2, True))
+        self.assertEqual(rec, [])
+        self.assertEqual(resumed, ["edge", "edge", "edge"])
+        mh = MissionHelpersMixin.__new__(MissionHelpersMixin)
+        mh.cancel_ev, mh.pause_ev, mh.mgr = cancel_ev, pause_ev, SimpleNamespace(latest_status={})
+        self.assertTrue(mh._disconnect_blocked())
+        r_pre = SimpleNamespace(resume_from_pause=lambda *_a, **_kw: True, _quick_edge_precheck=lambda *_a: "fault")
+        self.assertEqual(_resume_paused_quick_step(r_pre, {}, [{"x": 0}], "Den", 1), ("fault", 1))
+
+    def test_hard_fault_beats_pause_in_corner_and_stripe_rotate(self):
+        from web.mission_phases import MissionPhasesMixin
+        from web.mission_stripes import MissionStripesMixin
+        pause_ev, cancel_ev, rec = threading.Event(), threading.Event(), []
+        pause_ev.set()
+        mp = MissionPhasesMixin.__new__(MissionPhasesMixin)
+        mp.cancel_ev, mp.pause_ev = cancel_ev, threading.Event()
+        mp.mgr = SimpleNamespace(get_live_state=lambda: {"status": {"engaged": True, "cliff_active": True}})
+        mp._exec_corner_action = lambda *_a: (mp.pause_ev.set(), {"success": True})[1]
+        mp._recover_corner_action = lambda *_a: (rec.append("corner"), "fault")[1]
+        self.assertEqual(mp._run_corner_action_with_recovery({}, "rotate", {}, "lbl", "Den"), "fault")
+        ms = MissionStripesMixin.__new__(MissionStripesMixin)
+        ms.cancel_ev, ms.pause_ev = cancel_ev, pause_ev
+        ms._skip_orphan_stripe_rotate = lambda *_a: False
+        ms._keep_motors_after_rotate = lambda *_a: True
+        ms._record_tracker_from_status = lambda *_a: None
+        ms._handle_stripe_rotate_fault = lambda *_a: (rec.append("stripe"), False)[1]
+        ms.mgr = SimpleNamespace(
+            call_driver=lambda *_a, **_kw: {"success": False, "status": "fault"},
+            get_live_state=lambda **_kw: {"status": {"engaged": True}},
+        )
+        self.assertFalse(ms._exec_stripe_rotate({"tracker": None}, {"idx": 0}, [{}], {"yaw": 0.0}, {}, "Den"))
+        self.assertEqual(rec, ["corner", "stripe"])
+
+    def test_mapping_open_clears_stale_explorer_and_non_hazard_error(self):
+        from driver.mapping_lifecycle_helpers import open_and_ping_mapping
+        ctrl = SimpleNamespace(
+            backend=None, rx_stop_ev=threading.Event(), auto_mode=True, passive_mapping=True, engaged=True,
+            _frontier_explorer=object(), last_error="stale err", wheel_drops=False, cliff_active=False,
+            _open_bridge_socket=lambda _hot: object(), _handshake_cmd=lambda *_a, **_kw: "#PONG",
+        )
+        with patch("driver.mapping_lifecycle_helpers.start_rx_thread"):
+            open_and_ping_mapping(ctrl, False)
+        self.assertIsNone(ctrl._frontier_explorer)
+        self.assertEqual(ctrl.last_error, "")
+        ctrl.cliff_active, ctrl.last_error, ctrl._frontier_explorer = True, "Cliff hazard", object()
+        with patch("driver.mapping_lifecycle_helpers.start_rx_thread"):
+            open_and_ping_mapping(ctrl, False)
+        self.assertIsNone(ctrl._frontier_explorer)
+        self.assertEqual(ctrl.last_error, "Cliff hazard")
+
+    def test_disconnect_returns_aborted_on_goal_and_bumper_paths(self):
+        import driver.bumper_recovery as br_mod
+        import driver.bumper_tap_actions as bta_mod
+        import driver.path_follower as pf_mod
+        gs = SimpleNamespace(STATUS_ABORTED=6, STATUS_CANCELED=5)
+        pf = pf_mod.PathFollowerMixin.__new__(pf_mod.PathFollowerMixin)
+        pf.goal_cancel_ev = threading.Event(); pf.goal_cancel_ev.set()
+        pf._goal_hazard_blocked = lambda: False
+        pf._goal_conn_ready = lambda: False
+        br = br_mod.BumperRecoveryMixin.__new__(br_mod.BumperRecoveryMixin)
+        br.wheel_drops, br.cliff_active, br.engaged = False, False, False
+        br._send_line = lambda *_a: True
+        bta = bta_mod.BumperTapActionsMixin.__new__(bta_mod.BumperTapActionsMixin)
+        bta.wheel_drops, bta.cliff_active, bta.engaged = False, False, False
+        bta.get_logger = lambda: MagicMock()
+        bta._send_line = lambda *_a: True
+        bta._grazing_backup_dist = lambda *_a: (0.0, False)
+        bta._grazing_tag = lambda *_a: "[TEST]"
+        bta._back_and_rotate = lambda *_a: None
+        bta._exec_non_grazing_action = lambda *_a: (False, False, 0.0, 0.0)
+        ctx = {"bmask": 2, "consec": 1, "front_min": 0.5, "lds_summary": "", "is_snag": False}
+        with patch.object(pf_mod, "GoalStatus", gs), patch.object(br_mod, "GoalStatus", gs), patch("action_msgs.msg.GoalStatus", gs):
+            self.assertEqual(pf._pre_send_goal_abort(), 6)
+            self.assertEqual(br._abort_bumper_tap()[0], 6)
+            self.assertEqual(bta._exec_grazing_nudge(ctx, 0.1, 0.0, lambda: True)[0], 6)
+            self.assertEqual(bta._exec_non_grazing_recovery(ctx, lambda: True)[0], 6)

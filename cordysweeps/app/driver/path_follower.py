@@ -371,9 +371,9 @@ class PathFollowerMixin:
         return ls_xy, pts, pts_is_ideal, None
 
     def _pre_send_goal_abort(self):
-        if self._goal_hazard_blocked():
+        if self._goal_hazard_blocked() or not self._goal_conn_ready():
             return GoalStatus.STATUS_ABORTED
-        if not self._goal_conn_ready() or self.goal_cancel_ev.is_set():
+        if self.goal_cancel_ev.is_set():
             return GoalStatus.STATUS_CANCELED
         return None
 

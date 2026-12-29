@@ -214,7 +214,7 @@ class BumperTapActionsMixin:
         if abort_check():
             haz = dock_hazard_active(self)
             halt_bumper_wheels(self, haz)
-            return (grazing_abort_status(haz), None, False)
+            return (grazing_abort_status(haz or not getattr(self, "engaged", True)), None, False)
         self._wait_fresh_scan(timeout=1.5)
         if ctx["lidar_overshot"]:
             time.sleep(0.35)
@@ -422,7 +422,7 @@ class BumperTapActionsMixin:
         if abort_check():
             haz = dock_hazard_active(self)
             halt_bumper_wheels(self, haz)
-            return (grazing_abort_status(haz), None, False)
+            return (grazing_abort_status(haz or not getattr(self, "engaged", True)), None, False)
         if not (ctx.get("is_snag") or self._last_recovery_snag):
             stop_wheels_if_sock(self)
         self._wait_fresh_scan(timeout=3.5)

@@ -106,16 +106,26 @@ def cancel_or_ok(cancel_ev) -> str:
     return "cancelled" if cancel_ev.is_set() else "ok"
 
 
-def res_is_fault(res) -> bool:
+def res_is_hard_fault(res) -> bool:
     if not isinstance(res, dict):
         return False
-    return res.get("status") in ("fault", "cancelled") or (res.get("success") is False and "status" not in res)
+    return res.get("status") == "fault" or (res.get("success") is False and "status" not in res)
+
+
+def _is_paused(pause_ev) -> bool:
+    return pause_ev is not None and pause_ev.is_set()
+
+
+def res_is_fault(res) -> bool:
+    return res_is_hard_fault(res) or (isinstance(res, dict) and res.get("status") == "cancelled")
 
 
 def quick_wp_call_status(cancel_ev, res, pause_ev=None) -> str:
     if cancel_ev.is_set():
         return "cancelled"
-    if pause_ev is not None and pause_ev.is_set():
+    if res_is_hard_fault(res):
+        return "fault"
+    if _is_paused(pause_ev):
         return "paused"
     return "fault" if res_is_fault(res) else "ok"
 
@@ -295,15 +305,46 @@ def enter_first_candidate(runner, rs: dict, wps: list, cands: list, zname: str, 
     return (None, True) if res is None else res
 
 
-def _resume_paused_quick_step(runner, rs, wi: int) -> tuple:
+def _corner_hard_fault(res, cur: dict) -> bool:
+    return res_is_hard_fault(res) or not cur.get("engaged", True) or bool(pre_zone_hazard_reason(cur))
+
+
+def _corner_pause_outcome(runner, rs: dict, profile: str, retry_on_resume: bool) -> str:
+    if not runner.resume_from_pause(rs, profile=profile):
+        return "cancelled"
+    return "paused" if retry_on_resume else "ok"
+
+
+def _corner_post_exec_outcome(runner, rs: dict, act: str, wp: dict, label: str, profile: str, res, pause_ev) -> str:
+    if runner.cancel_ev.is_set():
+        return "cancelled"
+    cur = runner.mgr.get_live_state().get("status", {})
+    if _corner_hard_fault(res, cur):
+        return runner._recover_corner_action(rs, act, wp, label, profile)
+    if _is_paused(pause_ev):
+        return _corner_pause_outcome(runner, rs, profile, retry_on_resume=res_is_fault(res))
+    return runner._recover_corner_action(rs, act, wp, label, profile) if res_is_fault(res) else "ok"
+
+
+def run_corner_action_impl(runner, rs: dict, act: str, wp: dict, label: str, profile: str) -> str:
+    pause_ev = getattr(runner, "pause_ev", None)
+    if _is_paused(pause_ev):
+        return _corner_pause_outcome(runner, rs, profile, retry_on_resume=True)
+    res = runner._exec_corner_action(rs, act, wp, label)
+    return _corner_post_exec_outcome(runner, rs, act, wp, label, profile, res, pause_ev)
+
+
+def _resume_paused_quick_step(runner, rs, fl: list, zname: str, wi: int) -> tuple:
     if rs is None or not callable(getattr(runner, "resume_from_pause", None)):
         return "paused", wi
-    return ("ok", wi) if runner.resume_from_pause(rs, profile="edge") else ("cancelled", wi)
+    if not runner.resume_from_pause(rs, profile="edge"):
+        return "cancelled", wi
+    return runner._quick_edge_precheck(rs, fl, zname), wi
 
 
 def _step_quick_loop_or_pause(runner, fl: list, wi: int, zname: str, tracker, vacuum: bool, brush: bool, rs) -> tuple:
     st, nxt = step_quick_wp_checked(runner, fl, wi, zname, tracker, vacuum, brush)
-    return _resume_paused_quick_step(runner, rs, wi) if st == "paused" else (st, nxt)
+    return _resume_paused_quick_step(runner, rs, fl, zname, wi) if st == "paused" else (st, nxt)
 
 
 def run_quick_edge_loop_body(runner, fl: list, zname: str, tracker, vacuum: bool, brush: bool, rs) -> str:

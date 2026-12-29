@@ -20,8 +20,8 @@ from web.mission_phases_helpers import (
     end_segment_record, ensure_edge_engaged_impl, enter_first_candidate, entry_abort_msg, fallback_anchor,
     handle_quick_loop_result, is_edge_drive_skip, maybe_set_replan_sig, non_fault_outcome,
     plain_edge_indices, pre_zone_hazard_reason, pre_zone_replan_apply, prepare_edge_step_impl, prev_wp_allows_replan,
-    quick_edge_precheck_impl, quick_wp_call_status, record_local_edge_patch, res_is_fault, restore_clean_profile, resume_fault_msg, reverse_payload, ring_entry_terminal,
-    run_quick_edge_loop_body, run_quick_loops_iter, scaled_wp_clr, set_wp_index_msg, spliced_tail_ok,
+    quick_edge_precheck_impl, quick_wp_call_status, record_local_edge_patch, restore_clean_profile, resume_fault_msg, reverse_payload, ring_entry_terminal,
+    run_corner_action_impl, run_quick_edge_loop_body, run_quick_loops_iter, scaled_wp_clr, set_wp_index_msg, spliced_tail_ok,
     stamp_env_ver, stripe_entry_cands, zone_needs_replan_msg,
 )
 from web.replan_guard import ReplanGuard
@@ -366,11 +366,7 @@ class MissionPhasesMixin:
         return corner_recovery_status(self.cancel_ev, self._exec_corner_action(rs, act, wp, label))
 
     def _run_corner_action_with_recovery(self, rs: dict, act: str, wp: dict, label: str, zname: str, profile: str = "edge") -> str:
-        res = self._exec_corner_action(rs, act, wp, label)
-        if self.cancel_ev.is_set():
-            return "cancelled"
-        engaged = self.mgr.get_live_state().get("status", {}).get("engaged", True)
-        return self._recover_corner_action(rs, act, wp, label, profile) if (res_is_fault(res) or not engaged) else "ok"
+        return run_corner_action_impl(self, rs, act, wp, label, profile)
 
     def _pick_edge_drive_target(self, ring: list, ei: int, c_pose, consec_skips: int):
         if consec_skips > 0 or math.hypot(float(ring[ei]["x"]) - float(c_pose[0]), float(ring[ei]["y"]) - float(c_pose[1])) > 0.45:
@@ -396,6 +392,8 @@ class MissionPhasesMixin:
 
     def _step_edge_corner_wp(self, rs: dict, act: str, ewp: dict, ei: int, ring_len: int, zname: str):
         rc_st = self._run_corner_action_with_recovery(rs, act, ewp, f"Edge {ei}/{ring_len - 1}", zname, profile="edge")
+        if rc_st == "paused":
+            return "paused", ei, None, True
         if ring_entry_terminal(rc_st):
             return rc_st, ei + 1, None, self._abort(rs, rc_st, corner_abort_msg(rc_st, zname, act, self.mgr), capture_snap=(rc_st == "fault"))
         return "next", ei + 1, None, True
