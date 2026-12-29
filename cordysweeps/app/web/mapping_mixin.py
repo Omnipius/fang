@@ -57,7 +57,7 @@ class MappingManagerMixin:
         self.nav_state = "mapping"
         self._set_mapping_keepout_status()
         self.last_activity_ts = time.monotonic()
-        return {**res, "stack_mode": self.stack_mode}
+        return self._with_keepout_sync_fields({**res, "stack_mode": self.stack_mode})
 
     def _set_mapping_keepout_status(self) -> None:
         from web.routes_map_helpers import set_keepout_sync_state
@@ -74,14 +74,11 @@ class MappingManagerMixin:
         return {"success": False, "message": "Quiet remap stack exited during startup"}
 
     def _finish_remap_start(self) -> dict:
-        from web.routes_map_helpers import _keepout_reload_failed, _nav_stack_exited, _nav_start_fail_msg
-        sync_res = self.sync_keepout_mask()
-        exited = _nav_stack_exited(self)
-        if _keepout_reload_failed(sync_res) or exited:
-            msg = _nav_start_fail_msg(sync_res, exited)
-            self.logger.warning(f"Quiet remap keepout sync failed: {msg}")
-            self.stop_stack()
-            return {"success": False, "keepout_sync_ok": False, "nav2_reload_ok": False, "keepout_sync_msg": msg, "message": msg}
+        from web.routes_map_helpers import eval_live_keepout_sync
+        err = eval_live_keepout_sync(self, self.sync_keepout_mask(), "Quiet remap stack", keep_stack_on_fail=False)
+        if err is not None:
+            self.logger.warning(f"Quiet remap keepout sync failed: {err.get('message')}")
+            return err
         with self._state_lock:
             self.last_activity_ts = time.monotonic()
             self.nav_state = "idle"
@@ -97,11 +94,11 @@ class MappingManagerMixin:
 
     def start_quiet_remap(self, timeout_s: float = 50.0) -> dict:
         """Launch Nav2 + isolated parallel slam_toolbox for quiet brushless 2 cm auto-remapping."""
-        if self.is_running():
-            self.stop_stack()
         ko_err = self._compile_remap_keepout()
         if ko_err is not None:
             return ko_err
+        if self.is_running():
+            self.stop_stack()
         self.logger.info("Launching quiet remap stack (Nav2 + parallel slam_toolbox)...")
         if not self._spawn_stack_if_idle("remap_launch.py", "remap"):
             return {"success": False, "message": "Another stack is already running"}
@@ -208,8 +205,7 @@ class MappingManagerMixin:
         res = self.stop_stack()
         if saved_explore and os.path.exists(active_paths()["map_pgm"]):
             self._safe_refresh_after_save()
-            return self._with_keepout_sync_fields(res)
-        return res
+        return self._with_keepout_sync_fields(res)
 
     def get_live_map_png(self):
         if not self.is_running() or self.stack_mode not in ("mapping", "remap"):

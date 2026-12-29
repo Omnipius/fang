@@ -273,7 +273,7 @@ class Nav2Manager(MappingManagerMixin):
     def _send_disengage_rpc(self) -> bool:
         try:
             res = self._http_json("POST", "/internal/disengage", timeout=15.0)
-            return isinstance(res, dict) and res.get("success") is False
+            return not (isinstance(res, dict) and res.get("success") is True)
         except Exception as exc:
             self.logger.warning(f"Disengage RPC before stop returned: {exc}")
             return True

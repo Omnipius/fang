@@ -229,21 +229,37 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         return plan, zone_plans
 
     @staticmethod
-    def _keepout_start_err(sync_info):
-        if isinstance(sync_info, dict) and sync_info.get("nav2_reload_ok") is False:
-            msg = sync_info.get("message") or "Keepout mask sync failed"
-            return {"success": False, "keepout_sync_ok": False, "nav2_reload_ok": False, "keepout_sync_msg": msg, "message": msg, "keepout_sync": sync_info}
+    def _standby_missed_running(mgr, sync_info: dict) -> bool:
+        return sync_info.get("standby") is True and callable(getattr(mgr, "is_running", None)) and mgr.is_running()
+
+    @staticmethod
+    def _keepout_err_dict(msg: str, sync_info: dict) -> dict:
+        return {"success": False, "keepout_sync_ok": False, "nav2_reload_ok": False, "keepout_sync_msg": msg, "message": msg, "keepout_sync": sync_info}
+
+    @classmethod
+    def _keepout_start_err(cls, mgr, sync_info):
+        if not isinstance(sync_info, dict):
+            return None
+        if sync_info.get("nav2_reload_ok") is False:
+            return cls._keepout_err_dict(sync_info.get("message") or "Keepout mask sync failed", sync_info)
+        if cls._standby_missed_running(mgr, sync_info):
+            from web.routes_map_helpers import set_keepout_sync_state
+            msg = "Keepout mask sync missed restarted stack"
+            set_keepout_sync_state(mgr, False, msg, True)
+            return cls._keepout_err_dict(msg, sync_info)
         return None
 
-    def _clear_err_and_publish(self) -> None:
+    def _clear_mgr_error_if_set(self) -> None:
         if self.mgr.error_state:
             self.mgr.clear_error()
+
+    def _publish_mqtt_state(self) -> None:
         if self.mgr.mqtt_bridge:
             self.mgr.mqtt_bridge.publish_state()
 
     def _start_locked(self, zone_ids, vacuum: bool, brush: bool, dock_after: bool, lane_spacing_m=None, remap_mode: bool = False, remap_auto_save: bool = False, skip_furniture_loops: bool = False) -> dict:
         sync_info = self.mgr.sync_keepout_mask()
-        ko_err = self._keepout_start_err(sync_info)
+        ko_err = self._keepout_start_err(self.mgr, sync_info)
         if ko_err is not None:
             return ko_err
         all_zones, selected = self._select_zones(zone_ids)
@@ -254,8 +270,9 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         total_wps = self._count_plan_wps(zone_plans)
         if total_wps == 0:
             return {"success": False, "message": "No reachable cleanable cells in selected zones"}
+        self._clear_mgr_error_if_set()
         self._launch_mission_thread(zone_plans, total_wps, vacuum, brush, dock_after, remap_mode=remap_mode, remap_auto_save=remap_auto_save, skip_furniture_loops=skip_furniture_loops)
-        self._clear_err_and_publish()
+        self._publish_mqtt_state()
         return {"success": True, "message": self.message, "stats": plan["stats"], "keepout_sync": sync_info}
 
     def _start_conflict_err(self, remap_mode: bool):

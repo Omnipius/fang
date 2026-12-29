@@ -371,27 +371,51 @@ def _keepout_reload_failed(sync_res) -> bool:
     return isinstance(sync_res, dict) and sync_res.get("nav2_reload_ok") is False
 
 
+def _sync_was_standby(sync_res) -> bool:
+    return isinstance(sync_res, dict) and sync_res.get("standby") is True
+
+
 def _nav_stack_exited(mgr) -> bool:
     fn = getattr(mgr, "is_running", None)
     return bool(callable(fn) and not fn())
 
 
-def _nav_start_fail_msg(sync_res, exited: bool) -> str:
+def _keepout_fail_resp(msg: str) -> dict:
+    return {"success": False, "keepout_sync_ok": False, "nav2_reload_ok": False, "keepout_sync_msg": msg, "message": msg}
+
+
+def _eval_standby_or_exit(mgr, stack_label: str, keep_stack_on_fail: bool) -> dict:
+    if not keep_stack_on_fail:
+        mgr.stop_stack()
+    if not _nav_stack_exited(mgr):
+        msg = f"{stack_label} missed keepout mask sync"
+        set_keepout_sync_state(mgr, False, msg, True)
+        return _keepout_fail_resp(msg)
+    return {"success": False, "message": f"{stack_label} exited before keepout mask sync"}
+
+
+def _stop_stack_unless_kept(mgr, keep_stack_on_fail: bool) -> None:
+    if not keep_stack_on_fail:
+        mgr.stop_stack()
+
+
+def eval_live_keepout_sync(mgr, sync_res, stack_label: str, keep_stack_on_fail: bool = False):
+    """Validate that a keepout sync actually reloaded a live stack; return error dict or None."""
     if _keepout_reload_failed(sync_res):
-        return sync_res.get("message") or "Keepout mask sync failed"
-    return "Nav2 stack exited before keepout mask sync" if exited else "Keepout mask sync failed"
+        _stop_stack_unless_kept(mgr, keep_stack_on_fail)
+        return _keepout_fail_resp(sync_res.get("message") or "Keepout mask sync failed")
+    if _sync_was_standby(sync_res) or _nav_stack_exited(mgr):
+        return _eval_standby_or_exit(mgr, stack_label, keep_stack_on_fail)
+    return None
 
 
 def finish_nav_ensure_started(mgr, keep_stack_on_fail: bool) -> dict:
     """Sync keepout mask after Nav2 wakes; fail closed when stack died or reload fails."""
     import time
     from web.nav2_manager_helpers import mark_nav_idle
-    sync_res = mgr.sync_keepout_mask()
-    exited = _nav_stack_exited(mgr)
-    if _keepout_reload_failed(sync_res) or exited:
-        if not keep_stack_on_fail:
-            mgr.stop_stack()
-        return {"success": False, "keepout_sync_ok": False, "nav2_reload_ok": False, "message": _nav_start_fail_msg(sync_res, exited)}
+    err = eval_live_keepout_sync(mgr, mgr.sync_keepout_mask(), "Nav2 stack", keep_stack_on_fail)
+    if err is not None:
+        return err
     mark_nav_idle(mgr, time.monotonic())
     return {"success": True, "message": "Nav2 stack active"}
 

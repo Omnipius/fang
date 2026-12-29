@@ -465,16 +465,16 @@ def prepare_or_hot_nav(mgr, timeout_s: float, allow_remap: bool = False, _lock_h
     return (None, err2) if state2 == "err" else (None, None)
 
 
-def _keepout_sync_result(ok: bool, code: int, count: int, msg: str, skipped: bool = False) -> dict:
+def _keepout_sync_result(ok: bool, code: int, count: int, msg: str, skipped: bool = False, standby: bool = False) -> dict:
     out = {"nav2_reload_ok": ok, "result": code, "enabled_keepouts": count, "message": msg}
-    if skipped:
-        out["skipped_corrupt"] = True
+    if skipped: out["skipped_corrupt"] = True
+    if standby: out["standby"] = True
     return out
 
 
-def _apply_keepout_result(mgr, ok: bool, msg: str, code: int, count: int, skipped: bool = False) -> dict:
+def _apply_keepout_result(mgr, ok: bool, msg: str, code: int, count: int, skipped: bool = False, standby: bool = False) -> dict:
     from web.routes_map_helpers import set_keepout_sync_state; set_keepout_sync_state(mgr, ok, msg, (not ok))
-    return _keepout_sync_result(ok, code, count, msg, skipped=skipped)
+    return _keepout_sync_result(ok, code, count, msg, skipped=skipped, standby=standby)
 
 
 def _reload_driver_keepout(mgr, ap: dict, cnt: int) -> dict:
@@ -494,7 +494,7 @@ def sync_keepout_mask_locked(mgr, active_paths_fn) -> dict:
             return _apply_keepout_result(mgr, False, "Keepout sync skipped (corrupt zones.json)", -1, 0, skipped=True)
         cnt = compiled["enabled_keepouts"]
         if not mgr.is_running():
-            return _apply_keepout_result(mgr, True, f"Standby ({cnt} active)", 0, cnt)
+            return _apply_keepout_result(mgr, True, f"Standby ({cnt} active)", 0, cnt, standby=True)
         if active_paths_fn()["floor_id"] != ap["floor_id"]:
             return _apply_keepout_result(mgr, False, "Keepout sync aborted (active floor changed)", -1, cnt)
         return _reload_driver_keepout(mgr, ap, cnt)

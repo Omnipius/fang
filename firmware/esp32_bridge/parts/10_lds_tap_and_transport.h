@@ -869,6 +869,8 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   rear_clear_until_ms = 0;
   retract_hold_until_ms = 0;
   cliff_retract_hold_until_ms = 0;
+  standalone_suppress_replies = 0;
+  standalone_suppress_until_ms = 0;
   wait_interrupted_by_stop = false;
   last_reverse_ms = 0;
   move_allow_rear_touch = false;
@@ -890,6 +892,8 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   wait_interrupted_by_stop = false;
   retract_hold_until_ms = 0;
   cliff_retract_hold_until_ms = 0;
+  standalone_suppress_replies = 0;
+  standalone_suppress_until_ms = 0;
   lds_axis_prev_valid = false;
   lds_room_axis_valid = false;
   lds_room_axis_world_rad = 0.0f;
@@ -1019,6 +1023,8 @@ inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char
   wait_interrupted_by_stop = false;
   retract_hold_until_ms = 0;
   cliff_retract_hold_until_ms = 0;
+  standalone_suppress_replies = 0;
+  standalone_suppress_until_ms = 0;
   pending_side_brush_disable = false;
   pending_clean_off_mask = 0;
   raw_clean_motor_mask = 0;
@@ -1062,6 +1068,8 @@ inline void reset_auto_state() {
   wait_interrupted_by_stop = false;
   retract_hold_until_ms = 0;
   cliff_retract_hold_until_ms = 0;
+  standalone_suppress_replies = 0;
+  standalone_suppress_until_ms = 0;
   pending_side_brush_disable = false;
   pending_clean_off_mask = 0;
   raw_clean_motor_mask = 0;
@@ -1080,6 +1088,8 @@ inline void reset_auto_state() {
   wait_interrupted_by_stop = false;
   retract_hold_until_ms = 0;
   cliff_retract_hold_until_ms = 0;
+  standalone_suppress_replies = 0;
+  standalone_suppress_until_ms = 0;
   last_uart_rx_ms = 0;
   last_telem_ms = 0;
   uart_consec_timeouts = 0;

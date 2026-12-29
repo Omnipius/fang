@@ -196,6 +196,8 @@ inline bool wait_interrupted_by_stop = false;
 inline bool in_uart_rx_body = false;
 inline uint32_t retract_hold_until_ms = 0;
 inline uint32_t cliff_retract_hold_until_ms = 0;
+inline uint8_t standalone_suppress_replies = 0;
+inline uint32_t standalone_suppress_until_ms = 0;
 inline uint32_t last_uart_rx_ms = 0;
 inline uint32_t last_telem_ms = 0;
 inline int uart_consec_timeouts = 0;
@@ -1379,6 +1381,8 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   rear_clear_until_ms = 0;
   retract_hold_until_ms = 0;
   cliff_retract_hold_until_ms = 0;
+  standalone_suppress_replies = 0;
+  standalone_suppress_until_ms = 0;
   wait_interrupted_by_stop = false;
   last_reverse_ms = 0;
   move_allow_rear_touch = false;
@@ -1400,6 +1404,8 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   wait_interrupted_by_stop = false;
   retract_hold_until_ms = 0;
   cliff_retract_hold_until_ms = 0;
+  standalone_suppress_replies = 0;
+  standalone_suppress_until_ms = 0;
   lds_axis_prev_valid = false;
   lds_room_axis_valid = false;
   lds_room_axis_world_rad = 0.0f;
@@ -1529,6 +1535,8 @@ inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char
   wait_interrupted_by_stop = false;
   retract_hold_until_ms = 0;
   cliff_retract_hold_until_ms = 0;
+  standalone_suppress_replies = 0;
+  standalone_suppress_until_ms = 0;
   pending_side_brush_disable = false;
   pending_clean_off_mask = 0;
   raw_clean_motor_mask = 0;
@@ -1572,6 +1580,8 @@ inline void reset_auto_state() {
   wait_interrupted_by_stop = false;
   retract_hold_until_ms = 0;
   cliff_retract_hold_until_ms = 0;
+  standalone_suppress_replies = 0;
+  standalone_suppress_until_ms = 0;
   pending_side_brush_disable = false;
   pending_clean_off_mask = 0;
   raw_clean_motor_mask = 0;
@@ -1590,6 +1600,8 @@ inline void reset_auto_state() {
   wait_interrupted_by_stop = false;
   retract_hold_until_ms = 0;
   cliff_retract_hold_until_ms = 0;
+  standalone_suppress_replies = 0;
+  standalone_suppress_until_ms = 0;
   last_uart_rx_ms = 0;
   last_telem_ms = 0;
   uart_consec_timeouts = 0;
@@ -3113,21 +3125,47 @@ inline void sniff_standalone_interlocks(esphome::uart::UARTComponent *uart, cons
     if (ext_pwr == 0) vext_v = 0.0f;
   }
   if (uart && (raw_wheel_drop || wheel_drops || is_docked_power())) {
-    if ((raw_wheel_drop || wheel_drops) && wheels_moving) stop_wheels_only(uart);
+    uint8_t injected = 0;
+    if ((raw_wheel_drop || wheel_drops) && wheels_moving) {
+      stop_wheels_only(uart);
+      injected++;
+    }
     if (raw_clean_motor_mask != 0) {
-      if (raw_clean_motor_mask & RAW_CLEAN_VAC) write_uart_line(uart, "SetMotor VacuumOff");
-      if (raw_clean_motor_mask & RAW_CLEAN_BRUSH) write_uart_line(uart, "SetMotor BrushDisable");
-      if (raw_clean_motor_mask & RAW_CLEAN_SIDE) write_uart_line(uart, "SetMotor SideBrushDisable");
+      if (raw_clean_motor_mask & RAW_CLEAN_VAC) { write_uart_line(uart, "SetMotor VacuumOff"); injected++; }
+      if (raw_clean_motor_mask & RAW_CLEAN_BRUSH) { write_uart_line(uart, "SetMotor BrushDisable"); injected++; }
+      if (raw_clean_motor_mask & RAW_CLEAN_SIDE) { write_uart_line(uart, "SetMotor SideBrushDisable"); injected++; }
       raw_clean_motor_mask = 0;
       if (!wheels_moving) motors_active = false;
     }
+    if (injected > 0) {
+      uint16_t tot = (uint16_t) standalone_suppress_replies + injected;
+      standalone_suppress_replies = (tot > 16u) ? 16u : (uint8_t) tot;
+      standalone_suppress_until_ms = nonzero_deadline(esphome::millis(), 1200u);
+    }
   }
+}
+
+inline bool is_standalone_sensor_frame(const std::string &payload) {
+  return payload.find("ExtPwrPresent") != std::string::npos ||
+         payload.find("SNSR_LEFT_WHEEL_EXTENDED") != std::string::npos ||
+         payload.find("AngleInDegrees") != std::string::npos ||
+         payload.find("LeftWheel_PositionInMM") != std::string::npos ||
+         payload.find("ExternalVoltage") != std::string::npos;
 }
 
 inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::string &payload) {
   UartRxBodyGuard _rx_guard;
   if (client_fd < 0 || payload.empty()) return;
   if (!auto_mode && !passive_mode) {
+    if (standalone_suppress_replies > 0) {
+      if (!ms_before(esphome::millis(), standalone_suppress_until_ms)) {
+        standalone_suppress_replies = 0;
+        standalone_suppress_until_ms = 0;
+      } else if (!is_standalone_sensor_frame(payload)) {
+        standalone_suppress_replies--;
+        return;
+      }
+    }
     sniff_standalone_interlocks(uart, payload);
     emit_frame(payload);
     return;
