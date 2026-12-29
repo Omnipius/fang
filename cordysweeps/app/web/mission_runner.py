@@ -466,7 +466,8 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
             self.mgr.clear_error()
         if not self._ensure_engaged(max_tries=3):
             raise RuntimeError("Unable to engage robot")
-        cur_pre = self.mgr.get_live_state(force=True)["status"]
+        from web.mission_phase_helpers import fetch_fresh_pre_status
+        cur_pre = fetch_fresh_pre_status(self.mgr)
         self._seed_planned_env_sigs(rs, int(cur_pre.get("live_env_version") or 0))
         self._undock_if_needed()
         if self.cancel_ev.is_set():

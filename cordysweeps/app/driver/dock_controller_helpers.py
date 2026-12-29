@@ -383,6 +383,15 @@ def _dock_hazard_abort_code(owner) -> str:
     return "CLIFF" if getattr(owner, "cliff_active", False) else ""
 
 
+def path_send_blocked_impl(drv) -> bool:
+    ce = getattr(drv, "goal_cancel_ev", None)
+    return bool((ce is not None and ce.is_set()) or not getattr(drv, "engaged", True) or dock_hazard_active(drv) or _tier2_power_active(drv))
+
+
+def ev_abort_hard_fault(drv) -> bool:
+    return bool(dock_hazard_active(drv) or _tier2_power_active(drv))
+
+
 def _undock_interlock_tripped(drv) -> bool:
     cancel_ev = getattr(drv, "goal_cancel_ev", None)
     return bool(dock_hazard_active(drv) or (cancel_ev is not None and cancel_ev.is_set()) or getattr(drv, "dock_result", None) in ("WHEEL_DROP", "MOTOR_INTERLOCK", "WATCHDOG"))

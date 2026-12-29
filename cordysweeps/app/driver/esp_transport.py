@@ -259,21 +259,18 @@ class EspTransportMixin:
 
     def _rx_fail(self, msg: str, sock=None):
         if self._rx_active(sock):
-            self.last_error = msg
-            self.get_logger().error(self.last_error)
-            self._handle_disconnect()
-
+            self.last_error = msg; self.get_logger().error(self.last_error); self._handle_disconnect()
     def _dispatch_frame_safe(self, frame: str):
-        try:
-            self._dispatch_frame(frame)
-        except ValueError as exc:
-            self.get_logger().warning(f"Dropping malformed RX frame: {exc}")
+        try: self._dispatch_frame(frame)
+        except ValueError as exc: self.get_logger().warning(f"Dropping malformed RX frame: {exc}")
+    def _rx_frame_fenced(self, sock) -> bool:
+        return self.rx_stop_ev.is_set() or (sock is not None and getattr(self, "sock", None) is not sock)
 
-    def _drain_rx_frames(self, buf: bytes) -> bytes:
+    def _drain_rx_frames(self, buf: bytes, sock=None) -> bytes:
         while b"\x1a" in buf:
+            if self._rx_frame_fenced(sock): return b""
             idx = buf.index(b"\x1a")
-            frame = buf[:idx].decode(errors="replace")
-            buf = buf[idx + 1 :]
+            frame, buf = buf[:idx].decode(errors="replace"), buf[idx + 1 :]
             self._dispatch_frame_safe(frame)
         return buf
 
@@ -306,10 +303,10 @@ class EspTransportMixin:
             chunk = self._recv_rx_chunk(sock)
             if chunk is None:
                 return False, buf, last_rx_ts
-            return True, self._drain_rx_frames(buf + chunk), time.monotonic()
+            return True, self._drain_rx_frames(buf + chunk, sock), time.monotonic()
         except socket.timeout:
             return (not self._rx_timeout_exceeded(last_rx_ts, sock)), buf, last_rx_ts
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             self._rx_fail(f"TCP recv error: {exc}", sock)
             return False, buf, last_rx_ts
 
@@ -411,6 +408,8 @@ class EspTransportMixin:
             self._reset_post_auto_scan_state()
 
     def _open_tier2_socket(self):
+        from driver.mapping_lifecycle_helpers import _join_rx_thread_quiet
+        _join_rx_thread_quiet(self)
         s = socket.create_connection((self.robot_host, self.robot_port), timeout=5.0)
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         if hasattr(self, "_apply_tcp_keepalive"):
@@ -441,6 +440,7 @@ class EspTransportMixin:
         if not getattr(self, "_tier2_sensors_verified", True): raise RuntimeError("Tier-2 handshake blocked: sensors unreadable")
         if "AUTO_ON" not in (ack := self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")): raise RuntimeError(f"Failed to re-enter #AUTO ON: {ack!r}")
     def _reconnect_bridge_tier2(self, saved_vac: bool, saved_brush: bool, saved_profile: str, saved_amcl: list, saved_side_brush: bool = False):
+        from driver.dock_controller_helpers import raise_if_uart_aborted; raise_if_uart_aborted(self)
         self.auto_mode = False; self.rx_stop_ev.set(); self._close_sock_quiet()
         self.ha_switch(False); time.sleep(2.0); self.ha_switch(True); time.sleep(1.5)
         self._tier2_uart_seq = int(getattr(self, "_uart_fault_seq", 0))

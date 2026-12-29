@@ -229,12 +229,10 @@ def backend_state_caps(mgr=None) -> dict:
 
 
 def undock_skip_or_err(mgr) -> tuple:
-    from driver.robot_backend_ros2 import ros2_undock_service_configured
-    from web.brush_guard import _ext_power_active
-    if not _ext_power_active(mgr.latest_status):
-        return True, ""
-    if _is_ros2_cmd_vel_backend(mgr) and not ros2_undock_service_configured():
-        return True, ""
+    from web.mission_phase_helpers import undock_live_status, undock_skip_for_status
+    st, err = undock_live_status(mgr)
+    if err: return False, err
+    if undock_skip_for_status(mgr, st): return True, ""
     blk = undock_backend_blocked_err(mgr)
     return (False, blk["message"]) if blk is not None else (False, "")
 

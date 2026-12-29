@@ -31,8 +31,8 @@ class PathEventsMixin:
         return True
 
     def _path_send_blocked(self) -> bool:
-        ce = getattr(self, "goal_cancel_ev", None)
-        return bool((ce is not None and ce.is_set()) or not getattr(self, "engaged", True) or dock_hazard_active(self))
+        from driver.dock_controller_helpers import path_send_blocked_impl
+        return path_send_blocked_impl(self)
 
     def _send_path_ps(self, pts2: list, ps: dict) -> bool:
         if self._path_send_blocked():
@@ -57,7 +57,8 @@ class PathEventsMixin:
         return None
 
     def _ev_abort_status(self):
-        if self.wheel_drops or getattr(self, "cliff_active", False):
+        from driver.dock_controller_helpers import ev_abort_hard_fault
+        if ev_abort_hard_fault(self):
             self._stop_all_motion(); return GoalStatus.STATUS_ABORTED
         if not getattr(self, "engaged", True): return GoalStatus.STATUS_ABORTED
         self._stop_motion_for_cancel(); return GoalStatus.STATUS_CANCELED

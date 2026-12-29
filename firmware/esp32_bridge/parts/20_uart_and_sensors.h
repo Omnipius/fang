@@ -636,6 +636,12 @@ inline void handle_dock_power_check(esphome::uart::UARTComponent *uart) {
 inline void maybe_stop_clean_motors_on_pwr() {
   if (ctrl_mode == MODE_DOCK_BACK) return;
   if (!(ext_pwr == 1 || vext_v >= 10.0f)) return;
+  if (ctrl_mode != MODE_IDLE && !(ctrl_mode == MODE_MOVE && move_dir > 0.0f)) {
+    ctrl_mode = MODE_IDLE;
+    path_len = 0;
+    path_idx = 0;
+    pending_stop_wheels = true;
+  }
   clear_aux_wheel_cmds();
   rear_clear_until_ms = 0;
   rear_clear_recovery_cmd.clear();

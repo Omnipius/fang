@@ -476,7 +476,9 @@ test('poll handles quiet_remap live refresh, delta path accumulation, aspect syn
   assert.ok(fetches.some((f) => f.url === 'api/state?since_path_idx=1'));
   assert.equal(vm.runInContext('accumulatedPath.length', sandbox), 2);
   stateObj = { ...stateObj, stack_mode: 'standby', status: { live_env_version: 2, odom: [0, 0, 0] }, mission: { state: 'idle', cleaned_version: 0 } };
+  createdImages.forEach((i) => i.onload?.());
   await sandbox.poll();
+  createdImages.forEach((i) => i.onload?.());
   stateObj = { ...stateObj, status: { live_env_version: 3, amcl: [0.5, 0.5, 0] } };
   await sandbox.poll();
   assert.ok(createdImages.some((i) => i.src.includes('e=3_')));
@@ -5511,4 +5513,38 @@ test('Failed map image load retries after throttle window and clears on recovery
   ctx.getEl('foot').innerText = 'Custom mode hint';
   ctx.sandbox.clearRecoveredPollErr();
   assert.equal(ctx.getEl('foot').innerText, 'Custom mode hint');
+  // setFoot deduplicates identical writes on aria-live region
+  let footWrites = 0, footVal = 'Same hint';
+  const footEl = ctx.getEl('foot');
+  Object.defineProperty(footEl, 'innerText', { get: () => footVal, set: (v) => { footWrites++; footVal = v; }, configurable: true });
+  ctx.sandbox.setFoot('Same hint');
+  assert.equal(footWrites, 0);
+  ctx.sandbox.setFoot('New hint');
+  assert.equal(footWrites, 1);
+  // Active non-select mode hint is preserved on recovery; mapLoadFailed wins over poll recovery
+  vm.runInContext(`mode = 'nav'; mapLoadFailed = false;`, ctx.sandbox);
+  footVal = vm.runInContext('MAP_LOAD_ERR_MSG', ctx.sandbox);
+  ctx.sandbox.restoreFootAfterRecovery((t) => t === vm.runInContext('MAP_LOAD_ERR_MSG', ctx.sandbox));
+  assert.match(footVal, /send the robot there/);
+  vm.runInContext(`mode = 'select'; mapLoadFailed = true;`, ctx.sandbox);
+  footVal = 'Status poll error: temporary';
+  ctx.sandbox.clearRecoveredPollErr();
+  assert.equal(footVal, vm.runInContext('MAP_LOAD_ERR_MSG', ctx.sandbox));
+  vm.runInContext(`mapLoadFailed = false;`, ctx.sandbox);
+  for (const stale of ['Startup failed: down', 'Floor list refresh failed: 500', 'Floor asset reload failed: 500', 'Switched to up, but reloading map/zones failed: 500. Retrying.']) {
+    footVal = stale;
+    ctx.sandbox.clearRecoveredPollErr();
+    assert.equal(footVal, vm.runInContext('DEFAULT_FOOT_HINT', ctx.sandbox));
+  }
+  // Mapping & live_obs refreshes skip while mapLoadInFlight is true, and finishSyncedState preserves lastLiveEnvVer
+  vm.runInContext(`st = { stack_mode: 'mapping', mission: {}, status: { live_env_version: 9 } }; mapLoadInFlight = true; mapLayers.live_obs = true; lastLiveEnvVer = 2; lastMapRefresh = 0;`, ctx.sandbox);
+  assert.equal(await ctx.sandbox.syncMapFromPoll(9, 10000), false);
+  vm.runInContext(`st.stack_mode = 'standby';`, ctx.sandbox);
+  assert.equal(await ctx.sandbox.syncMapFromPoll(9, 10000), false);
+  await ctx.sandbox.finishSyncedState(vm.runInContext('pollEpoch', ctx.sandbox));
+  assert.equal(vm.runInContext('lastLiveEnvVer', ctx.sandbox), 2);
+  // refreshMapImgAt records timestamp so immediate failure waits 3s
+  vm.runInContext(`mapLoadInFlight = false; lastMapRefresh = 0;`, ctx.sandbox);
+  ctx.sandbox.refreshMapImgAt('api/map.png?t=50000', 50000);
+  assert.equal(vm.runInContext('lastMapRefresh', ctx.sandbox), 50000);
 });

@@ -65,7 +65,7 @@ def _derive_non_error_state(live: dict, ms_st: str, s: dict, eff_ext_pwr=None, e
 
 
 def _idle_nav(live: dict) -> bool:
-    return live.get("nav_state") != "navigating" and (live.get("status") or {}).get("busy") is None
+    return (not live.get("stale")) and live.get("nav_state") != "navigating" and (live.get("status") or {}).get("busy") is None
 
 
 def is_idle_for_dock(mgr, mission) -> bool:
@@ -77,7 +77,7 @@ def check_idle_once(mgr, mission) -> bool:
     try:
         return is_idle_for_dock(mgr, mission)
     except Exception:
-        return True
+        return False
 
 
 def estop_call_path(mgr, path: str) -> None:

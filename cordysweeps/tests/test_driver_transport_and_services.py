@@ -163,6 +163,7 @@ class EspTransportTests(unittest.TestCase):
     def test_rx_step_and_tier2_restore(self):
         d = _FakeDriver()
         s = _FakeSock([b"abc\x1a"])
+        d.sock = s
         with patch("driver.esp_transport.select.select", return_value=([s], [], [])):
             ok, buf, _ts = d._rx_step(s, b"", time.monotonic())
             self.assertTrue(ok)

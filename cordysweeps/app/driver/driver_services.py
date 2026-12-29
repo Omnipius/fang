@@ -248,6 +248,8 @@ class DriverServicesMixin:
 
     def _open_and_spawn_rx(self):
         import threading
+        from driver.mapping_lifecycle_helpers import _join_rx_thread_quiet
+        _join_rx_thread_quiet(self)
         hot = self._last_disconnect_ts > 0.0 and (time.monotonic() - self._last_disconnect_ts) < 60.0
         s = self._open_bridge_socket(hot)
         self.rx_stop_ev.clear()
@@ -340,11 +342,13 @@ class DriverServicesMixin:
                 self.last_error = str(exc)
                 res.success, res.message = False, f"Disengage error: {exc}"
             finally:
+                from driver.mapping_lifecycle_helpers import _join_rx_thread_quiet
                 self._disengaging = False
                 self.auto_mode = self.passive_mapping = self.vacuum_on = self.brush_on = self.side_brush_on = False
                 self._last_disconnect_ts = time.monotonic()
                 self.rx_stop_ev.set()
                 self._close_sock_quiet()
+                _join_rx_thread_quiet(self)
                 try:
                     self.ha_switch(False)
                 except Exception:

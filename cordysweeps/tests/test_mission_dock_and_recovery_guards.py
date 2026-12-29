@@ -377,3 +377,41 @@ class MissionDockAndRecoveryGuardsTests(unittest.TestCase):
              patch("web.routes_map_helpers.notify_mqtt_discovery"):
             _refresh_after_map_change(mh.mgr)
         mh.mgr.stop_stack.assert_not_called()
+
+    def test_idle_watchdog_dock_prewait_mission_start_and_pre_zone_guard_stale(self):
+        from web import routes_control, routes_control_helpers as rch
+        from web.mission_phases import MissionPhasesMixin
+        from web.mission_runner import CleanMissionRunner
+        from web.nav2_manager import Nav2Manager
+        from web.standby_helpers import undock_skip_or_err
+        stale_dis = {"status": {"engaged": False, "busy": None}, "nav_state": "idle", "stale": True}
+        stale_eng = {"status": {"engaged": True, "ext_pwr": 0}, "nav_state": "idle", "stale": True}
+        mgr = SimpleNamespace(
+            is_running=lambda: True, stack_mode="nav", nav_state="idle", last_activity_ts=0.0,
+            get_live_state=lambda force=True: stale_dis, stop_stack=MagicMock(), stop_mapping=MagicMock(),
+            call_driver=MagicMock(), get_logger=lambda: MagicMock(),
+        )
+        mission = SimpleNamespace(get_status=lambda: {"state": "idle"})
+        routes_control._idle_watchdog_tick(mgr, mission)
+        self.assertFalse(routes_control._nav_idle_can_stop_locked(mgr, mission))
+        mgr.stack_mode = "mapping"
+        self.assertEqual(routes_control._mapping_idle_ready_locked(mgr), (False, None))
+        mgr.stop_stack.assert_not_called(); mgr.stop_mapping.assert_not_called()
+        self.assertFalse(rch.is_idle_for_dock(mgr, mission))
+        nm = Nav2Manager.__new__(Nav2Manager)
+        nm.get_live_state = lambda force=True: stale_dis
+        self.assertFalse(nm._is_dock_disconnect({"message": "TCP disconnected"}))
+        mgr.get_live_state = lambda force=True: stale_eng
+        self.assertFalse(undock_skip_or_err(mgr)[0])
+        mr = CleanMissionRunner.__new__(CleanMissionRunner)
+        mr.mgr = SimpleNamespace(error_state=None, get_live_state=lambda force=True: stale_eng)
+        mr._ensure_engaged = lambda **_kw: True
+        with self.assertRaises(RuntimeError):
+            mr._prepare_mission_start({})
+        mp = MissionPhasesMixin.__new__(MissionPhasesMixin)
+        mp.mgr = SimpleNamespace(capture_snapshot=lambda: {}, get_live_state=lambda force=True: stale_eng)
+        mp.lock, mp.cancel_ev = threading.Lock(), threading.Event()
+        mp._ensure_engaged = MagicMock(return_value=True)
+        mp._abort = lambda _rs, _st, _msg: False
+        self.assertEqual(mp._pre_zone_prepare({}, {"zone_id": "z1", "zone_name": "Den"}, 0), (None, False))
+        mp._ensure_engaged.assert_called_once()

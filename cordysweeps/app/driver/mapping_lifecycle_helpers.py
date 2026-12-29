@@ -47,6 +47,7 @@ def apply_tcp_keepalive(s):
 
 
 def start_rx_thread(ctrl, s):
+    _join_rx_thread_quiet(ctrl)
     ctrl.sock = s
     ctrl.rx_thread = threading.Thread(target=ctrl._rx_loop, args=(s,), daemon=True)
     ctrl.rx_thread.start()
@@ -350,21 +351,19 @@ def _stop_rx_and_close_sock(drv) -> None:
 def teardown_stale_passive_for_engage(drv) -> None:
     was_passive = bool(getattr(drv, "passive_mapping", False))
     drv.passive_mapping = False
-    if not getattr(drv, "sock", None):
-        return
-    if was_passive:
+    if was_passive and getattr(drv, "sock", None):
         _teardown_failed_mapping_cmds(drv, force_passive=True)
     _stop_rx_and_close_sock(drv)
 
 
 def reconnect_session_busy(ctrl) -> bool:
-    return bool(getattr(ctrl, "engaged", False) or getattr(ctrl, "auto_mode", False))
+    return bool(getattr(ctrl, "engaged", False) or getattr(ctrl, "auto_mode", False) or getattr(ctrl, "_disengaging", False))
 
 
 def _set_rx_stop_if_disconnect(ctrl, disconnect: bool) -> None:
     if disconnect:
         invalidate_passive_reconnect(ctrl)
-    if disconnect and (rx_ev := getattr(ctrl, "rx_stop_ev", None)) is not None:
+    if (rx_ev := getattr(ctrl, "rx_stop_ev", None)) is not None:
         rx_ev.set()
 
 
@@ -376,6 +375,8 @@ def teardown_failed_mapping(ctrl, disconnect: bool = True, force_passive: bool =
     fn = getattr(ctrl, "_handle_disconnect" if disconnect else "_close_sock_quiet", None)
     if callable(fn):
         fn()
+    if not disconnect:
+        _join_rx_thread_quiet(ctrl)
 
 
 def send_disengage_teardown(drv) -> None:

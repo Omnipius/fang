@@ -11,6 +11,7 @@ import time
 from aiohttp import web
 
 from web.config import ADDON_VERSION, ROBOT_NAME
+from web.mission_phase_helpers import live_disengaged_fresh
 from web.routes_control_helpers import (
     check_idle_once, derive_top_state, engaged_dock_err, estop_halt_motors,
     h_auto_cal_start, h_auto_cal_status, h_auto_cal_stop, h_calib_apply,
@@ -309,10 +310,13 @@ def _mapping_explore_done(mgr) -> tuple:
     return done, ex.get("state")
 
 
-def _nav_idle_can_stop_locked(mgr, mission) -> bool:
+def _nav_idle_busy_locked(mgr, mission) -> bool:
     from web.mission_runner import mission_is_busy
-    if mission_is_busy(mission) or _dock_is_active(mgr) or _bridge_startup_busy_msg_locked(mgr) is not None:
-        return False
+    return mission_is_busy(mission) or _dock_is_active(mgr) or _bridge_startup_busy_msg_locked(mgr) is not None
+
+
+def _nav_idle_can_stop_locked(mgr, mission) -> bool:
+    if _nav_idle_busy_locked(mgr, mission) or not live_disengaged_fresh(mgr): return False
     return getattr(mgr, "nav_state", "") != "navigating" and (time.monotonic() - mgr.last_activity_ts) > 120.0
 
 
@@ -331,10 +335,7 @@ def _check_nav_idle_timeout(mgr, mission):
 
 
 def _mapping_idle_ready_locked(mgr) -> tuple:
-    if not mgr.is_running() or getattr(mgr, "stack_mode", "") != "mapping":
-        return False, None
-    if (mgr.get_live_state(force=True) or {}).get("status", {}).get("engaged"):
-        return False, None
+    if not mgr.is_running() or getattr(mgr, "stack_mode", "") != "mapping" or not live_disengaged_fresh(mgr): return False, None
     return _mapping_explore_done(mgr)
 
 
@@ -352,8 +353,7 @@ def _check_mapping_idle_done(mgr):
 
 
 def _idle_watchdog_tick(mgr, mission):
-    if not mgr.is_running() or mgr.get_live_state(force=True)["status"].get("engaged"):
-        return
+    if not mgr.is_running() or not live_disengaged_fresh(mgr): return
     if mgr.stack_mode == "nav":
         _check_nav_idle_timeout(mgr, mission)
     elif mgr.stack_mode == "mapping":

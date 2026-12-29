@@ -145,6 +145,7 @@ class Nav2ManagerAndMappingTests(unittest.TestCase):
             mgr.proc = _FakeProc()
             calls = [{"success": False, "message": "TCP disconnected"}, {"success": True, "message": "docked"}]
             with patch.object(mgr, "_try_dock_once", side_effect=calls), \
+                 patch.object(mgr, "get_live_state", return_value={"status": {"engaged": False}}), \
                  patch.object(mgr, "_reengage_for_dock", return_value=True):
                 res = mgr.dock_with_reconnect("test", max_disconnect_retries=2)
                 self.assertTrue(res["success"])

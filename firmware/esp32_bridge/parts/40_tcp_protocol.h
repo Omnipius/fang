@@ -294,6 +294,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   if (starts_with(line, "#PATH ")) {
     if (reject_if_cliff_hold()) return;
     if (reject_if_analog_refresh_pending()) return;
+    if (is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
     const char *p = line.c_str() + 6;
     char *endptr = nullptr;
     int hy = (int) strtol(p, &endptr, 10);

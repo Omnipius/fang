@@ -30,6 +30,16 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
     stop_wheels_only(uart);
     return;
   }
+  bool dock_drive_allowed = (ctrl_mode == MODE_DOCK_BACK) || (ctrl_mode == MODE_MOVE && move_dir > 0.0f);
+  if (is_docked_power() && !dock_drive_allowed) {
+    if (ctrl_mode != MODE_IDLE) {
+      ctrl_mode = MODE_IDLE;
+      path_len = 0; path_idx = 0;
+      emit_frame("#E BLOCKED docked\x1A");
+    }
+    if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) stop_wheels_only(uart);
+    return;
+  }
 
   if (ctrl_mode != MODE_PATH) {
     edge_psi_trim = 0.0f;

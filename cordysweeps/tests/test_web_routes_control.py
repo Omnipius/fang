@@ -221,7 +221,7 @@ class RoutesControlHelperTests(unittest.TestCase):
         self.assertFalse(rch.is_idle_for_dock(mgr, mission))
         mission.state = "idle"
         mgr.get_live_state = MagicMock(side_effect=RuntimeError("boom"))
-        self.assertTrue(rch.check_idle_once(mgr, mission))
+        self.assertFalse(rch.check_idle_once(mgr, mission))
 
         mgr2 = _FakeMgr(running=True)
         rch.estop_halt_motors(mgr2)

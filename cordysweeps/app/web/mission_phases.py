@@ -141,24 +141,30 @@ class MissionPhasesMixin:
         c_p = cur.get("amcl") or cur.get("odom") or [0.0, 0.0, 0.0]
         return pre_zone_replan_apply(self, rs, z_idx, replan_or_patch_zone(self, zp, (float(c_p[0]), float(c_p[1]))), cur_env_ver, sig, zname, zp)
 
-    def _ensure_pre_zone_engaged(self, rs: dict, cur: dict, zname: str) -> bool:
+    def _ensure_pre_zone_engaged(self, rs: dict, cur: dict, zname: str, is_stale: bool = False) -> bool:
         if (haz := pre_zone_hazard_reason(cur)):
             rs["fault_snapshot"] = self.mgr.capture_snapshot()
             return self._abort(rs, "fault", f"Stopped before {zname} ({haz})")
-        if cur.get("engaged"): return True
+        if not is_stale and cur.get("engaged"): return True
         pre_snap = self.mgr.capture_snapshot()
         if self._ensure_engaged(max_tries=2): return True
         return recover_fail_or_verify_resumed(self, rs, "transit", f"Cancelled before {zname}", f"Stopped before {zname} ({edge_fault_reason(self.mgr)})", f"before {zname}", pre_snap=pre_snap)[1]
 
+    def _resolve_pre_zone_cur(self, rs: dict, cur: dict, zname: str, is_stale: bool):
+        if not self._ensure_pre_zone_engaged(rs, cur, zname, is_stale=is_stale): return None
+        if not is_stale: return cur
+        from web.mission_phases_helpers import _runner_live_snapshot
+        cur, still_stale = _runner_live_snapshot(self)
+        return None if (still_stale and not self._abort(rs, "fault", f"Stopped before {zname} (stale live state)")) else cur
+
     def _pre_zone_prepare(self, rs: dict, zp: dict, z_idx: int) -> tuple:
+        from web.mission_phases_helpers import _runner_live_snapshot
         zname = zp["zone_name"]
-        with self.lock:
-            self.active_zone_id, self.active_phase, self.phase_wp_seq = zp["zone_id"], "edge", 0
-        if self.cancel_ev.is_set():
-            return None, self._abort(rs, "cancelled", f"Cancelled before {zname}")
-        cur = self.mgr.get_live_state(force=True)["status"]
-        if not self._ensure_pre_zone_engaged(rs, cur, zname):
-            return None, False
+        with self.lock: self.active_zone_id, self.active_phase, self.phase_wp_seq = zp["zone_id"], "edge", 0
+        if self.cancel_ev.is_set(): return None, self._abort(rs, "cancelled", f"Cancelled before {zname}")
+        cur, is_stale = _runner_live_snapshot(self)
+        cur = self._resolve_pre_zone_cur(rs, cur, zname, is_stale)
+        if cur is None: return None, False
         ok, _, cur = self._check_recharge_and_resume(rs, cur, None, zname, None, None, "transit")
         if not ok:
             return None, False

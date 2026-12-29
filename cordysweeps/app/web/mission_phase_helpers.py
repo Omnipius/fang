@@ -199,3 +199,41 @@ def live_nav_fault(live: dict) -> bool:
         return True
     return _live_status_fault(live.get("status"))
 
+
+def _fresh_status_or_none(raw):
+    if not isinstance(raw, dict) or raw.get("stale"):
+        return None
+    st = raw.get("status")
+    return st if isinstance(st, dict) else {}
+
+
+def dock_disconnect_allowed(raw, msg: str) -> bool:
+    from web.config import status_hazard_active
+    from web.nav2_manager_helpers import dock_msg_indicates_disconnect
+    live = _fresh_status_or_none(raw)
+    if live is None or status_hazard_active(live):
+        return False
+    return (not live.get("engaged")) or dock_msg_indicates_disconnect(msg)
+
+
+def fetch_fresh_pre_status(mgr) -> dict:
+    raw = mgr.get_live_state(force=True)
+    if not isinstance(raw, dict) or raw.get("stale") or not isinstance(raw.get("status"), dict):
+        raise RuntimeError("Live robot state stale before mission start")
+    return raw["status"]
+
+
+def undock_live_status(mgr) -> tuple:
+    fn = getattr(mgr, "get_live_state", None)
+    if not callable(fn):
+        return getattr(mgr, "latest_status", None) or {}, ""
+    st = _fresh_status_or_none(fn(force=True))
+    return (None, "Live robot state stale; cannot verify dock status") if st is None else (st, "")
+
+
+def undock_skip_for_status(mgr, st: dict) -> bool:
+    from driver.robot_backend_ros2 import ros2_undock_service_configured
+    from web.brush_guard import _ext_power_active
+    from web.standby_helpers import _is_ros2_cmd_vel_backend
+    return (not _ext_power_active(st)) or (_is_ros2_cmd_vel_backend(mgr) and not ros2_undock_service_configured())
+

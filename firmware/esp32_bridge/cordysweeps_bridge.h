@@ -2645,6 +2645,12 @@ inline void handle_dock_power_check(esphome::uart::UARTComponent *uart) {
 inline void maybe_stop_clean_motors_on_pwr() {
   if (ctrl_mode == MODE_DOCK_BACK) return;
   if (!(ext_pwr == 1 || vext_v >= 10.0f)) return;
+  if (ctrl_mode != MODE_IDLE && !(ctrl_mode == MODE_MOVE && move_dir > 0.0f)) {
+    ctrl_mode = MODE_IDLE;
+    path_len = 0;
+    path_idx = 0;
+    pending_stop_wheels = true;
+  }
   clear_aux_wheel_cmds();
   rear_clear_until_ms = 0;
   rear_clear_recovery_cmd.clear();
@@ -3849,6 +3855,16 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
     stop_wheels_only(uart);
     return;
   }
+  bool dock_drive_allowed = (ctrl_mode == MODE_DOCK_BACK) || (ctrl_mode == MODE_MOVE && move_dir > 0.0f);
+  if (is_docked_power() && !dock_drive_allowed) {
+    if (ctrl_mode != MODE_IDLE) {
+      ctrl_mode = MODE_IDLE;
+      path_len = 0; path_idx = 0;
+      emit_frame("#E BLOCKED docked\x1A");
+    }
+    if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) stop_wheels_only(uart);
+    return;
+  }
 
   if (ctrl_mode != MODE_PATH) {
     edge_psi_trim = 0.0f;
@@ -4809,6 +4825,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   if (starts_with(line, "#PATH ")) {
     if (reject_if_cliff_hold()) return;
     if (reject_if_analog_refresh_pending()) return;
+    if (is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
     const char *p = line.c_str() + 6;
     char *endptr = nullptr;
     int hy = (int) strtol(p, &endptr, 10);

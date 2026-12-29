@@ -111,7 +111,7 @@ class MappingControllerMixin:
             s.close()
             return False
         start_rx_thread(self, s)
-        if passive_reconnect_gen_stale(self, gen) or not self._finish_passive_handshake():
+        if not self._finish_passive_handshake() or passive_reconnect_blocked(self, gen):
             raise RuntimeError("Passive reconnect aborted or handshake failed")
         self._last_telem_ts = 0.0
         self.passive_mapping = True
