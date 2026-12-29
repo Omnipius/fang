@@ -72,8 +72,17 @@ def _http_switch_off_opt_in(host: str) -> bool:
     return bool(esphome_http_switch(host, "turn_off")) if esphome_http_switch_enabled() else True
 
 
+def _unsynced_corrupt_bridge(mgr) -> bool:
+    from robot_profiles_helpers import active_target_override
+    ov_h, _ov_p, ov_sw = active_target_override(mgr)
+    return ov_sw is None and _store_corrupt_bridge_override(ov_h) is not None
+
+
 def _turn_bridge_switch_off(logger, mgr=None) -> bool:
     """Fail-safe turn off the ESPHome bridge switch if disengage RPC timed out."""
+    if _unsynced_corrupt_bridge(mgr):
+        logger.warning("Fail-safe bridge switch off blocked: robots.json is corrupt or unreadable")
+        return False
     host, sw = _resolved_bridge_target(mgr)
     if not sw or not SUPERVISOR_TOKEN:
         return _http_switch_off_opt_in(host)

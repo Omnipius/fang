@@ -229,6 +229,7 @@ def undock_move_aborted(drv) -> str:
 def prepare_undock_wait(drv) -> None:
     if (ce := getattr(drv, "goal_cancel_ev", None)) is not None:
         ce.clear()
+    drv.dock_result = None
     drv.move_done_ev.clear()
 
 
@@ -249,11 +250,39 @@ def wait_undock_ext_pwr_clear(drv, timeout_s: float = 4.5) -> str:
     return f"Undock failed: robot still on external power (ext_pwr={drv.ext_pwr}, vext={drv.vext_v:.2f}V)" if _on_dock_pwr(drv) else ""
 
 
+def _clear_rot_events(drv) -> None:
+    for name in ("rotate_done_ev", "stalled_ev", "bumper_ev", "snag_ev"):
+        if (ev := getattr(drv, name, None)) is not None:
+            ev.clear()
+
+
+def _fallback_dock_rotate(drv, cmd: str) -> bool:
+    _clear_rot_events(drv)
+    if drv._send_line(cmd) is False:
+        return False
+    ok = drv._wait_dock_step_ev(drv.rotate_done_ev, 6.0) if hasattr(drv, "_wait_dock_step_ev") else drv.rotate_done_ev.wait(timeout=6.0)
+    if not ok:
+        drv._send_line("#STOP_WHEELS")
+    return bool(ok)
+
+
+def _dock_link_abort_reason(drv) -> str:
+    ce = getattr(drv, "goal_cancel_ev", None)
+    if ce is not None and ce.is_set():
+        return "CANCELLED"
+    return "DISCONNECTED" if _undock_link_lost(drv) else ""
+
+
+def dock_backup_abort_reason(drv) -> str:
+    if drv.dock_result in ("WHEEL_DROP", "MOTOR_INTERLOCK", "WATCHDOG"):
+        return drv.dock_result
+    return "WHEEL_DROP" if drv.wheel_drops else _dock_link_abort_reason(drv)
+
+
 def dock_recover_rotate(drv, dyaw: float) -> None:
     if abs(dyaw) <= 0.15:
         return
-    drv.rotate_done_ev.clear()
-    drv._send_line(f"#ROTATE_REL {dyaw:.4f}")
-    ok = drv._wait_dock_step_ev(drv.rotate_done_ev, 6.0) if hasattr(drv, "_wait_dock_step_ev") else drv.rotate_done_ev.wait(timeout=6.0)
+    cmd = f"#ROTATE_REL {dyaw:.4f}"
+    ok = drv._send_wait_dock_step(cmd, drv.rotate_done_ev, 6.0) if hasattr(drv, "_send_wait_dock_step") else _fallback_dock_rotate(drv, cmd)
     if ok and drv._dock_alive():
         time.sleep(0.2)

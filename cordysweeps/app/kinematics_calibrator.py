@@ -338,7 +338,7 @@ class KinematicsCalibrator:
 
     def start_step(self, step_name: str):
         from web.standby_helpers import backend_op_blocked_err
-        if (bk := backend_op_blocked_err("Raw UART calibration steps", "; use manual calibration values.")) is not None:
+        if (bk := backend_op_blocked_err("Raw UART calibration steps", "; use manual calibration values.", mgr=getattr(self, "mgr", None))) is not None:
             raise RuntimeError(bk["message"])
         if step_name not in ("right_wall", "front_wall", "rear_wall", "spin"):
             raise ValueError(f"Unknown calibration step: {step_name}")

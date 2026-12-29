@@ -88,7 +88,7 @@ def estop_call_path(mgr, path: str) -> None:
 
 def engaged_dock_err(mgr):
     from web.standby_helpers import dock_backend_blocked_err
-    if (bk_err := dock_backend_blocked_err()) is not None: return bk_err
+    if (bk_err := dock_backend_blocked_err(mgr)) is not None: return bk_err
     if mgr.is_running() and mgr.get_live_state(force=True)["status"].get("engaged"): return None
     eng = mgr.engage(); return None if eng.get("success") else eng
 
@@ -426,11 +426,12 @@ async def h_stop(request):
     from web.routes_map_helpers import read_strict_json_bool
     dock_after, err = await read_strict_json_bool(request, "dock", False)
     if err is not None: return web.json_response({"error": err}, status=400)
-    c = _ctx(request); return web.json_response(await run_bg(_stop_with_failsafe, c["mgr"], c["mission"], c["start_dock"], dock_after))
-def _dock_refused_result(base: dict, err: str, running: bool) -> dict:
-    return {**base, "docking": False, "dock_error": err} if running else {**base, "success": False, "message": err, "docking": False, "dock_error": err}
+    c = _ctx(request); return await json_bg(_stop_with_failsafe, c["mgr"], c["mission"], c["start_dock"], dock_after)
+def _dock_refused_result(base: dict, err: str, running: bool, status: int = 200) -> dict:
+    out = {**base, "docking": False, "dock_error": err} if running else {**base, "success": False, "message": err, "docking": False, "dock_error": err}
+    return out if (running or status == 200) else {**out, "_status": status}
 def _stop_dock_result(base: dict, dock_res, running: bool = True) -> dict:
-    return _dock_refused_result(base, dock_res.get("message") or "Dock refused", running) if (isinstance(dock_res, dict) and dock_res.get("success") is False) else {**base, "docking": True}
+    return _dock_refused_result(base, dock_res.get("message") or "Dock refused", running, int(dock_res.get("_status", 200))) if (isinstance(dock_res, dict) and dock_res.get("success") is False) else {**base, "docking": True}
 def _maybe_start_stop_dock(start_dock_fn, mgr, mission, res, dock_after: bool, was_running=None) -> dict:
     if not dock_after: return res
     eff_run = mgr.is_running() if was_running is None else bool(was_running)

@@ -61,6 +61,7 @@ class DockControllerMixin:
         ev.clear()
         clear_named_ev(self, "stalled_ev")
         clear_named_ev(self, "bumper_ev")
+        clear_named_ev(self, "snag_ev")
 
     def _wait_dock_step_ev(self, ev, timeout_s: float) -> bool:
         if hasattr(self, "_wait_motion_ev"):
@@ -309,9 +310,8 @@ class DockControllerMixin:
         return self._retry_after_dock_miss(attempt_num) if has_more else "retry"
 
     def _dock_abort_reason(self) -> str:
-        if self.dock_result in ("WHEEL_DROP", "MOTOR_INTERLOCK", "WATCHDOG"):
-            return self.dock_result
-        return "WHEEL_DROP" if self.wheel_drops else ""
+        from driver.dock_controller_helpers import dock_backup_abort_reason
+        return dock_backup_abort_reason(self)
 
     def _eval_dock_backup_post_wait(self, attempt_num: int, has_more: bool) -> str:
         if (reason := self._dock_abort_reason()):

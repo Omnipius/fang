@@ -162,10 +162,8 @@ class FrameEventsMixin:
         self.side_brush_on = False
         self.wheel_drops = True
         self.dock_result = "WHEEL_DROP"
-        self.dock_ev.set()
         self.last_error = "Wheel extended (pickup/drop) triggered safe stop"
-        self.goal_cancel_ev.set()
-        self._notify_motion()
+        FrameEventsMixin._wake_motion_interlock(self)
 
     def _on_watchdog_ev(self):
         self.vacuum_on = False

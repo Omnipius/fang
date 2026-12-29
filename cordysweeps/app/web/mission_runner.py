@@ -70,7 +70,7 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         self.active_phase = ""
         self.phase_wp_seq = 0
         self.run_id = 0
-        self._brush_guard = BrushGuard(kin=load_kinematics())
+        self._brush_guard = None
 
     def is_busy(self) -> bool:
         """Return True if a mission is starting or in an active lifecycle state."""
@@ -342,7 +342,7 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         self._eco_off_s, self._eco_off_since, self._motor_zero_since = 0.0, None, 0.0
         self._eco_paused_stationary, self._stationary_pause_since = False, 0.0
         self._stationary_pause_xy = self._stationary_pause_yaw = None
-        self._brush_guard = BrushGuard(kin=load_kinematics())
+        self._brush_guard = None
         return {
             "zone_plans": zone_plans, "vacuum": vacuum, "brush": brush, "dock_after": dock_after,
             "remap_mode": bool(remap_mode), "remap_auto_save": bool(remap_auto_save),
@@ -463,6 +463,7 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
             rs["battery_start_pct"] = fuel_pct
 
     def _prepare_mission_start(self, rs: dict) -> bool:
+        self._brush_guard = BrushGuard(kin=load_kinematics())
         if self.mgr.error_state:
             self.mgr.clear_error()
         if not self._ensure_engaged(max_tries=3):
@@ -496,5 +497,4 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
             self._finalize_mission_run(rs)
 
     def _set_msg(self, txt: str):
-        with self.lock:
-            self.message = txt
+        with self.lock: self.message = txt

@@ -344,7 +344,30 @@ def _should_poll_tcp(runner, os_mod) -> bool:
     return (not _has_sup_token(os_mod)) or (not _has_ha_fuel_target(mgr, os_mod))
 
 
+def undock_if_on_dock(mgr) -> bool:
+    from web.standby_helpers import _is_ros2_cmd_vel_backend, undock_backend_blocked_err
+    if mgr.get_live_state(force=True)["status"].get("ext_pwr", 0) != 1 or _is_ros2_cmd_vel_backend(mgr):
+        return True
+    if (blk := undock_backend_blocked_err(mgr)) is not None:
+        mgr.get_logger().error(f"Resume undock blocked: {blk['message']}")
+        return False
+    ur = mgr.call_driver("POST", "/internal/undock", timeout=35.0)
+    if not ur.get("success"):
+        mgr.get_logger().error(f"Resume undock failed: {ur.get('message')}")
+        return False
+    return True
+
+
+def recharge_dock_blocked_msg(mgr) -> str:
+    from web.standby_helpers import dock_backend_blocked_err
+    blk = dock_backend_blocked_err(mgr)
+    return blk["message"] if blk is not None else ""
+
+
 def _has_ha_recharge_target(runner, os_mod) -> bool:
+    from robot_tuning_env import active_robot_backend_state
+    if active_robot_backend_state()[1]:
+        return False
     return _has_sup_token(os_mod) and _has_ha_fuel_target(getattr(runner, "mgr", None), os_mod)
 
 

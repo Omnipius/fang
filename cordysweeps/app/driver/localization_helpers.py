@@ -468,9 +468,14 @@ def spin_alive(drv) -> bool:
     return can_spin_relocalize(drv.engaged, drv.auto_mode, drv.sock, drv.wheel_drops) and not (ce is not None and ce.is_set())
 
 
+def clear_spin_ev(drv, ev) -> None:
+    from driver.dock_controller_helpers import clear_named_ev
+    ev.clear(); clear_named_ev(drv, "stalled_ev"); clear_named_ev(drv, "snag_ev")
+
+
 def wait_spin_ev(drv, ev, timeout_s: float) -> bool:
     if hasattr(drv, "_wait_motion_ev"):
-        return drv._wait_motion_ev(ev, timeout_s) not in ("cancelled", "fault", "timeout") and spin_alive(drv)
+        return drv._wait_motion_ev(ev, timeout_s) == "done" and spin_alive(drv)
     ok = ev.wait(timeout=timeout_s)
     if not ok:
         drv._send_line("#STOP_WHEELS")
@@ -480,7 +485,7 @@ def wait_spin_ev(drv, ev, timeout_s: float) -> bool:
 def _one_spin_sweep(drv, ang: float) -> bool:
     if not spin_alive(drv):
         return False
-    drv.rotate_done_ev.clear()
+    clear_spin_ev(drv, drv.rotate_done_ev)
     drv._send_line(f"#ROTATE_REL {ang:.4f}")
     if not wait_spin_ev(drv, drv.rotate_done_ev, 5.0):
         return False

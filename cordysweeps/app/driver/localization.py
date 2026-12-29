@@ -12,7 +12,7 @@ from driver.loc_guards import (
     live_env_close_hits_trusted, live_env_scan_trusted, reject_excessive_recovery_jump, reloc_jump_rejected, scan_unlevel_for_live_env,
 )
 from driver.localization_helpers import (
-    build_chamfer_aux_dict, calibrated_tilt_deg, can_spin_relocalize, chamfer_deskew_kwargs, check_direct_tilt_hazard, clamped_tier1_pose,
+    build_chamfer_aux_dict, calibrated_tilt_deg, can_spin_relocalize, chamfer_deskew_kwargs, check_direct_tilt_hazard, clamped_tier1_pose, clear_spin_ev,
     drift_update_skipped, emit_guard_log, env_pose_stats_tuple, eval_terrain_hazard, format_guard_accepted_log,
     guard_active_base, guard_can_allow_rec, guard_env_ready, guard_env_skip_or_run,
     guard_scan_too_fast, has_motion_transport, is_drift_or_pending, is_stationary_vel, is_stopped_odom,
@@ -30,7 +30,7 @@ class LocalizationMixin:
             self.get_logger().info("Skipping spin relocalize: boxed in around D-corners")
             self._clear_costmaps(); return False
         self.get_logger().info("D-corner tight before spin relocalize -> backing 90mm first")
-        self.move_done_ev.clear(); self._send_line("#MOVE -90 70")
+        clear_spin_ev(self, self.move_done_ev); self._send_line("#MOVE -90 70")
         if not wait_spin_ev(self, self.move_done_ev, 4.0): return False
         self._wait_fresh_scan(timeout=2.0)
         return spin_alive(self)

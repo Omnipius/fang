@@ -3929,9 +3929,9 @@ test('Hidden details summary, mapping busy focus, dialog fallback focus, robots 
   // uiDialogFallbackBtn skips hidden cancel button and picks #ui_dlg_ok
   const dlg = getEl('ui_dialog'), cancel = getEl('ui_dlg_cancel'), ok = getEl('ui_dlg_ok');
   dlg.open = true; cancel.hidden = true; ok.hidden = false; ok.disabled = false;
-  assert.equal(sandbox.openModalFallbackBtn(), ok);
+  assert.equal(sandbox.activeModalFallbackBtn(), ok);
   cancel.hidden = false; cancel.disabled = false;
-  assert.equal(sandbox.openModalFallbackBtn(), cancel);
+  assert.equal(sandbox.activeModalFallbackBtn(), cancel);
   dlg.open = false;
 
   // commitRobotsData clears robotsLoadErr
@@ -4950,4 +4950,88 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   await Promise.all([opOpen, opSup]);
   assert.equal(opCtx.getEl('tuning_modal').open, true);
   assert.equal(vm.runInContext('tuningRobotId', opCtx.sandbox), 'bot_a');
+  // Pre-mutation GET api/robots in flight does not swallow mutation commit
+  {
+  let resolveMutStaleGet;
+  const mutCtx = loadAppSandbox((url, opts) => {
+    if (url === 'api/robots' && (!opts || opts.method === 'GET')) {
+      return new Promise((r) => {
+        resolveMutStaleGet = () => r({ ok: true, json: async () => ({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'Old', model: 'neato_d3_d7' }], tuning_schema: [] }) });
+      });
+    }
+    return Promise.resolve({ ok: true, json: async () => ({ success: true, active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'New', model: 'neato_d3_d7' }], tuning_schema: [] }) });
+  });
+  const staleLoad = mutCtx.sandbox.loadRobots();
+  const mutStartSeq = vm.runInContext('robotsLoadSeq', mutCtx.sandbox);
+  assert.equal(mutCtx.sandbox.commitRobotsData({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'New', model: 'neato_d3_d7' }], tuning_schema: [] }, false, mutStartSeq), true);
+  resolveMutStaleGet();
+  await staleLoad;
+  assert.equal(vm.runInContext('robotsData.robots[0].name', mutCtx.sandbox), 'New');
+  // Orphaned pre-switch loadRobots does not clear activeRobotsLoadSeq for a newer post-switch load
+  const swResolvers = [];
+  const swCtx = loadAppSandbox((url) => {
+    if (url === 'api/robots') return new Promise((r) => { swResolvers.push(r); });
+    return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
+  });
+  const preSw = swCtx.sandbox.loadRobots();
+  await swCtx.sandbox.finishSwitchRobotOk({ robot: { id: 'bot_b', name: 'Beta' }, active_robot: 'bot_b', robots: [{ id: 'bot_b', name: 'Beta', model: 'neato_d3_d7' }] }, 'bot_b');
+  const postSw = swCtx.sandbox.loadRobots();
+  const postSeq = vm.runInContext('activeRobotsLoadSeq', swCtx.sandbox);
+  swResolvers[0]({ ok: true, json: async () => ({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'Old', model: 'neato_d3_d7' }], tuning_schema: [] }) });
+  await preSw;
+  assert.equal(vm.runInContext('activeRobotsLoadSeq', swCtx.sandbox), postSeq);
+  swResolvers[1]({ ok: true, json: async () => ({ active_robot: 'bot_b', robots: [{ id: 'bot_b', name: 'Beta Fresh', model: 'neato_d3_d7' }], tuning_schema: [] }) });
+  await postSw;
+  assert.equal(vm.runInContext('robotsData.robots[0].name', swCtx.sandbox), 'Beta Fresh');
+  // Reopened loading tuning modal preserves toast on success and avoids overwriting empty-list error
+  const rsCtx = loadAppSandbox((url) => {
+    if (url === 'api/robots') return Promise.resolve({ ok: true, json: async () => ({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'Alpha', model: 'neato_d3_d7', tuning: { max_linear_vel: 0.2 } }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', group: 'driving', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }) });
+    return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
+  });
+  vm.runInContext(`tuningModalEpoch = 3; tuningRobotId = '';`, rsCtx.sandbox);
+  rsCtx.getEl('tuning_modal').open = true;
+  await rsCtx.sandbox.finishTuningFullRes({ success: true, tuning: { max_linear_vel: 0.25 } }, 1, 'Tuning saved.', 'Failed', 'bot_a');
+  assert.match(rsCtx.getEl('toast_txt').innerText, /Tuning saved\./);
+  let emptyReopen;
+  const erCtx = loadAppSandbox((url) => {
+    if (url === 'api/robots') return new Promise((r) => { emptyReopen = () => r({ ok: true, json: async () => ({ active_robot: '', robots: [], tuning_schema: [] }) }); });
+    return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
+  });
+  const erOpen = erCtx.sandbox.openTuningModal();
+  const erResync = erCtx.sandbox.resyncInvalidatedTuning('bot_a', 'Tuning saved.');
+  emptyReopen();
+  await Promise.all([erOpen, erResync]);
+  assert.equal(erCtx.getEl('toast_txt').innerText, 'Unable to load robot profiles.');
+  // applyFreshOpenedTuning preserves server _err when newer commit exists
+  const errCtx = loadAppSandbox(() => Promise.resolve({ ok: true, json: async () => ({ success: true }) }));
+  vm.runInContext(`robotsData = { active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'Alpha', model: 'neato_d3_d7' }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', group: 'driving', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }; tuningWriteSeq = 1; lastTuningCommit = { rid: 'bot_a', tuning: { max_linear_vel: 0.3 }, msg: 'Saved', writeSeq: 1 };`, errCtx.sandbox);
+  errCtx.sandbox.applyFreshOpenedTuning({ _err: 'robots.json corrupt' }, { id: 'bot_a', name: 'Alpha' }, 0);
+  assert.match(errCtx.getEl('tuning_status').innerText, /robots\.json corrupt/);
+  // finishResyncTarget failure preserves friendly title without resetting inputs to defaults
+  const ftCtx = loadAppSandbox(() => Promise.resolve({ ok: true, json: async () => ({ success: true }) }));
+  ftCtx.getEl('tn_max_linear_vel').value = '0.35';
+  vm.runInContext(`robotsData = { active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'Alpha', model: 'neato_d3_d7' }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', group: 'driving', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }; tuningModalEpoch = 1;`, ftCtx.sandbox);
+  ftCtx.sandbox.finishResyncTarget(false, 'bot_a', 1, 'Tuning saved.');
+  assert.equal(ftCtx.getEl('tuning_title').textContent, 'Tuning: Alpha');
+  assert.equal(ftCtx.getEl('tn_max_linear_vel').value, '0.35');
+  assert.equal(ftCtx.getEl('tn_max_linear_vel').disabled, true);
+  // restoreMenuModalFocus handles hidden fallback dialog, active ui_dialog, and #btn_onboard_calib
+  let dlgCancelFocused = false, obFocused = false;
+  const mfCtx = loadAppSandbox(() => Promise.resolve({ ok: true, json: async () => ({ success: true }) }));
+  const hiddenBtn = mfCtx.getEl('btn_calib_close');
+  hiddenBtn.closest = (sel) => (sel.includes('dialog:not([open])') ? {} : null);
+  mfCtx.doc.activeElement = hiddenBtn;
+  mfCtx.getEl('ui_dialog').open = true;
+  mfCtx.getEl('ui_dlg_cancel').focus = () => { dlgCancelFocused = true; };
+  mfCtx.sandbox.restoreMenuModalFocus();
+  assert.equal(dlgCancelFocused, true);
+  mfCtx.getEl('ui_dialog').open = false;
+  const obBtn = mfCtx.getEl('btn_onboard_calib');
+  obBtn.focus = () => { obFocused = true; };
+  mfCtx.doc.activeElement = obBtn;
+  mfCtx.sandbox.openCalib();
+  mfCtx.doc.activeElement = mfCtx.doc.body;
+  mfCtx.sandbox.closeCalib();
+  assert.equal(obFocused, true);
+  }
 });

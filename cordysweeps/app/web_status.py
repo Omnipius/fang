@@ -155,6 +155,7 @@ def create_app():
     mission = CleanMissionRunner(mgr)
     calibrator = KinematicsCalibrator(ROBOT_HOST, ROBOT_PORT, BRIDGE_SWITCH, SUPERVISOR_TOKEN, logger=mgr.get_logger())
     mgr.calibrator = calibrator
+    calibrator.mgr = mgr
     try:
         from robot_profiles import get_active_robot
         from robot_profiles_helpers import has_robots_file

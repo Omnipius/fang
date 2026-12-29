@@ -14,9 +14,9 @@ from web.mission_helpers_ops import (
     close_eco_off_timer, engage_step_outcome, fuel_valid_flag, is_cleaning_active_status,
     log_motors_off_if_was_on, maybe_append_seg_motion, maybe_call_on_poll,
     maybe_cancel_nav, maybe_note_brush_on, maybe_publish_mqtt, maybe_sync_brush_zone,
-    motors_low_flag, poll_recharge_reading, recharge_chg_txt, record_good_fuel,
+    motors_low_flag, poll_recharge_reading, recharge_chg_txt, recharge_dock_blocked_msg, record_good_fuel,
     restore_profile_if_running, safe_call_driver, safe_remove_path, send_stop_paths,
-    should_track_eco, step_wait_nav_deadline, transit_dist_or_zero, wait_nav_pause,
+    should_track_eco, step_wait_nav_deadline, transit_dist_or_zero, undock_if_on_dock, wait_nav_pause,
 )
 from web.mission_ops_helpers import battery_glitch_hit, engage_blocked, estimate_dock_return_dist_m, fuel_display_tag, pose3_valid, recharge_ready_eval, status_pose
 from web.mission_phase_helpers import disconnect_abort_reason, resume_goal_outcome, should_skip_motor_off, valid_fuel_percent
@@ -375,13 +375,7 @@ class MissionHelpersMixin:
         return True
 
     def _undock_if_on_dock(self) -> bool:
-        if self.mgr.get_live_state(force=True)["status"].get("ext_pwr", 0) != 1:
-            return True
-        ur = self.mgr.call_driver("POST", "/internal/undock", timeout=35.0)
-        if not ur.get("success"):
-            self.mgr.get_logger().error(f"Resume undock failed: {ur.get('message')}")
-            return False
-        return True
+        return undock_if_on_dock(self.mgr)
 
     def _recharge_and_resume(self, reason: str, target_pct: float = 80.0, max_wait_s: float = 9000.0) -> bool:
         """Dock, fast-charge in standby until target_pct (or complete), then undock to resume mission."""
@@ -433,8 +427,9 @@ class MissionHelpersMixin:
 
     def _maybe_recharge(self, cur: dict, leg_start_ts: float, dock_after: bool, room_metrics: list, vacuum: bool, brush: bool, seg_kind: str = None, seg_label: str = None, remap_mode: bool = False) -> tuple:
         """If recharge is needed and dock_after is enabled, cleanly close segment, recharge, and resume."""
-        from web.standby_helpers import _store_corrupt_or_ros2
-        need, reason = self._check_recharge_needed(cur, leg_start_ts) if (dock_after and not _store_corrupt_or_ros2(getattr(self, "mgr", None))) else (False, "")
+        from web.standby_helpers import _is_ros2_cmd_vel_backend
+        mgr = getattr(self, "mgr", None)
+        need, reason = self._check_recharge_needed(cur, leg_start_ts) if (dock_after and not _is_ros2_cmd_vel_backend(mgr)) else (False, "")
         if not need:
             return ("ok", leg_start_ts, False)
         if remap_mode:
@@ -443,6 +438,9 @@ class MissionHelpersMixin:
         return self._exec_recharge_cycle(leg_start_ts, reason, room_metrics, seg_kind, seg_label)
 
     def _exec_recharge_cycle(self, leg_start_ts: float, reason: str, room_metrics: list, seg_kind, seg_label) -> tuple:
+        if (blk_msg := recharge_dock_blocked_msg(getattr(self, "mgr", None))):
+            self.mgr.get_logger().error(f"Low battery ({reason}) and dock blocked: {blk_msg}")
+            return ("error", f"{reason} ({blk_msg})", False)
         self._close_seg_for_recharge(seg_kind, room_metrics)
         ok = self._recharge_and_resume(reason)
         if self.cancel_ev.is_set():

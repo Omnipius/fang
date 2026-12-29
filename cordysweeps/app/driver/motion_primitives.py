@@ -53,6 +53,7 @@ class MotionPrimitivesMixin:
     def _check_obstacle_interrupt(self, stop_on_obstacle: bool, stop_on_bumper: bool):
         if stop_on_bumper and self.bumper_ev.is_set():
             self.bumper_ev.clear()
+            self._send_line("#STOP_WHEELS")
             return "bumper"
         if stop_on_obstacle and self._obstacle_or_bumper_set():
             self.obstacle_ev.clear()
@@ -64,9 +65,11 @@ class MotionPrimitivesMixin:
     def _check_motion_interrupt(self, stop_on_obstacle: bool, stop_on_bumper: bool):
         if self.stalled_ev.is_set():
             self.stalled_ev.clear()
+            self._send_line("#STOP_WHEELS")
             return "stalled"
         if self.snag_ev.is_set():
             self.snag_ev.clear()
+            self._send_line("#STOP_WHEELS")
             return "snag"
         return self._check_obstacle_interrupt(stop_on_obstacle, stop_on_bumper)
 

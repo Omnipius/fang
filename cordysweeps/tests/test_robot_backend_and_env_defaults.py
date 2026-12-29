@@ -193,6 +193,75 @@ class RobotBackendAndEnvDefaultsTests(unittest.TestCase):
         rr._sync_active_mgr_fields(mgr, None, {"name": "Bot", "host": "h", "port": 9100, "bridge_switch_entity": "", "model": "neato_d8_d10", "robot_backend": "ros2_cmd_vel", "tuning": {}})
         self.assertEqual((mgr.robot_backend, mgr.last_known_fuel_pct, mgr.standby_fuel_live), ("ros2_cmd_vel", None, False))
 
+    def test_corrupt_store_startup_mission_and_bridge_failsafe(self):
+        import tempfile
+        from unittest.mock import MagicMock
+        from web import config as wcfg, mission_runner as mr
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "robots.json"), "w", encoding="utf-8") as f:
+                f.write("{bad")
+            with patch.dict(os.environ, {"NEATO_DATA_DIR": tmp, "NEATO_ESPHOME_HTTP_SWITCH": ""}, clear=False):
+                fake_mgr = SimpleNamespace(meta={}, latest_status={}, error_state="", mqtt_bridge=None, get_logger=lambda: MagicMock(), capture_snapshot=lambda: None, is_running=lambda: False)
+                runner = mr.CleanMissionRunner(fake_mgr)
+                self.assertIsNone(runner._brush_guard)
+                runner.state = "running"
+                runner._finalize_mission_run = lambda rs: setattr(runner, "state", rs["final_state"])
+                runner._run([], True, True, True)
+                self.assertEqual(runner.state, "error")
+                with patch.object(wcfg, "SUPERVISOR_TOKEN", "tok"), patch.object(wcfg, "BRIDGE_SWITCH", "switch.bot_nav2_bridge"):
+                    self.assertFalse(wcfg._turn_bridge_switch_off(MagicMock(), mgr=None))
+
+    def test_stop_dock_refused_returns_409_and_mgr_reason_forwarded(self):
+        import asyncio
+        import tempfile
+        from unittest.mock import MagicMock
+        from aiohttp import web
+        from kinematics_calibrator import KinematicsCalibrator
+        from web import bridge_op_guards as bog, routes_control_helpers as rch
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "robots.json"), "w", encoding="utf-8") as f:
+                f.write("{bad")
+            ros2_mgr = SimpleNamespace(_robot_target_synced=True, active_robot_id="d8", robot_host="h", robot_port=9100, bridge_switch_entity="", robot_backend="ros2_cmd_vel", is_running=lambda: False, docking_active=False, _dock_cnt=0, calibrator=None, nav_state="standby", stack_mode="standby")
+            with patch.dict(os.environ, {"NEATO_DATA_DIR": tmp}, clear=False):
+                ok, _gen, err = bog.reserve_dock_slot(ros2_mgr, SimpleNamespace(get_status=lambda: {"state": "idle"}))
+                self.assertFalse(ok)
+                self.assertIn("ros2_cmd_vel", err["message"])
+                self.assertIn("ros2_cmd_vel", rch.engaged_dock_err(ros2_mgr)["message"])
+                cal = KinematicsCalibrator("h", 9100, "", "")
+                cal.mgr = ros2_mgr
+                with self.assertRaisesRegex(RuntimeError, "ros2_cmd_vel"):
+                    cal.start_step("spin")
+                standby_ref = rch._stop_dock_result({"success": True}, {"success": False, "message": "Dock blocked", "_status": 409}, running=False)
+                self.assertEqual(standby_ref["_status"], 409)
+                run_ref = rch._stop_dock_result({"success": True}, {"success": False, "message": "Dock blocked", "_status": 409}, running=True)
+                self.assertNotIn("_status", run_ref)
+                self.assertFalse(run_ref["docking"])
+
+                async def _run_h_stop():
+                    app = {"_rc_ctx": {"mgr": ros2_mgr, "mission": MagicMock(cancel=MagicMock()), "start_dock": lambda *_a, **_kw: {"success": False, "message": "Dock blocked", "_status": 409}}}
+                    req = SimpleNamespace(app=app, json=lambda: asyncio.sleep(0, result={"dock": True}))
+                    return await rch.h_stop(req)
+
+                self.assertEqual(asyncio.run(_run_h_stop()).status, 409)
+
+    def test_corrupt_store_recharge_and_undock_safety(self):
+        import tempfile
+        from unittest.mock import MagicMock
+        from web import mission_helpers as mh, mission_helpers_ops as mho
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "robots.json"), "w", encoding="utf-8") as f:
+                f.write("{bad")
+            synced_mgr = SimpleNamespace(_robot_target_synced=True, active_robot_id="b", robot_host="h", robot_port=9100, bridge_switch_entity="switch.bot_nav2_bridge", robot_backend="esp32_bridge", get_live_state=lambda force=False: {"status": {"ext_pwr": 1}}, call_driver=MagicMock(), get_logger=lambda: MagicMock())
+            with patch.dict(os.environ, {"NEATO_DATA_DIR": tmp, "SUPERVISOR_TOKEN": "tok"}, clear=False):
+                self.assertFalse(mho._has_ha_recharge_target(SimpleNamespace(mgr=synced_mgr), os))
+                self.assertFalse(mho.undock_if_on_dock(synced_mgr))
+                synced_mgr.call_driver.assert_not_called()
+                dummy = SimpleNamespace(mgr=synced_mgr, _check_recharge_needed=lambda *_a: (True, "low battery"))
+                dummy._exec_recharge_cycle = lambda *a: mh.MissionHelpersMixin._exec_recharge_cycle(dummy, *a)
+                res = mh.MissionHelpersMixin._maybe_recharge(dummy, {}, 0.0, True, [], True, True)
+                self.assertEqual(res[0], "error")
+                self.assertIn("corrupt", res[1])
+
 
 if __name__ == "__main__":
     unittest.main()
