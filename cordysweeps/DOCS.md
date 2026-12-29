@@ -2,7 +2,7 @@
 
 This add-on pairs Home Assistant OS (`ROS 2 Jazzy` + `Nav2`) with the standalone onboard ESP32 motion controller (`firmware/esp32_bridge/cordysweeps_bridge.h`) for local autonomous navigation, Keep-Out zones, Brush-Off zones, room-by-room boustrophedon cleaning, Quiet Auto-Map, and gentle LIDAR-assisted docking on Neato Gen3 (and experimental Gen2) or generic ROS 2 `/cmd_vel` vacuums.
 
-> **Generation support:** Neato Gen3 (D3/D4/D5/D6/D7/Botvac Connected) is supported with `firmware/esphome/cordysweeps-neato.yaml` (`bridge_gen: "3"`). Neato Gen2 (70/75/80/85/D80/D85) is supported experimentally (`bridge_gen: "2"`) with `#CAPS` probing and `GetErr clear` / `SetMotor ... 0` handling. Generic ROS 2 `/cmd_vel` robots are supported via `robot_backend: ros2_cmd_vel`. Neato Gen4 (D8/D9/D10) is **not currently supported**.
+> **Generation support:** Neato Gen3 (D3/D4/D5/D6/D7/Botvac Connected) is supported with `firmware/esphome/cordysweeps-neato.yaml` (`bridge_gen: "3"`). Neato Gen2 (70/75/80/85/D80/D85) is supported experimentally (`bridge_gen: "2"`) with `#CAPS` probing and `GetErr clear` / `SetMotor ... 0` handling. Generic ROS 2 `/cmd_vel` robots are supported via `robot_backend: ros2_cmd_vel`. Neato Gen4 (D8/D9/D10) is not supported by the ESP32 UART bridge (its model preset is for `ros2_cmd_vel` only).
 
 ## Architecture
 

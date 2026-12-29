@@ -172,7 +172,7 @@ class TestOutlinesKeepoutCacheAndFilletsHomePortability(unittest.TestCase):
         mgr.docking_active = True
         with patch("web.routes_control.is_dock_job_running", return_value=False):
             self.assertTrue(rch.calib_busy(mgr, mission))
-        with patch.object(rf, "_floor_switch_busy", return_value=False), \
+        with patch.object(rf, "_floor_switch_busy_msg", return_value=None), \
                 patch.object(rf, "_floor_exists", return_value=True), \
                 patch.object(rf, "get_active_floor_id", return_value="main_floor"), \
                 patch.object(rf, "activate_floor", side_effect=KeyError("gone")), \

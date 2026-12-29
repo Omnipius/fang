@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Shared atomic lock and busy-state guards for bridge, dock, nav, and sleep operations."""
+
+import threading
+
+
+BRIDGE_OP_LOCK = threading.Lock()
+
+
+def undock_is_active(mgr) -> bool:
+    """Return True while an undock RPC is executing (refcount or legacy flag)."""
+    cnt = getattr(mgr, "_undock_cnt", 0)
+    return (isinstance(cnt, int) and not isinstance(cnt, bool) and cnt > 0) or (getattr(mgr, "_undock_active", False) is True)
+
+
+def bump_bridge_cnt(mgr, attr: str, delta: int) -> None:
+    cur = getattr(mgr, attr, 0)
+    base = cur if (isinstance(cur, int) and not isinstance(cur, bool)) else 0
+    setattr(mgr, attr, max(0, base + delta))
+
+
+def calib_nav_busy_nonblocking(ctx: dict, mgr) -> bool:
+    """Check calibration busy state without issuing HTTP calls inside BRIDGE_OP_LOCK."""
+    from web.routes_floors import _status_is_auto_cal
+    return (
+        getattr(ctx.get("calibrator"), "active", False) is True
+        or getattr(mgr, "calib_active", False) is True
+        or _status_is_auto_cal(getattr(mgr, "latest_status", None))
+    )
+
+
+def bridge_startup_busy_msg_locked(mgr):
+    """Return startup/undock busy reason while caller holds BRIDGE_OP_LOCK."""
+    from web.routes_floors import _nav_starting_active
+    if _nav_starting_active(mgr):
+        return "Wait for bridge startup to finish"
+    if undock_is_active(mgr):
+        return "Wait for undock to finish"
+    return None
+
+
+def bridge_startup_busy_msg(mgr):
+    """Return startup/undock busy reason, acquiring BRIDGE_OP_LOCK."""
+    with BRIDGE_OP_LOCK:
+        return bridge_startup_busy_msg_locked(mgr)
+
+
+def _calib_or_map_busy_msg(ctx: dict, mgr, action: str):
+    if calib_nav_busy_nonblocking(ctx, mgr):
+        return f"Stop hardware calibration before {action}"
+    if getattr(mgr, "stack_mode", "") in ("mapping", "remap"):
+        return f"Stop mapping before {action}"
+    return None
+
+
+def _nav_or_job_busy_msg(ctx: dict, mgr, action: str, block_nav: bool):
+    from web.routes_control import _dock_or_mission_busy
+    if block_nav and getattr(mgr, "nav_state", "") == "navigating":
+        return f"Stop active navigation before {action}"
+    if _dock_or_mission_busy(ctx, mgr):
+        return f"Stop active mission or docking before {action}"
+    return None
+
+
+def bridge_op_state_busy_msg(ctx: dict, mgr, action: str = "changing bridge state", block_nav: bool = True):
+    """Return action-accurate busy reason for bridge, sleep, pose, or nav operations."""
+    return _nav_or_job_busy_msg(ctx, mgr, action, block_nav) or _calib_or_map_busy_msg(ctx, mgr, action)
+
+
+def bridge_op_busy_msg_locked(ctx: dict, action: str = "changing bridge state", check_map_lock: bool = True, block_nav: bool = True):
+    """Return any busy conflict while caller holds BRIDGE_OP_LOCK."""
+    from web.routes_map import _MAPPING_OP_LOCK
+    if check_map_lock and _MAPPING_OP_LOCK.locked():
+        return "Another mapping or floor operation is in progress"
+    mgr = ctx["mgr"]
+    return bridge_startup_busy_msg_locked(mgr) or bridge_op_state_busy_msg(ctx, mgr, action=action, block_nav=block_nav)
+
+
+def sleep_stack_busy_msg(mgr, mission=None):
+    """Return busy reason blocking POST /api/nav2/sleep under BRIDGE_OP_LOCK."""
+    ctx = {"mgr": mgr, "mission": mission, "calibrator": getattr(mgr, "calibrator", None)}
+    with BRIDGE_OP_LOCK:
+        return bridge_op_busy_msg_locked(ctx, action="putting stack to standby")
+
+
+def nav_goal_locked_busy_msg(ctx: dict):
+    """Recheck manual navigation busy state under BRIDGE_OP_LOCK after body parsing."""
+    with BRIDGE_OP_LOCK:
+        return bridge_op_busy_msg_locked(ctx, action="navigating", check_map_lock=True, block_nav=False)
+
+
+def initialpose_locked_busy_msg(ctx: dict):
+    """Recheck set-pose busy state under BRIDGE_OP_LOCK (caller holds _MAPPING_OP_LOCK)."""
+    with BRIDGE_OP_LOCK:
+        return bridge_op_busy_msg_locked(ctx, action="setting pose", check_map_lock=False, block_nav=True)
+
+
+def _dock_map_or_cal_busy(mgr, mission):
+    from web.routes_map import _MAPPING_OP_LOCK
+    if _MAPPING_OP_LOCK.locked():
+        return "Another mapping or floor operation is in progress"
+    if (b := bridge_startup_busy_msg_locked(mgr)) is not None:
+        return b
+    ctx = {"mgr": mgr, "mission": mission, "calibrator": getattr(mgr, "calibrator", None)}
+    return _calib_or_map_busy_msg(ctx, mgr, "docking")
+
+
+def reserve_dock_slot(mgr, mission) -> tuple:
+    """Atomically validate dock conflicts and reserve mgr.docking_active under BRIDGE_OP_LOCK."""
+    from web.routes_control import is_dock_job_running
+    with BRIDGE_OP_LOCK:
+        if (busy := _dock_map_or_cal_busy(mgr, mission)) is not None:
+            return False, False, {"success": False, "message": busy, "_status": 409}
+        if getattr(mission, "_starting", False) is True:
+            return False, False, {"success": False, "message": "Wait for cleaning mission startup to finish before docking", "_status": 409}
+        if is_dock_job_running():
+            return False, True, None
+        if getattr(mgr, "docking_active", False) is True:
+            return False, False, {"success": False, "message": "Dock already in progress", "_status": 409}
+        mgr.docking_active = True
+        return True, False, None

@@ -849,10 +849,6 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     return;
   }
 
-  if (is_standalone_injected_stop_ack(line)) {
-    standalone_suppress_replies = 0;
-    standalone_suppress_until_ms = 0;
-  }
   write_uart_line(uart, line);
 }
 

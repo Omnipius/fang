@@ -1882,7 +1882,7 @@ test('Retry real withBusy focus, hidden ancestor check, calib 409 persist, immed
   sandbox.closeCalib();
   assert.equal(vm.runInContext('calibLoadSeq', sandbox), cSeq0 + 1);
   // 5. Stale st.preview does NOT re-appear after clearPlanOverlays on same run_id
-  vm.runInContext(`meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0,0] }; st = { mission: { state: 'idle', run_id: 7 }, preview: { segments: [[[0,0],[1,1],'stripe']] } }; preview = st.preview;`, sandbox);
+  vm.runInContext(`activeCalibFlag = false; meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0,0] }; st = { mission: { state: 'idle', run_id: 7 }, preview: { segments: [[[0,0],[1,1],'stripe']] } }; preview = st.preview;`, sandbox);
   sandbox.toggleRoomSelection('r1');
   assert.equal(vm.runInContext('preview', sandbox), null);
   vm.runInContext(`st.preview = { segments: [[[0,0],[1,1],'stripe']] };`, sandbox);
@@ -4279,4 +4279,14 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.equal(vm.runInContext('st.nav_starting', sandbox), false);
   assert.equal(vm.runInContext('st.undock_active', sandbox), false);
   assert.equal(vm.runInContext('st.keepout_sync.ok', sandbox), true);
+  vm.runInContext('activeCalibFlag = true; st = { stack_mode: "standby", nav_state: "standby", mission: { state: "idle" }, status: {} };', sandbox);
+  assert.equal(sandbox.isRobotBusyForPlan(), true);
+  vm.runInContext('activeCalibFlag = false; deleteOpInFlight = true;', sandbox);
+  assert.equal(sandbox.poseCommitBlocked(), true);
+  vm.runInContext('deleteOpInFlight = false; st = { stack_mode: "standby", nav_state: "standby", mission: { state: "idle" }, status: { engaged: false, ext_pwr: 1 } };', sandbox);
+  sandbox.syncButtonStates();
+  assert.match(getEl('btn_undock').title, /connect bridge first/i);
+  assert.match(getEl('btn_disengage').title, /already in standby/i);
+  assert.match(getEl('btn_pause_resume').title, /start a cleaning mission/i);
+  assert.equal(sandbox.handleStopDockError({ docking: false, dock_error: 'Dock refused' }, false), true);
 });

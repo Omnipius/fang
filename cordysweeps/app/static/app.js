@@ -502,12 +502,18 @@ function handleCallApiFail(url, r, silentToast) {
   setFoot(msg);
   if (!silentToast) showToast(msg);
 }
+function handleStopDockError(r, silentToast) {
+  if (!r || r.docking !== false || !r.dock_error) return false;
+  setFoot(r.dock_error);
+  if (!silentToast) showToast(r.dock_error);
+  return true;
+}
 async function callApi(url, body = null, method = 'POST', reqOpts = {}) {
   const silentToast = !!reqOpts.silentToast;
   try {
     const r = await apiRequest(url, body, method, reqOpts);
     if (r && r.success === false) handleCallApiFail(url, r, silentToast);
-    else if (r && r.message) setFoot(r.message);
+    else if (!handleStopDockError(r, silentToast) && r && r.message) setFoot(r.message);
     void poll();
     return r;
   } catch (e) {
@@ -677,15 +683,32 @@ function syncStopButtonLabel(inMap) {
   stopBtn.innerText = inMap ? 'Stop Map' : 'Stop';
   stopBtn.title = inMap ? 'Stop active mapping run (unsaved progress may be lost)' : 'Stop active cleaning, navigation, and motors';
 }
+function setBtnTitle(id, title) {
+  const el = document.getElementById(id);
+  if (el) el.title = title;
+}
+function dockBtnTitle(f, dockDis) {
+  if (!dockDis) return 'Send the robot back to its charging dock';
+  if (f.dockedEngaged) return 'Robot is already on the dock';
+  if (f.docking) return 'Returning to dock...';
+  return busyLockMsg('returning to dock');
+}
+function pauseBtnTitle(msState, canPause) {
+  if (!canPause) return 'Start a cleaning mission to pause or resume';
+  return msState === 'paused' ? 'Resume the paused cleaning mission' : 'Pause the active cleaning mission';
+}
 function syncNavControlButtons(f) {
   const pauseBtn = document.getElementById('btn_pause_resume');
   if (pauseBtn) pauseBtn.innerText = f.msState === 'paused' ? 'Resume' : 'Pause';
   const canPause = f.msState === 'running' || f.msState === 'paused';
   const canStop = f.active || f.docking || f.inMap || st.nav_state === 'navigating' || f.engaged;
+  const dockDis = f.inMap || f.docking || f.dockedEngaged || f.calibOn || f.floorPending || f.bridgeBusy;
   syncStopButtonLabel(f.inMap);
   setBtnDisabled('btn_pause_resume', !canPause);
+  setBtnTitle('btn_pause_resume', pauseBtnTitle(f.msState, canPause));
   setBtnDisabled('btn_stop_clean', !canStop);
-  setBtnDisabled('btn_dock', f.inMap || f.docking || f.dockedEngaged || f.calibOn || f.floorPending || f.bridgeBusy);
+  setBtnDisabled('btn_dock', dockDis);
+  setBtnTitle('btn_dock', dockBtnTitle(f, dockDis));
 }
 function syncMissionButtons(msState) {
   const flags = missionActionFlags(msState);
@@ -737,7 +760,9 @@ function syncFloorDeleteButton() {
   const btn = document.getElementById('btn_floor_del');
   const floorLocked = floorSwitchInFlight || robotActionsBusy;
   setBtnDisabled('btn_floor_add', floorLocked);
+  setBtnTitle('btn_floor_add', floorLocked ? busyLockMsg('adding floors') : 'Add a new floor');
   setBtnDisabled('btn_floor_rename', floorLocked);
+  setBtnTitle('btn_floor_rename', floorLocked ? busyLockMsg('renaming floors') : 'Rename the active floor');
   if (!btn) return;
   const hasActive = knownFloors.some((fl) => fl.id === activeFloorId);
   const inactiveCount = hasActive ? knownFloors.filter((fl) => fl.id !== activeFloorId).length : 0;
@@ -795,6 +820,11 @@ function robotEditTitle(busy, hasActive) {
   if (busy) return busyLockMsg('editing the active robot');
   return hasActive ? 'Edit active robot' : 'Robot profiles unavailable';
 }
+function syncRobotAddBtn() {
+  const addDis = floorSwitchInFlight || deleteOpInFlight;
+  ['btn_calib', 'btn_tuning', 'btn_onboard_calib', 'btn_robot_add'].forEach((id) => setBtnDisabled(id, addDis));
+  setBtnTitle('btn_robot_add', addDis ? busyLockMsg('adding robots') : 'Add a new robot profile');
+}
 function syncRobotActionButtons() {
   const onlyOne = (Array.isArray(robotsData.robots) ? robotsData.robots : []).length <= 1;
   const hasActive = !!currentRobotObj();
@@ -802,7 +832,7 @@ function syncRobotActionButtons() {
   setRobotBtnState('btn_robot_edit', robotActionsBusy || !hasActive, robotEditTitle(robotActionsBusy, hasActive));
   const dfSel = document.getElementById('robot_default_floor');
   if (dfSel) dfSel.disabled = !hasActive || robotActionsBusy || defaultFloorInFlight;
-  ['btn_calib', 'btn_tuning', 'btn_onboard_calib', 'btn_robot_add'].forEach((id) => setBtnDisabled(id, floorSwitchInFlight || deleteOpInFlight));
+  syncRobotAddBtn();
 }
 function syncFloorSelectLock(flags) {
   const busy = floorSwitchInFlight || deleteOpInFlight || flags.active || flags.stopping || flags.inMap || flags.docking || flags.calibOn || flags.navigating || bridgeOpBusy();
@@ -826,11 +856,28 @@ function canSleepIdleBridge(engaged, inMap, flags) {
   if (sleepBridgeBlocked(inMap, flags)) return false;
   return engaged || isCalibStackAwake();
 }
+function engageBtnTitle(engaged, blocked) {
+  if (engaged) return 'Bridge is already connected';
+  return blocked ? busyLockMsg('connecting bridge') : 'Wake Nav2 and connect to the robot in Test Mode for live scan diagnostics';
+}
+function undockBtnTitle(s, engaged, blocked) {
+  if (blocked) return busyLockMsg('undocking');
+  if (!engaged) return 'Connect bridge first to undock';
+  return isRobotDocked(s) ? 'Drive straight off the charging dock' : 'Robot is not on the dock';
+}
+function disengageBtnTitle(canSleep, inMap, flags) {
+  if (canSleep) return 'Release Test Mode and return Nav2 to low-CPU standby';
+  return sleepBridgeBlocked(inMap, flags) ? busyLockMsg('sleeping bridge') : 'Bridge is already in standby';
+}
 function syncBridgeButtons(s, engaged, inMap, flags) {
   const blocked = sleepBridgeBlocked(inMap, flags);
+  const canSleep = canSleepIdleBridge(engaged, inMap, flags);
   setBtnDisabled('btn_undock', !engaged || !isRobotDocked(s) || blocked);
-  setBtnDisabled('btn_disengage', !canSleepIdleBridge(engaged, inMap, flags));
+  setBtnTitle('btn_undock', undockBtnTitle(s, engaged, blocked));
+  setBtnDisabled('btn_disengage', !canSleep);
+  setBtnTitle('btn_disengage', disengageBtnTitle(canSleep, inMap, flags));
   setBtnDisabled('btn_engage', engaged || blocked);
+  setBtnTitle('btn_engage', engageBtnTitle(engaged, blocked));
 }
 function syncButtonStates() {
   const s = st.status || {}, m = st.mission || {};
@@ -2160,7 +2207,7 @@ function applyPreviewResponse(res) {
   draw();
 }
 function isRobotBusyForPlan() {
-  return isMissionBusyForCalib(st.mission?.state) || isMappingStackMode(st.stack_mode) || !!st.docking_active || st.status?.busy === 'auto_cal' || !!st.calib_active || st.nav_state === 'navigating' || bridgeOpBusy();
+  return isMissionBusyForCalib(st.mission?.state) || isMappingStackMode(st.stack_mode) || !!st.docking_active || isCalibOn() || st.nav_state === 'navigating' || bridgeOpBusy();
 }
 function isPlanOverlayStale(mySeq, myEp) {
   return mySeq !== planOverlaySeq || myEp !== pollEpoch || isRobotBusyForPlan();
@@ -3211,7 +3258,7 @@ function cancelPoseAnimAt(x, y, yaw) {
   animFrom = [x, y, yaw]; animPose = [x, y, yaw]; targetPose = [x, y, yaw];
 }
 function poseCommitBlocked() {
-  return !meta || floorSwitchInFlight || floorReloadDirty || isCalibOn() || isRobotBusyForPlan();
+  return !meta || floorSwitchInFlight || deleteOpInFlight || floorReloadDirty || isCalibOn() || isRobotBusyForPlan();
 }
 function applyPoseDraftResult(x, y, yaw, res, myDrawEp) {
   if (!res || res.success === false) { draw(); return; }
@@ -4775,7 +4822,7 @@ cv.addEventListener('click', async (ev) => {
   if (!pt) return;
   const [wx, wy] = pt;
   if (mode === 'nav') {
-    if (floorSwitchInFlight || floorReloadDirty || isCalibOn() || isRobotBusyForPlan()) {
+    if (floorSwitchInFlight || deleteOpInFlight || floorReloadDirty || isCalibOn() || isRobotBusyForPlan()) {
       setFoot('Navigation unavailable while robot or floor is busy.');
       return;
     }

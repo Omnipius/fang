@@ -56,7 +56,7 @@ VACUUM_MODEL_PRESETS = {
         "tuning": {**_BASE_TUNING, "lane_spacing_m": 0.19, "side_brush_enabled": True},
     },
     "neato_d8_d10": {
-        "id": "neato_d8_d10", "label": "Neato Botvac D8-D10 (D-Shape)", "chassis_shape": "d_shape",
+        "id": "neato_d8_d10", "label": "Neato Botvac D8-D10 (ROS 2 /cmd_vel only)", "chassis_shape": "d_shape",
         "kinematics": {**DEFAULT_KINEMATICS, "chassis_shape": "d_shape", "wall_sensor": "right", "wheel_base_m": 0.2555, "d_front_x": 0.1540, "d_half_w": 0.1680, "d_rear_r": 0.1840, "corner_r": 0.018, "laser_x_offset": -0.0920, "laser_y_offset": 0.0, "brush_width_m": 0.280, "brush_offset_x_m": 0.105},
         "tuning": {**_BASE_TUNING, "lane_spacing_m": 0.19, "side_brush_enabled": True},
     },
@@ -327,6 +327,11 @@ def _sync_model_preset_on_change(r: dict, prev_model: str, payload: dict) -> boo
     r["kinematics"] = preset["kinematics"]
     r["tuning"] = preset["tuning"]
     return True
+
+
+def validate_robot_update(robot_id: str, payload: dict, data_dir: str = None) -> None:
+    from robot_profiles_helpers import validate_robot_update_in_store
+    validate_robot_update_in_store(_ROBOTS_LOCK, _load_or_seed_locked, _find_robot, _apply_robot_meta_updates, robot_id, payload, data_dir)
 
 
 def update_robot(robot_id: str, payload: dict, data_dir: str = None) -> dict:

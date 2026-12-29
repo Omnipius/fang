@@ -687,7 +687,7 @@ inline void parse_charger(esphome::uart::UARTComponent *uart, const std::string 
         ext_pwr = 1;
       } else if (raw_vext < 5.0f) {
         ext_pwr = 0;
-      } else if (raw_ext >= 0) {
+      } else {
         ext_pwr = (raw_ext == 1) ? 1 : 0;
       }
     } else if (raw_ext >= 0) {
@@ -907,10 +907,9 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
   float intr_x_max = t_front + 0.08f;
   int step_hits_fit = 0;
   int step_hits_nofit = 0;
-  const float r_min_cache = lds_min_mm * 0.001f;
-  const float fb_x_min = fminf(0.05f, fmaxf(r_min_cache * 0.5f, t_front - 0.02f));
-  const float intr_x_min = fminf(0.08f, fmaxf(r_min_cache * 0.5f, t_front - 0.02f));
-  const float step_x_min = fminf(0.10f, fmaxf(r_min_cache * 0.5f, t_front - 0.01f));
+  const float fb_x_min = fmaxf(0.05f, t_front - 0.02f);
+  const float intr_x_min = fmaxf(0.08f, t_front - 0.02f);
+  const float step_x_min = fmaxf(0.10f, t_front - 0.01f);
   for (int deg = 0; deg < 360; deg += 2) {
     uint16_t dm = dist_mm[deg];
     if (dm < lds_min_mm || dm > lds_max_mm || is_pillar_blind_deg(deg)) continue;
@@ -921,7 +920,7 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
     float inv_s = 1.0f / (1.0f + 0.5f * u * u);
     float px = (px_raw + py_raw * u) * inv_s;
     float py = (py_raw - px_raw * u) * inv_s;
-    if (px > fb_x_min && fabsf(py + laser_y_offset) <= (d_half_w + 0.005f) && px < lds_scan_front_box_sym) lds_scan_front_box_sym = px;
+    if (px > fb_x_min && fabsf(py + laser_y_offset) <= (d_half_w - 0.005f) && px < lds_scan_front_box_sym) lds_scan_front_box_sym = px;
     float ry_pt = -side_s * (py + laser_y_offset);
     float fb_wall_max = (px > fmaxf(0.06f, t_front - 0.105f)) ? (d_half_w - 0.022f) : (d_half_w - 0.004f);
     if (px > fb_x_min && ry_pt <= fb_wall_max && ry_pt >= -(d_half_w + 0.010f)) {
@@ -1258,7 +1257,7 @@ inline void sniff_standalone_interlocks(esphome::uart::UARTComponent *uart, cons
     vext_v = raw_vext;
     if (raw_vext >= 10.0f) ext_pwr = 1;
     else if (raw_vext < 5.0f) ext_pwr = 0;
-    else if (raw_ext >= 0) ext_pwr = (raw_ext == 1) ? 1 : 0;
+    else ext_pwr = (raw_ext == 1) ? 1 : 0;
   } else if (raw_ext >= 0) {
     ext_pwr = (raw_ext == 1) ? 1 : 0;
     if (ext_pwr == 0) vext_v = 0.0f;
@@ -1292,18 +1291,12 @@ inline bool is_standalone_injected_stop_ack(const std::string &payload) {
   for (size_t i = s; i < e; i++) {
     if (payload[i] == '\r' || payload[i] == '\n') return false;
   }
-  const size_t n = e - s;
-  const char *p = payload.c_str() + s;
-  if (n == 18 && memcmp(p, "SetMotor VacuumOff", 18) == 0) return true;
-  if (n == 21 && memcmp(p, "SetMotor BrushDisable", 21) == 0) return true;
-  if (n == 25 && memcmp(p, "SetMotor SideBrushDisable", 25) == 0) return true;
-  static constexpr const char kZeroStop[] = "SetMotor LWheelDist 0 RWheelDist 0 Speed 0";
-  if (stop_dist_mm <= 0) {
-    return n == (sizeof(kZeroStop) - 1) && memcmp(p, kZeroStop, sizeof(kZeroStop) - 1) == 0;
-  }
+  std::string low = ascii_lower_str(payload.substr(s, e - s));
+  if (low == "setmotor vacuumoff" || low == "setmotor brushdisable" || low == "setmotor sidebrushdisable") return true;
+  if (stop_dist_mm <= 0) return low == "setmotor lwheeldist 0 rwheeldist 0 speed 0";
   char exp_stop[64];
-  int elen = snprintf(exp_stop, sizeof(exp_stop), "SetMotor LWheelDist %d RWheelDist %d Speed 20", stop_dist_mm, stop_dist_mm);
-  return elen > 0 && n == (size_t) elen && memcmp(p, exp_stop, (size_t) elen) == 0;
+  int elen = snprintf(exp_stop, sizeof(exp_stop), "setmotor lwheeldist %d rwheeldist %d speed 20", stop_dist_mm, stop_dist_mm);
+  return elen > 0 && low.size() == (size_t) elen && memcmp(low.c_str(), exp_stop, (size_t) elen) == 0;
 }
 
 inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::string &payload) {

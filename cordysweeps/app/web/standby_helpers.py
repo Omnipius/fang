@@ -144,12 +144,17 @@ def _refresh_ha_locked(mgr, now: float) -> None:
     _apply_ha_charging(mgr, has_pwr, pwr_val, has_chg, chg_val)
 
 
-def _tcp_standby_enabled(mgr) -> bool:
+def _ha_standby_active(sw: str, ov: bool) -> bool:
     from web.config import SUPERVISOR_TOKEN
-    sw, ov = _standby_sw_overridden(mgr)
-    if os.environ.get("NEATO_STANDBY_TCP_POLL", "").strip() != "1":
+    return bool(SUPERVISOR_TOKEN and _has_ha_standby_target(sw, sw_overridden=ov))
+
+
+def _tcp_standby_enabled(mgr) -> bool:
+    raw = os.environ.get("NEATO_STANDBY_TCP_POLL", "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
         return False
-    return not (SUPERVISOR_TOKEN and _has_ha_standby_target(sw, sw_overridden=ov))
+    sw, ov = _standby_sw_overridden(mgr)
+    return False if _ha_standby_active(sw, ov) else (raw == "1" or bool(ov and not sw))
 
 
 def _calibrator_or_handshake_busy(mgr) -> bool:
@@ -196,6 +201,15 @@ def _clear_charging_if_unpowered(mgr, kv: dict) -> None:
         _clear_stale_unpowered_if_charging(mgr, (not has_pwr) and "ChargingActive" in kv and getattr(mgr, "last_known_charging", None) == 1)
 
 
+def _apply_deadband_vext(mgr, kv: dict) -> None:
+    if "ExtPwrPresent" in kv:
+        return
+    chg_on = str(kv.get("ChargingActive", "")).strip() in ("1", "true", "on")
+    mgr.last_known_ext_pwr = None if chg_on else 0
+    if not chg_on:
+        mgr.last_known_charging = 0
+
+
 def _apply_tcp_vext(mgr, kv: dict) -> None:
     vext = parse_ha_float(kv.get("VExtV"))
     if vext is None:
@@ -204,6 +218,8 @@ def _apply_tcp_vext(mgr, kv: dict) -> None:
         mgr.last_known_ext_pwr = 1
     elif vext < 5.0:
         mgr.last_known_ext_pwr = 0
+    else:
+        _apply_deadband_vext(mgr, kv)
 
 
 def _apply_tcp_power_flags(mgr, kv: dict) -> None:

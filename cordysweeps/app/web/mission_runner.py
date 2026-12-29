@@ -275,9 +275,15 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         self._publish_mqtt_state()
         return {"success": True, "message": self.message, "stats": plan["stats"], "keepout_sync": sync_info}
 
-    def _start_job_conflict_err(self, remap_mode: bool):
+    @staticmethod
+    def _is_dock_busy(mgr) -> bool:
         from web.routes_control import is_dock_job_running
-        if (getattr(self.mgr, "docking_active", False) is True) or is_dock_job_running():
+        return (getattr(mgr, "docking_active", False) is True) or is_dock_job_running()
+
+    def _start_job_conflict_err(self, remap_mode: bool):
+        if getattr(self.mgr, "nav_state", "") == "navigating":
+            return {"success": False, "message": "Stop active navigation before starting a cleaning mission", "_status": 409}
+        if self._is_dock_busy(self.mgr):
             return {"success": False, "message": "Stop active docking before starting a cleaning mission", "_status": 409}
         if not remap_mode and getattr(self.mgr, "stack_mode", "") in ("mapping", "remap"):
             return {"success": False, "message": "Stop active mapping before starting a cleaning mission", "_status": 409}

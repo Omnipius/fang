@@ -439,11 +439,11 @@ class Nav2Manager(MappingManagerMixin):
         maybe_persist_pose(self, force=True, expected_floor_id=fid)
 
     def send_nav_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None, line_start: tuple = None, via_points: list = None, mid_goal: bool = False) -> dict:
-        if not self.is_running():
-            return {"success": False, "message": "Connect bridge first"}
-        self.nav_state = "navigating"
-        payload = build_nav_goal_payload(x, y, yaw, has_yaw, mid_goal, goal_id, line_start, via_points)
-        return self.call_driver("POST", "/internal/navigate", payload, timeout=10.0)
+        if not self.is_running(): return {"success": False, "message": "Connect bridge first"}
+        prev, self.nav_state = self.nav_state, "navigating"
+        res = self.call_driver("POST", "/internal/navigate", build_nav_goal_payload(x, y, yaw, has_yaw, mid_goal, goal_id, line_start, via_points), timeout=10.0)
+        if not (isinstance(res, dict) and res.get("success")): self.nav_state = prev
+        return res
 
     def cancel_nav(self):
         if self.is_running():

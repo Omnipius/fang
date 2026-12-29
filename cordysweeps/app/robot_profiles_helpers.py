@@ -377,3 +377,14 @@ def robot_target_changes(existing: dict, body: dict) -> tuple:
         return False, False
     changed = any(_field_changed(existing, body, k) for k in ("host", "port", "bridge_switch_entity", "model"))
     return changed, _field_changed(existing, body, "model")
+
+
+def validate_robot_update_in_store(lock, load_fn, find_fn, apply_fn, robot_id: str, payload: dict, data_dir: str = None) -> None:
+    """Validate a robot profile update against a deepcopy without writing to disk."""
+    import copy
+    with lock:
+        _p, data = load_fn(data_dir)
+        r = find_fn(data, robot_id)
+        if r is None:
+            raise KeyError(f"Robot '{robot_id}' not found")
+        apply_fn(copy.deepcopy(r), payload, data_dir)

@@ -79,67 +79,25 @@ def _calib_nav_busy(ctx: dict, mgr) -> bool:
     return getattr(ctx.get("calibrator"), "active", False) is True or getattr(mgr, "calib_active", False) is True or _auto_cal_busy(mgr)
 
 
-def _calib_nav_busy_nonblocking(ctx: dict, mgr) -> bool:
-    from web.routes_floors import _status_is_auto_cal
-    return (
-        getattr(ctx.get("calibrator"), "active", False) is True
-        or getattr(mgr, "calib_active", False) is True
-        or _status_is_auto_cal(getattr(mgr, "latest_status", None))
-    )
-
-
-def _dock_or_mission_busy(ctx: dict, mgr) -> bool:
-    from web.mission_runner import mission_is_busy
-    return mission_is_busy(ctx.get("mission")) or is_dock_job_running() or (getattr(mgr, "docking_active", False) is True)
-
-
-_BRIDGE_OP_LOCK = threading.Lock()
-
-
-def undock_is_active(mgr) -> bool:
-    """Return True while an undock RPC is executing (refcount or legacy flag)."""
-    cnt = getattr(mgr, "_undock_cnt", 0)
-    return (isinstance(cnt, int) and not isinstance(cnt, bool) and cnt > 0) or (getattr(mgr, "_undock_active", False) is True)
-
-
-def _bump_bridge_cnt(mgr, attr: str, delta: int) -> None:
-    cur = getattr(mgr, attr, 0)
-    base = cur if (isinstance(cur, int) and not isinstance(cur, bool)) else 0
-    setattr(mgr, attr, max(0, base + delta))
-
-
-def _bridge_startup_busy_msg_locked(mgr):
-    from web.routes_floors import _nav_starting_active
-    if _nav_starting_active(mgr):
-        return "Wait for bridge startup to finish"
-    if undock_is_active(mgr):
-        return "Wait for undock to finish"
-    return None
-
-
-def _bridge_op_state_busy_msg(ctx: dict, mgr):
-    if getattr(mgr, "nav_state", "") == "navigating":
-        return "Stop active navigation before changing bridge state"
-    if _calib_nav_busy_nonblocking(ctx, mgr):
-        return "Stop hardware calibration before navigating"
-    if getattr(mgr, "stack_mode", "") in ("mapping", "remap"):
-        return "Stop mapping before navigating"
-    return "Stop active mission or docking before navigating" if _dock_or_mission_busy(ctx, mgr) else None
-
-
-def _bridge_op_busy_msg_locked(ctx: dict):
-    from web.routes_map import _MAPPING_OP_LOCK
-    if _MAPPING_OP_LOCK.locked():
-        return "Another mapping or floor operation is in progress"
-    mgr = ctx["mgr"]
-    return _bridge_startup_busy_msg_locked(mgr) or _bridge_op_state_busy_msg(ctx, mgr)
+from web.bridge_op_guards import (
+    BRIDGE_OP_LOCK as _BRIDGE_OP_LOCK,
+    bridge_op_busy_msg_locked as _bridge_op_busy_msg_locked,
+    bridge_op_state_busy_msg as _bridge_op_state_busy_msg,
+    bridge_startup_busy_msg as _bridge_startup_busy_msg,
+    bridge_startup_busy_msg_locked as _bridge_startup_busy_msg_locked,
+    bump_bridge_cnt as _bump_bridge_cnt,
+    calib_nav_busy_nonblocking as _calib_nav_busy_nonblocking,
+    reserve_dock_slot as _reserve_dock_slot,
+    undock_is_active,
+)
 
 
 def try_begin_bridge_op(ctx: dict, kind: str):
     """Atomically check bridge-op conflicts and reserve _nav_starting_cnt or _undock_cnt."""
     attr = "_nav_starting_cnt" if kind == "engage" else "_undock_cnt"
+    action = "connecting bridge" if kind == "engage" else "undocking"
     with _BRIDGE_OP_LOCK:
-        if (busy := _bridge_op_busy_msg_locked(ctx)) is not None:
+        if (busy := _bridge_op_busy_msg_locked(ctx, action=action)) is not None:
             return busy
         _bump_bridge_cnt(ctx["mgr"], attr, 1)
     return None
@@ -164,11 +122,6 @@ async def run_reserved_bridge_op(ctx: dict, kind: str, fn, *args):
     if (busy := try_begin_bridge_op(ctx, kind)) is not None:
         return web.json_response({"success": False, "message": busy}, status=409)
     return await _json_bg(_exec_reserved_bridge_op, ctx["mgr"], kind, fn, args)
-
-
-def _bridge_startup_busy_msg(mgr):
-    with _BRIDGE_OP_LOCK:
-        return _bridge_startup_busy_msg_locked(mgr)
 
 
 def nav_busy_msg(ctx: dict):
@@ -198,13 +151,14 @@ def _wait_idle_for_stop_dock(mgr, mission, timeout_s: float = 15.0):
 
 
 def _finalize_dock_job(mgr, res: dict, result_holder):
-    mgr.docking_active = False
     if res.get("success"):
         mgr.last_known_ext_pwr = 1
     try:
         mgr.disengage()
     except Exception:
         pass
+    finally:
+        mgr.docking_active = False
     if mgr.mqtt_bridge:
         mgr.mqtt_bridge.publish_state()
     if result_holder is not None:
@@ -256,14 +210,9 @@ def _async_dock_msg(existed: bool) -> dict:
     return {"success": True, "message": "Dock already in progress" if existed else "Returning to dock...", "docking": True}
 
 
-def _reserve_dock_slot(mgr) -> tuple:
-    with _BRIDGE_OP_LOCK:
-        if (busy := _bridge_startup_busy_msg_locked(mgr)) is not None:
-            return False, {"success": False, "message": busy, "_status": 409}
-        already = is_dock_job_running() or (getattr(mgr, "docking_active", False) is True)
-        if not already:
-            mgr.docking_active = True
-        return (not already), None
+def _dock_or_mission_busy(ctx: dict, mgr) -> bool:
+    from web.mission_runner import mission_is_busy
+    return mission_is_busy(ctx.get("mission")) or is_dock_job_running() or (getattr(mgr, "docking_active", False) is True)
 
 
 def _release_dock_slot_if(mgr, cond: bool) -> None:
@@ -283,15 +232,21 @@ def _cancel_and_acquire_dock(mgr, mission, context: str, reserved: bool):
     return wait_t, holder, existed
 
 
-def _start_dock_job(mgr, mission, context: str, blocking: bool = False):
-    reserved, err = _reserve_dock_slot(mgr)
-    if err is not None:
-        return err
-    wait_t, holder, existed = _cancel_and_acquire_dock(mgr, mission, context, reserved)
+def _await_dock_result(wait_t, holder, existed: bool, blocking: bool) -> dict:
     if not blocking:
         return _async_dock_msg(existed)
     wait_t.join()
     return holder[0] if holder else {"success": True, "message": "Dock completed"}
+
+
+def _start_dock_job(mgr, mission, context: str, blocking: bool = False):
+    reserved, existed_pre, err = _reserve_dock_slot(mgr, mission)
+    if err is not None:
+        return err
+    if existed_pre and not blocking:
+        return _async_dock_msg(True)
+    wait_t, holder, existed = _cancel_and_acquire_dock(mgr, mission, context, reserved)
+    return _await_dock_result(wait_t, holder, existed, blocking)
 
 
 def _do_estop(mgr, mission) -> dict:

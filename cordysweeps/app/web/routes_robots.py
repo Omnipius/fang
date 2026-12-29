@@ -213,30 +213,29 @@ def _sync_updated_robot(mgr, calibrator, rid: str, robot: dict, model_chg: bool,
     if listing.get("active_robot") != rid: return
     _sync_active_mgr_fields(mgr, calibrator, robot, clear_draft=model_chg)
     if model_chg: _invalidate_preview(mgr)
+def _robot_edit_busy_msg(mgr, mission, calibrator) -> str:
+    if getattr(calibrator, "active", False) is True: return "Stop active calibration step before editing the active robot"
+    return "Stop active job before editing the active robot" if (mgr is not None and _floor_switch_busy(mgr, mission)) else ""
 def _update_robot_locked(mgr, mission, calibrator, rid: str, body: dict) -> tuple:
-    from web.routes_map import _MAPPING_OP_LOCK
+    from robot_profiles import validate_robot_update; from web.routes_map import _MAPPING_OP_LOCK
     if not _MAPPING_OP_LOCK.acquire(blocking=False): raise RuntimeError("Another mapping or robot operation is in progress")
     try:
+        validate_robot_update(rid, body)
         chg, model_chg = robot_target_changes(_existing_active_robot(rid), body)
-        if chg and (busy := _calib_write_busy_msg(mgr, mission, calibrator)): raise RuntimeError(busy)
+        if chg and (busy := _robot_edit_busy_msg(mgr, mission, calibrator)): raise RuntimeError(busy)
         if chg: _stop_stack_if_running(mgr)
-        robot = update_robot(rid, body)
-        listing = list_robots()
-        _sync_updated_robot(mgr, calibrator, rid, robot, model_chg, listing)
+        robot = update_robot(rid, body); listing = list_robots(); _sync_updated_robot(mgr, calibrator, rid, robot, model_chg, listing)
         return robot, listing
     finally: _MAPPING_OP_LOCK.release()
 
 
 async def _h_robots_update(mgr, mission, calibrator, request):
     body, err = await _read_json_obj_strict(request)
-    if err is not None:
-        return web.json_response({"success": False, "message": err}, status=400)
-    rid = request.match_info["id"]
+    if err is not None: return web.json_response({"success": False, "message": err}, status=400)
     try:
-        robot, listing = await run_bg(_update_robot_locked, mgr, mission, calibrator, rid, body)
+        robot, listing = await run_bg(_update_robot_locked, mgr, mission, calibrator, request.match_info["id"], body)
         return web.json_response({"success": True, "robot": robot, **listing})
-    except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
-        return _err_resp(exc)
+    except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc: return _err_resp(exc)
 
 
 def _delete_robot_locked(mgr, mission, rid: str) -> dict:

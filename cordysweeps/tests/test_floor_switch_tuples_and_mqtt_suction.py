@@ -121,9 +121,15 @@ class TestFloorSwitchTuplesAndMqttSuctionBackend(unittest.TestCase):
                 r404 = await rr._h_robots_activate(mgr, None, cal, _FakeReq({"switch_floor": False}, {"id": "missing"}))
                 self.assertEqual(r404.status, 404)
                 mgr.stop_stack.assert_not_called()
- # PATCH active robot target while running returns 409
-                rupd_busy = await rr._h_robots_update(mgr, None, cal, _FakeReq({"host": "10.0.0.9"}, {"id": "default"}))
-                self.assertEqual(rupd_busy.status, 409)
+ # PATCH active robot target while idle-awake stops stack cleanly (returns 200); while calibrating returns 409
+                rupd_ok = await rr._h_robots_update(mgr, None, cal, _FakeReq({"host": "10.0.0.9"}, {"id": "default"}))
+                self.assertEqual(rupd_ok.status, 200)
+                mgr.stop_stack.assert_called_once()
+                running[0] = True; mgr.stop_stack.reset_mock()
+                cal.active = True
+                rupd_cal = await rr._h_robots_update(mgr, None, cal, _FakeReq({"host": "10.0.0.10"}, {"id": "default"}))
+                self.assertEqual(rupd_cal.status, 409)
+                cal.active = False
  # calibrator.active blocks activate even if mgr.calib_active is False
                 cal.active = True
                 ract_cal = await rr._h_robots_activate(mgr, None, cal, _FakeReq({"switch_floor": False}, {"id": "r2"}))

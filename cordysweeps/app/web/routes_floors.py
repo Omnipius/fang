@@ -330,8 +330,13 @@ def _resolve_floor_switch_prev(floor_id: str) -> tuple:
 
 
 def _floor_switch_busy_msg(mgr, mission):
-    if _nav_starting_active(mgr):
-        return "Wait for bridge startup to finish before switching floors"
+    from web.routes_control import _bridge_startup_busy_msg
+    if (b := _bridge_startup_busy_msg(mgr)) is not None:
+        return f"{b} before switching floors"
+    if getattr(mgr, "nav_state", "") == "navigating":
+        return "Stop active navigation before switching floors"
+    if _dock_or_calib_busy(mgr):
+        return "Stop active docking or calibration before switching floors"
     if _floor_switch_busy(mgr, mission):
         return "Stop active cleaning, pause, or mapping before switching floors"
     return None

@@ -70,7 +70,9 @@ class EspTransportMixin:
     def _direct_tcp_ready(self, turn_on: bool) -> bool:
         return bool(not self.bridge_switch_entity and turn_on and self._tcp_bridge_reachable())
     def _skip_ha_switch(self, turn_on: bool) -> bool:
-        return bool((not self.bridge_switch_entity and self.sup_token) or self._direct_tcp_ready(turn_on))
+        if not self.bridge_switch_entity:
+            return os.environ.get("NEATO_ESPHOME_HTTP_SWITCH", "").strip() != "1" or self._direct_tcp_ready(turn_on)
+        return False
     def ha_switch(self, turn_on: bool):
         if self._skip_ha_switch(turn_on): return
         svc = "turn_on" if turn_on else "turn_off"

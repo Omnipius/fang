@@ -262,18 +262,31 @@ def _side_ray_skip(ranges: list, d: int, blind_sectors) -> bool:
     return not ranges or len(ranges) < 360 or angle_in_blind_sectors(d, blind_sectors)
 
 
+def kin_lat_offset_m(kin) -> float:
+    return float(kin.get("lds_lat_offset_m", 0.0135)) if isinstance(kin, dict) else 0.0135
+
+
+def lds_ray_body_xy(r: float, deg: int, lx_off: float, ly_off: float = 0.0, lat_off: float = 0.0) -> tuple:
+    rad = math.radians(deg)
+    px_raw, py_raw = r * math.cos(rad), r * math.sin(rad)
+    u = (lat_off / r) if (lat_off and r > 1e-6) else 0.0
+    inv_s = 1.0 / (1.0 + 0.5 * u * u) if u else 1.0
+    return lx_off + (px_raw + py_raw * u) * inv_s, ly_off + (py_raw - px_raw * u) * inv_s
+
+
 def side_ray_to_pt(
     ranges: list, d: int, side_sign: int, lx_off: float, d_half_w: float,
     blind_sectors=None, lds_min_m: float = 0.14, lds_max_m: float = 5.05,
     ly_off: float = 0.0, d_front_x: float = 0.17, d_rear_r: float = 0.172,
+    lat_off: float = 0.0,
 ):
     if _side_ray_skip(ranges, d, blind_sectors):
         return None
     r = _valid_range(ranges[d % 360], lds_min_m, lds_max_m)
     if r is None:
         return None
-    px = r * math.cos(math.radians(d)) + lx_off
-    s_py = side_sign * (r * math.sin(math.radians(d)) + ly_off)
+    px, py = lds_ray_body_xy(r, d, lx_off, ly_off, lat_off)
+    s_py = side_sign * py
     return (px, s_py) if _side_pt_in_band(px, s_py, d_half_w, d_front_x, d_rear_r) else None
 
 
