@@ -344,9 +344,17 @@ def _should_poll_tcp(runner, os_mod) -> bool:
     return (not _has_sup_token(os_mod)) or (not _has_ha_fuel_target(mgr, os_mod))
 
 
+def _skip_mission_undock(mgr) -> bool:
+    from driver.robot_backend_ros2 import ros2_undock_service_configured
+    from web.standby_helpers import _is_ros2_cmd_vel_backend
+    if mgr.get_live_state(force=True)["status"].get("ext_pwr", 0) != 1:
+        return True
+    return _is_ros2_cmd_vel_backend(mgr) and not ros2_undock_service_configured()
+
+
 def undock_if_on_dock(mgr) -> bool:
-    from web.standby_helpers import _is_ros2_cmd_vel_backend, undock_backend_blocked_err
-    if mgr.get_live_state(force=True)["status"].get("ext_pwr", 0) != 1 or _is_ros2_cmd_vel_backend(mgr):
+    from web.standby_helpers import undock_backend_blocked_err
+    if _skip_mission_undock(mgr):
         return True
     if (blk := undock_backend_blocked_err(mgr)) is not None:
         mgr.get_logger().error(f"Resume undock blocked: {blk['message']}")

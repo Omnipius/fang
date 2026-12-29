@@ -4,12 +4,14 @@
 
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 _APP_DIR = os.path.join(_REPO_ROOT, "cordysweeps", "app")
@@ -21,6 +23,8 @@ from ros_stubs import install_ros_stubs  # noqa: E402
 
 install_ros_stubs()
 
+from driver.esp_transport import EspTransportMixin  # noqa: E402
+from driver.frame_events import FrameEventsMixin  # noqa: E402
 from driver.frame_parser import FrameParserMixin  # noqa: E402
 from firmware.rooted_vacuum_bridge import (  # noqa: E402
     BridgeProtocolSession,
@@ -28,8 +32,8 @@ from firmware.rooted_vacuum_bridge import (  # noqa: E402
     LoopbackSimAdapter,
     SysfsLinuxAdapter,
 )
-from firmware.rooted_vacuum_bridge.cordysweeps_linux_bridge import _drain_lines  # noqa: E402
-from firmware.rooted_vacuum_bridge.protocol import FRAME_DELIM  # noqa: E402
+from firmware.rooted_vacuum_bridge.cordysweeps_linux_bridge import _drain_lines, _flush_tx_bytes  # noqa: E402
+from web.mission_helpers_ops import _parse_charger_kv  # noqa: E402
 
 
 class _MinimalParser(FrameParserMixin):
@@ -69,12 +73,6 @@ class _MinimalParser(FrameParserMixin):
     def _laser_offset(self):
         return (0.0, 0.0)
 
-    def _publish_scan(self, *_a, **_kw):
-        pass
-
-    def _publish_tilt_clear_scan(self, *_a, **_kw):
-        pass
-
     def get_clock(self):
         return SimpleNamespace(now=lambda: SimpleNamespace(to_msg=lambda: None))
 
@@ -113,133 +111,166 @@ class _RecvBuffer:
         raise AssertionError("Timed out waiting for matching frame")
 
 
+def _write_files(pairs: list) -> None:
+    for path, val in pairs:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fp:
+            fp.write(val)
+
+
+def _step_n(sess, count: int, dt: float = 0.05) -> list:
+    out = []
+    for _ in range(count):
+        out.extend(sess.tick_motion(dt))
+    return out
+
+
 class RootedVacuumBridgeTests(unittest.TestCase):
-    def test_protocol_handshake_and_safety_interlocks(self):
+    def test_wire_protocol_units_and_kv_commands(self):
         ad = LoopbackSimAdapter(ext_pwr=1, fuel_pct=88.5)
         sess = BridgeProtocolSession(ad)
         self.assertEqual(sess.handle_line("#PING"), ["#PONG"])
+        self.assertEqual(sess.handle_line("#KEEPALIVE"), [])
+        self.assertEqual(sess.handle_line("#ROAM_CHECK"), ["#ACK ROAM_CHECK"])
         self.assertIn("proto=3", sess.handle_line("#CAPS")[0])
-        self.assertIn("FuelPercent,88.5", sess.handle_line("GetCharger")[0])
-        self.assertEqual(sess.handle_line("#GEOM2 0.20 0.10 0.70"), ["#ACK GEOM2"])
-        self.assertEqual(sess.handle_line("#PROFILE CLEAN"), ["#ACK PROFILE CLEAN"])
-        self.assertIn("#E BAD_PROFILE", sess.handle_line("#PROFILE NOPE")[0])
-        self.assertEqual(sess.handle_line("#AUTO ON"), ["#ACK AUTO_ON"])
-        self.assertEqual(sess.handle_line("#VAC 70"), ["#ACK VAC"])
-        self.assertEqual(sess.handle_line("#BRUSH 1200"), ["#ACK BRUSH"])
-        self.assertEqual(sess.handle_line("#SIDE_BRUSH 100"), ["#ACK SIDE_BRUSH"])
+        charger = sess.handle_line("GetCharger")[0]
+        self.assertIn("\n", charger)
+        kv_d = EspTransportMixin()._parse_kv(charger)
+        kv_m = _parse_charger_kv(charger)
+        self.assertAlmostEqual(float(kv_d["FuelPercent"]), 88.5)
+        self.assertEqual(kv_d["ExtPwrPresent"], "1")
+        self.assertEqual(kv_m["ExtPwrPresent"], "1")
+        dig = sess.handle_line("GetDigitalSensors")[0]
+        self.assertIn("SNSR_LEFT_WHEEL_EXTENDED,0", dig)
+        self.assertEqual(sess.handle_line("#GEOM2 wb=0.255 max_v=0.18 edge_v=0.09 max_w=0.65 side_brush=0"), ["#ACK GEOM2"])
+        self.assertAlmostEqual(sess.max_lin, 0.18)
+        self.assertAlmostEqual(sess.max_ang, 0.65)
+        self.assertEqual(sess.handle_line("#SIDE_BRUSH 100"), ["#E CAP_DISABLED side_brush"])
+        self.assertEqual(sess.handle_line("#PASSIVE ON"), ["#ACK PASSIVE_ON"])
+        self.assertTrue(sess.streaming_enabled())
+        self.assertEqual(sess.handle_line("#PASSIVE OFF"), ["#ACK PASSIVE_OFF"])
+        self.assertEqual(sess.handle_line("#UART_RECOVER"), ["#ACK UART_RECOVER"])
+
+    def test_protocol_move_rotate_path_and_dock_events(self):
+        ad = LoopbackSimAdapter(ext_pwr=0, fuel_pct=75.0)
+        sess = BridgeProtocolSession(ad)
+        sess.handle_line("#MOVE 100 100 1")
+        ev = _step_n(sess, 25)
+        self.assertIn("#E MOVE_DONE", ev)
+        self.assertAlmostEqual(ad.ox, 0.10, delta=0.02)
+        sess.handle_line("#ROTATE 0.40 0")
+        self.assertAlmostEqual(sess._motion["speed"], sess.max_ang)
+        self.assertIn("#E ROTATE_DONE", _step_n(sess, 20))
+        sess.handle_line("#PATH 1 0.0000 0.20,0.00 0.26,0.00")
+        self.assertEqual(len(sess._path_wps), 2)
+        self.assertIn("#E REACHED", _step_n(sess, 35))
+        sess.handle_line("#DOCK_BACK 100 25 30")
+        self.assertAlmostEqual(sess._motion["speed"], 0.025)
+        sess.handle_line("#DOCK_STEER 0.10 24 80")
+        self.assertAlmostEqual(sess._motion["steer_ang"], 0.10)
+        self.assertIn("#E DOCK_MISS", _step_n(sess, 100))
+        sess.handle_line("#DOCK_BACK 200 25 30")
+        ad.ext_pwr = 1
+        self.assertIn("#E DOCKED", sess.tick_motion(0.05))
+        self.assertEqual(sess.handle_line("#BAD"), ["#E UNKNOWN_CMD #BAD"])
+
+    def test_protocol_hazards_and_driver_cliff_hold(self):
+        ad = LoopbackSimAdapter(ext_pwr=0, fuel_pct=70.0)
+        sess = BridgeProtocolSession(ad)
+        sess.handle_line("#MOVE 500 100")
+        ad.sensors["bmask"] = 2
+        self.assertIn("#E BUMPER 2", sess.tick_motion(0.05))
+        self.assertIsNone(sess._motion)
+        ad.sensors["bmask"] = 0
         ad.sensors["cliff"] = True
-        self.assertIn("#E CLIFF_HOLD", sess.tick_motion(0.05))
+        self.assertIn("#E CLIFF front 0", sess.tick_motion(0.05))
+        self.assertEqual(sess.handle_line("#DOCK_STEER 0.1 24 80"), ["#E CLIFF_HOLD"])
         self.assertEqual(sess.handle_line("#VAC 70"), ["#E MOTOR_INTERLOCK vac"])
-        self.assertEqual(sess.handle_line("#VEL 0.1 0.0"), ["#E CLIFF_HOLD"])
         self.assertEqual(sess.handle_line("#CLEAR_ERR"), ["#ACK CLEAR_ERR"])
         ad.sensors["cliff"] = False
         ad.sensors["wheel_drops"] = True
-        self.assertEqual(sess.handle_line("#MOVE 0.5 0.1"), ["#E WHEEL_DROP"])
-        sess.handle_line("#CLEAR_ERR")
-        ad.sensors["wheel_drops"] = False
-        self.assertEqual(sess.handle_line("#AUTO OFF"), ["#ACK AUTO_OFF"])
-        self.assertEqual(ad.vacuum_pct, 0)
+        self.assertEqual(sess.handle_line("#MOVE 200 100"), ["#E WHEEL_DROP"])
+        # Driver handles #E CLIFF as safety stop while keeping #E CLIFF_HOLD warn-only
+        stamped, woken = [], []
+        drv = SimpleNamespace(
+            vacuum_on=True, brush_on=True, side_brush_on=True, last_error="",
+            _stamp_cliff_hazard=lambda ev: stamped.append(ev),
+            _wake_motion_interlock=lambda: woken.append(True),
+        )
+        FrameEventsMixin._handle_cliff_meta_ev(drv, "CLIFF_HOLD")
+        self.assertTrue(drv.vacuum_on)
+        FrameEventsMixin._handle_cliff_meta_ev(drv, "CLIFF front 0")
+        self.assertFalse(drv.vacuum_on or drv.brush_on or drv.side_brush_on)
+        self.assertEqual(stamped, ["CLIFF front 0"])
+        self.assertEqual(woken, [True])
 
-    def test_protocol_motion_primitives_and_dock(self):
-        ad = LoopbackSimAdapter(ext_pwr=0, fuel_pct=75.0)
-        sess = BridgeProtocolSession(ad)
-        sess.handle_line("#MOVE 0.05 0.20")
-        ev = []
-        for _ in range(15):
-            ev.extend(sess.tick_motion(0.05))
-        self.assertIn("#E MOVE_DONE", ev)
-        sess.handle_line("#ROTATE_REL 0.2 0.7")
-        ev_r = []
-        for _ in range(15):
-            ev_r.extend(sess.tick_motion(0.05))
-        self.assertIn("#E ROTATE_DONE", ev_r)
-        sess.handle_line("#PATH 0.1,0.0;0.12,0.0")
-        ev_p = []
-        for _ in range(25):
-            ev_p.extend(sess.tick_motion(0.05))
-        self.assertIn("#E REACHED", ev_p)
-        sess.handle_line("#DOCK_BACK 0.05")
-        ad.ext_pwr = 1
-        self.assertIn("#E DOCK_OK", sess.tick_motion(0.05))
-        self.assertEqual(sess.handle_line("#STOP_WHEELS"), ["#ACK STOP_WHEELS"])
-        self.assertEqual(sess.handle_line("#STOP"), ["#ACK STOP"])
-        self.assertEqual(sess.handle_line("#DOCK_STEER 0.1 0.04"), [])
-        self.assertEqual(sess.handle_line("#BAD"), ["#E UNKNOWN_CMD #BAD"])
-
-    def test_sysfs_adapter_power_pwm_gpio_and_hw_cmd(self):
+    def test_sysfs_power_ordering_gpio_fail_closed_and_malformed_shim(self):
         with tempfile.TemporaryDirectory() as td:
-            ps_bat = os.path.join(td, "power_supply", "BAT0")
-            ps_ac = os.path.join(td, "power_supply", "AC")
-            os.makedirs(ps_bat)
-            os.makedirs(ps_ac)
-            for path, val in (
-                (os.path.join(ps_bat, "type"), "Battery"),
-                (os.path.join(ps_bat, "capacity"), "82"),
-                (os.path.join(ps_bat, "status"), "Charging"),
-                (os.path.join(ps_bat, "voltage_now"), "16400000"),
-                (os.path.join(ps_ac, "type"), "Mains"),
-                (os.path.join(ps_ac, "online"), "1"),
-            ):
-                with open(path, "w", encoding="utf-8") as fp:
-                    fp.write(val)
-            pwm_vac = os.path.join(td, "vac_pwm")
-            gpio_lf = os.path.join(td, "lfront")
-            gpio_cl = os.path.join(td, "cliff")
-            with open(gpio_lf, "w", encoding="utf-8") as fp:
-                fp.write("1")
-            with open(gpio_cl, "w", encoding="utf-8") as fp:
-                fp.write("0")
+            _write_files([
+                (os.path.join(td, "power_supply", "BAT0", "type"), "Battery"),
+                (os.path.join(td, "power_supply", "BAT0", "capacity"), "100"),
+                (os.path.join(td, "power_supply", "BAT0", "status"), "Full"),
+                (os.path.join(td, "power_supply", "BAT0", "voltage_now"), "16700000"),
+                (os.path.join(td, "power_supply", "USB0", "type"), "Mains"),
+                (os.path.join(td, "power_supply", "USB0", "online"), "1"),
+                (os.path.join(td, "lfront"), "1"),
+                (os.path.join(td, "cliff"), "0"),
+            ])
             ad = SysfsLinuxAdapter(
                 sysfs_root=td,
-                pwm_paths={"vacuum": pwm_vac},
-                gpio_paths={"lfront": gpio_lf, "cliff": (gpio_cl, 1)},
+                pwm_paths={"vacuum": os.path.join(td, "vac_pwm")},
+                gpio_paths={"lfront": os.path.join(td, "lfront"), "cliff": os.path.join(td, "cliff"), "wheel_drop": os.path.join(td, "missing_wd")},
             )
             batt = ad.read_battery()
-            self.assertEqual(batt["fuel_pct"], 82.0)
             self.assertEqual(batt["ext_pwr"], 1)
-            self.assertAlmostEqual(batt["vext_v"], 16.4)
+            self.assertEqual(batt["charging_active"], 0)
+            self.assertAlmostEqual(batt["vext_v"], 16.7)
+            ad._handle_hw_line('{"type":"sensors","cliff":true}')
+            ad._handle_hw_line('{"type":"odom","x":"bad"}')
+            ad._handle_hw_line('{"type":"scan","points":[123]}')
             sensors = ad.read_sensors()
+            self.assertTrue(sensors["cliff"])
+            self.assertTrue(sensors["wheel_drops"])
             self.assertEqual(sensors["bmask"], 2)
-            self.assertFalse(sensors["cliff"])
-            ad.set_vacuum(55)
-            with open(pwm_vac, "r", encoding="utf-8") as fp:
-                self.assertEqual(fp.read().strip(), "55")
-            ad._handle_hw_line('{"type":"odom","x":1.2,"y":0.3,"th":0.4,"vx":0.1,"vth":0.0}')
-            ad._handle_hw_line('{"type":"scan","points":[[0,1000],[90,1500]]}')
-            ad._handle_hw_line("not-json")
-            self.assertAlmostEqual(ad.read_odometry()[0], 1.2)
-            self.assertEqual(ad.read_scan()[0], (0, 1000))
+            ad.hw_cmd = "fake"
+            ad._hw_dead = True
+            self.assertFalse(ad.is_healthy())
+            sess = BridgeProtocolSession(ad)
+            self.assertEqual(sess.tick_motion(0.05), ["#E HW_DISCONNECTED"])
+            ad.hw_cmd = None
             ad.close()
 
-    def test_tcp_loopback_end_to_end_frame_parsing(self):
+    def test_nonblocking_tx_buffer_direct_import_and_deadman_timeout(self):
+        class _BlockingSock:
+            def send(self, _data):
+                raise BlockingIOError("EAGAIN")
+        rem, ok = _flush_tx_bytes(_BlockingSock(), b"#PONG\x1A")
+        self.assertTrue(ok)
+        self.assertEqual(rem, b"#PONG\x1A")
+        script = os.path.join(_REPO_ROOT, "firmware", "rooted_vacuum_bridge", "cordysweeps_linux_bridge.py")
+        proc = subprocess.run([sys.executable, script, "--help"], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
         ad = LoopbackSimAdapter(room_half_m=1.8, ext_pwr=1, fuel_pct=93.0)
-        srv = CordySweepsBridgeServer(ad, host="127.0.0.1", port=0, telem_hz=25.0, scan_hz=10.0)
+        srv = CordySweepsBridgeServer(ad, host="127.0.0.1", port=0, telem_hz=25.0, scan_hz=10.0, deadman_timeout_s=0.5)
         port = srv.start()
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
                 sock.settimeout(0.5)
                 rb = _RecvBuffer(sock)
                 self.assertEqual(rb.cmd("#PING"), "#PONG")
-                self.assertIn("proto=3", rb.cmd("#CAPS"))
-                self.assertIn("FuelPercent,93.0", rb.cmd("GetCharger"))
                 self.assertEqual(rb.cmd("SetLDSRotation On"), "#ACK LDS_ON")
-                self.assertEqual(rb.cmd("#GEOM2 0.22 0.12 0.75"), "#ACK GEOM2")
+                self.assertEqual(rb.cmd("#GEOM2 wb=0.25 max_v=0.22 edge_v=0.12 max_w=0.75"), "#ACK GEOM2")
                 self.assertEqual(rb.cmd("#AUTO ON"), "#ACK AUTO_ON")
                 telem = rb.next_matching(lambda f: f.startswith("#T "))
                 scan = rb.next_matching(lambda f: f.startswith("#S "))
                 parser = _MinimalParser()
-                from unittest.mock import patch as _patch
-                mk_scan = lambda: SimpleNamespace(header=SimpleNamespace(stamp=None, frame_id=""))
-                with _patch("driver.frame_parser.LaserScan", mk_scan):
+                with patch("driver.frame_parser.LaserScan", lambda: SimpleNamespace(header=SimpleNamespace(stamp=None, frame_id=""))):
                     parser._dispatch_frame(telem)
                     parser._dispatch_frame(scan)
                 self.assertTrue(parser.fuel_valid)
                 self.assertAlmostEqual(parser.raw_fuel_pct, 93.0)
-                self.assertEqual(parser.ext_pwr, 1)
                 self.assertGreater(parser.valid_rays, 300)
-                self.assertEqual(rb.cmd("#VAC 60"), "#ACK VAC")
-                self.assertEqual(rb.cmd("#STOP"), "#ACK STOP")
-                self.assertEqual(rb.cmd("#AUTO OFF"), "#ACK AUTO_OFF")
-                self.assertIn(FRAME_DELIM, FRAME_DELIM)
+                time.sleep(0.75)
+                self.assertFalse(srv.session.auto_mode)
         finally:
             srv.stop()

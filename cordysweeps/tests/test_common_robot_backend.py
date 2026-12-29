@@ -144,6 +144,9 @@ class _FakeDriver:
     def create_client(self, _cls, name, callback_group=None):
         return (name, _FakeTriggerClient())
 
+    def get_logger(self):
+        return SimpleNamespace(warning=lambda *_a: None, info=lambda *_a: None)
+
 
 def _make_twist():
     return SimpleNamespace(linear=SimpleNamespace(x=0.0), angular=SimpleNamespace(z=0.0))
@@ -243,20 +246,50 @@ class CommonRobotBackendTests(unittest.TestCase):
             self.assertIn("not supported", undock_abort_reason(drv))
             self.assertTrue(dock_abort_if_unengaged(drv, res))
         env = {"NEATO_ROS2_DOCK_SERVICE": "/dock", "NEATO_ROS2_UNDOCK_SERVICE": "/undock", "NEATO_ROS2_IMU_TOPIC": "/imu"}
+        drv.sub_ros2_imu = object()
         with patch.dict(os.environ, env, clear=False):
             self.assertTrue(maybe_ros2_dock(drv, res) and res.success)
             self.assertTrue(maybe_ros2_undock(drv, res) and res.success)
             self.assertEqual(undock_abort_reason(drv), "")
             self.assertFalse(dock_abort_if_unengaged(drv, res))
             caps = drv.backend.capabilities()
-            self.assertTrue(caps["accel"] and caps["dock_service"] and caps["undock_service"])
-            mgr = SimpleNamespace(_robot_target_synced=True, robot_backend="ros2_cmd_vel")
+            self.assertEqual((caps["accel"], caps["dock_service"], caps["undock_service"]), (True, True, True))
+            mgr = SimpleNamespace(_robot_target_synced=True, robot_backend="ros2_cmd_vel", latest_status={"ext_pwr": 1})
             with patch("robot_tuning_env.active_robot_backend_state", return_value=("ros2_cmd_vel", "")):
                 self.assertIsNone(dock_backend_blocked_err(mgr))
                 self.assertIsNone(undock_backend_blocked_err(mgr))
+                from web.standby_helpers import backend_state_caps, undock_skip_or_err
+                caps_ui = backend_state_caps(mgr)
+                self.assertEqual((caps_ui["ros2_dock_service"], caps_ui["ros2_undock_service"]), (True, True))
+                self.assertEqual(undock_skip_or_err(mgr), (False, ""))
         self.assertFalse(call_ros2_trigger_service(None, "Dock")[0])
         self.assertFalse(call_ros2_trigger_service(_FakeTriggerClient(ready=False), "Dock")[0])
         self.assertFalse(call_ros2_trigger_service(_FakeTriggerClient(done=False), "Dock", timeout_s=0.05)[0])
+
+    def test_ros2_wheel_drop_bumper_delta_tilt_and_robot_validate(self):
+        drv = _FakeDriver()
+        drv.backend = StandardRos2Backend(drv)
+        drv.wheel_drops = True
+        with patch("driver.robot_backend.Twist", _make_twist):
+            self.assertFalse(drv.backend.send_velocity(0.1, 0.0))
+        self.assertFalse(drv.backend.set_vacuum(True, 60)[0])
+        self.assertFalse(drv.backend.set_brush(True, 1000)[0])
+        drv.wheel_drops = False
+        drv.bumpers = {"LSIDE": True, "LFRONT": False, "RFRONT": False, "RSIDE": False, "LLDS": False, "RLDS": False}
+        with patch("driver.robot_backend.Twist", _make_twist):
+            ingest_ros2_bumper(drv.backend, drv, SimpleNamespace(data=3))
+        self.assertTrue(drv.bumper_ev.is_set())
+        drv.engaged, drv.vx, drv.busy_maneuver = True, 0.15, None
+        drv._tilt_hazard_since_ts, drv._last_terrain_hazard_ts = 0.0, -10.0
+        with patch("driver.robot_backend.Twist", _make_twist):
+            ingest_ros2_imu(drv, SimpleNamespace(orientation=SimpleNamespace(x=0.0, y=math.sin(0.12), z=0.0, w=math.cos(0.12))))
+            drv._tilt_hazard_since_ts -= 1.0
+            ingest_ros2_imu(drv, SimpleNamespace(orientation=SimpleNamespace(x=0.0, y=math.sin(0.12), z=0.0, w=math.cos(0.12))))
+        self.assertTrue(drv.snag_ev.is_set())
+        from robot_profiles import validate_robot_update
+        with tempfile.TemporaryDirectory() as td:
+            r = create_robot({"name": "R2", "model": "neato_d8_d10"}, data_dir=td)
+            validate_robot_update(r["id"], {"name": "R2b"}, data_dir=td)
 
     def test_ros2_aux_init_and_scan_resampler(self):
         drv = _FakeDriver()

@@ -482,18 +482,18 @@ class DriverServicesMixin:
         return True, f"Undocked to odom=({self.odom_x:.2f}, {self.odom_y:.2f}), ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V"
 
     def _run_undock_guarded(self, res):
+        from driver.dock_controller_helpers import maybe_ros2_undock, undock_abort_reason
         if hasattr(self, "cancel_active_goal"): self.cancel_active_goal()
         with self.ctrl_lock:
-            if (reason := __import__("driver.dock_controller_helpers", fromlist=["undock_abort_reason"]).undock_abort_reason(self)):
-                res.success, res.message = False, reason; return res
+            if (reason := undock_abort_reason(self)): res.success, res.message = False, reason; return res
             self.busy_maneuver = "undock"
-            try: res.success, res.message = self._run_undock_move()
+            try:
+                if not maybe_ros2_undock(self, res): res.success, res.message = self._run_undock_move()
             except Exception as exc: self.last_error = str(exc); res.success, res.message = False, f"Undock error: {exc}"
             finally: self.busy_maneuver = None
         return res
 
     def srv_undock(self, req, res):
-        from driver.dock_controller_helpers import maybe_ros2_undock, undock_abort_reason
-        if maybe_ros2_undock(self, res): return res
+        from driver.dock_controller_helpers import undock_abort_reason
         if (reason := undock_abort_reason(self)): res.success, res.message = False, reason; return res
         return self._run_undock_guarded(res)

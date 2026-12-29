@@ -484,12 +484,14 @@ class DockControllerMixin:
 
     def srv_dock(self, req, res):
         from driver.dock_controller_helpers import maybe_ros2_dock
-        if maybe_ros2_dock(self, res) or dock_abort_if_unengaged(self, res): return res
+        if dock_abort_if_unengaged(self, res): return res
         self.cancel_active_goal(); self.goal_cancel_ev.clear()
         with self.ctrl_lock:
+            if dock_abort_if_unengaged(self, res): return res
             self.busy_maneuver = "dock_nav"
             try:
-                res.success, res.message = self._run_dock_sequence()
+                if not maybe_ros2_dock(self, res):
+                    res.success, res.message = self._run_dock_sequence()
             except Exception as exc:
                 self.last_error, res.success, res.message = str(exc), False, f"Dock error: {exc}"
             finally:

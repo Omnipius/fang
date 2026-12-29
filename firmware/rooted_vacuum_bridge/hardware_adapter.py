@@ -5,16 +5,17 @@
 import json
 import math
 import os
+import shlex
 import subprocess
 import threading
 
 
-def _read_text_quiet(path: str) -> str:
+def _read_text_quiet(path: str):
     try:
         with open(path, "r", encoding="utf-8") as fp:
             return fp.read().strip()
     except OSError:
-        return ""
+        return None
 
 
 def _write_text_quiet(path: str, val: str) -> bool:
@@ -28,8 +29,10 @@ def _write_text_quiet(path: str, val: str) -> bool:
 
 def _read_int_file(path: str, default: int = 0) -> int:
     raw = _read_text_quiet(path)
+    if not raw:
+        return default
     try:
-        return int(float(raw)) if raw else default
+        return int(float(raw))
     except ValueError:
         return default
 
@@ -48,6 +51,9 @@ def _default_battery() -> dict:
 
 class VacuumHardwareAdapter:
     """Minimal hardware interface implemented for any rooted Linux robot vacuum."""
+
+    def is_healthy(self) -> bool:
+        return True
 
     def capabilities(self) -> dict:
         return {
@@ -96,7 +102,16 @@ class VacuumHardwareAdapter:
 
 
 def _ps_type(ps_dir: str) -> str:
-    return _read_text_quiet(os.path.join(ps_dir, "type")).lower()
+    return (_read_text_quiet(os.path.join(ps_dir, "type")) or "").lower()
+
+
+def _apply_battery_status(out: dict, status: str) -> None:
+    if status == "charging":
+        out["charging_active"], out["ext_pwr"] = 1, 1
+    elif status == "full":
+        out["charging_active"], out["ext_pwr"] = 0, 1
+    elif status in ("discharging", "not charging"):
+        out["charging_active"] = 0
 
 
 def _apply_battery_ps(out: dict, ps_dir: str) -> None:
@@ -106,20 +121,18 @@ def _apply_battery_ps(out: dict, ps_dir: str) -> None:
             out["fuel_pct"] = max(0.0, min(100.0, float(cap)))
         except ValueError:
             pass
-    status = _read_text_quiet(os.path.join(ps_dir, "status")).lower()
-    if status == "charging":
-        out["charging_active"] = 1
-        out["ext_pwr"] = 1
-    elif status == "discharging":
-        out["charging_active"] = 0
+    _apply_battery_status(out, (_read_text_quiet(os.path.join(ps_dir, "status")) or "").lower())
 
 
 def _apply_mains_ps(out: dict, ps_dir: str) -> None:
     online = _read_int_file(os.path.join(ps_dir, "online"), -1)
-    if online in (0, 1):
-        out["ext_pwr"] = online
-        if online == 1 and out["vext_v"] <= 0.0:
-            out["vext_v"] = 19.0
+    if online not in (0, 1):
+        return
+    out["ext_pwr"] = online
+    if online == 0:
+        out["charging_active"] = 0
+    elif out["vext_v"] <= 0.0:
+        out["vext_v"] = 19.0
 
 
 def _apply_voltage_ps(out: dict, ps_dir: str) -> None:
@@ -135,12 +148,15 @@ def _list_power_supplies(sysfs_root: str) -> list:
     return [os.path.join(ps_root, name) for name in sorted(os.listdir(ps_root))]
 
 
-def _read_gpio_bit(spec) -> bool:
-    if isinstance(spec, tuple):
-        path, active_val = spec
-    else:
-        path, active_val = spec, 1
-    return _read_int_file(path, 0) == int(active_val)
+def _read_gpio_bit(spec, default_on_err: bool = False) -> bool:
+    path, active_val = spec if isinstance(spec, tuple) else (spec, 1)
+    raw = _read_text_quiet(path)
+    if raw is None:
+        return bool(default_on_err)
+    try:
+        return int(float(raw)) == int(active_val)
+    except ValueError:
+        return bool(default_on_err)
 
 
 def _parse_odom_msg(msg: dict) -> tuple:
@@ -169,6 +185,33 @@ def _apply_hw_msg(state: dict, lock: threading.Lock, msg: dict) -> None:
             _merge_msg_keys(state["battery"], msg, _default_battery())
 
 
+def _split_hw_cmd(hw_cmd) -> list:
+    return list(hw_cmd) if isinstance(hw_cmd, (list, tuple)) else shlex.split(str(hw_cmd))
+
+
+def _shutdown_subprocess(proc) -> None:
+    if proc is None:
+        return
+    if proc.stdin is not None:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        _terminate_and_reap(proc)
+
+
+def _terminate_and_reap(proc) -> None:
+    proc.terminate()
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=1.0)
+
+
 class SysfsLinuxAdapter(VacuumHardwareAdapter):
     """Generic Linux adapter backed by sysfs power/PWM/GPIO and optional JSON-lines shim."""
 
@@ -178,16 +221,22 @@ class SysfsLinuxAdapter(VacuumHardwareAdapter):
         self.gpio_paths = dict(gpio_paths or {})
         self.hw_cmd = hw_cmd
         self._lock = threading.Lock()
+        self._tx_lock = threading.Lock()
+        self._hw_dead = False
         self._proc = None
         self._rx_thread = None
         self._state = {"odom": (0.0, 0.0, 0.0, 0.0, 0.0), "scan": [], "sensors": _default_sensors(), "battery": _default_battery()}
         if hw_cmd:
             self._start_hw_proc(hw_cmd)
 
+    def is_healthy(self) -> bool:
+        if not self.hw_cmd:
+            return True
+        return (not self._hw_dead) and (self._proc is not None and self._proc.poll() is None)
+
     def _start_hw_proc(self, hw_cmd) -> None:
-        args = hw_cmd if isinstance(hw_cmd, (list, tuple)) else str(hw_cmd).split()
         self._proc = subprocess.Popen(
-            args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
+            _split_hw_cmd(hw_cmd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
         )
         self._rx_thread = threading.Thread(target=self._read_hw_loop, daemon=True)
         self._rx_thread.start()
@@ -195,30 +244,33 @@ class SysfsLinuxAdapter(VacuumHardwareAdapter):
     def _read_hw_loop(self) -> None:
         proc = self._proc
         if proc is None or proc.stdout is None:
+            self._hw_dead = True
             return
         for raw in proc.stdout:
             self._handle_hw_line(raw.strip())
+        self._hw_dead = True
 
     def _handle_hw_line(self, line: str) -> None:
         if not line:
             return
         try:
             msg = json.loads(line)
-        except ValueError:
+            if isinstance(msg, dict):
+                _apply_hw_msg(self._state, self._lock, msg)
+        except (TypeError, ValueError, KeyError, IndexError):
             return
-        if isinstance(msg, dict):
-            _apply_hw_msg(self._state, self._lock, msg)
 
     def _send_hw_cmd(self, payload: dict) -> bool:
         proc = self._proc
         if proc is None or proc.stdin is None or proc.poll() is not None:
             return False
-        try:
-            proc.stdin.write(json.dumps(payload) + "\n")
-            proc.stdin.flush()
-            return True
-        except OSError:
-            return False
+        with self._tx_lock:
+            try:
+                proc.stdin.write(json.dumps(payload) + "\n")
+                proc.stdin.flush()
+                return True
+            except (OSError, ValueError):
+                return False
 
     def capabilities(self) -> dict:
         return {
@@ -236,7 +288,7 @@ class SysfsLinuxAdapter(VacuumHardwareAdapter):
 
     def _overlay_bool_gpio(self, sensors: dict, key: str, out_key: str) -> None:
         if key in self.gpio_paths:
-            sensors[out_key] = _read_gpio_bit(self.gpio_paths[key])
+            sensors[out_key] = bool(sensors.get(out_key)) or _read_gpio_bit(self.gpio_paths[key], default_on_err=True)
 
     def _overlay_gpios(self, sensors: dict) -> None:
         bmask = int(sensors.get("bmask", 0))
@@ -252,16 +304,21 @@ class SysfsLinuxAdapter(VacuumHardwareAdapter):
         self._overlay_gpios(sensors)
         return sensors
 
+    def _apply_ps_entries(self, out: dict, entries: list, kinds: tuple, fn) -> None:
+        for ps_dir, kind in entries:
+            if kind in kinds:
+                fn(out, ps_dir)
+
+    def _apply_battery_entry(self, out: dict, ps_dir: str) -> None:
+        _apply_battery_ps(out, ps_dir)
+        _apply_voltage_ps(out, ps_dir)
+
     def read_battery(self) -> dict:
         with self._lock:
             out = dict(self._state["battery"])
-        for ps_dir in _list_power_supplies(self.sysfs_root):
-            kind = _ps_type(ps_dir)
-            if kind == "battery":
-                _apply_battery_ps(out, ps_dir)
-                _apply_voltage_ps(out, ps_dir)
-            elif kind in ("mains", "usb", "dock"):
-                _apply_mains_ps(out, ps_dir)
+        entries = [(ps_dir, _ps_type(ps_dir)) for ps_dir in _list_power_supplies(self.sysfs_root)]
+        self._apply_ps_entries(out, entries, ("mains", "usb", "dock"), _apply_mains_ps)
+        self._apply_ps_entries(out, entries, ("battery",), self._apply_battery_entry)
         return out
 
     def _write_pwm(self, key: str, value: int) -> None:
@@ -295,8 +352,7 @@ class SysfsLinuxAdapter(VacuumHardwareAdapter):
 
     def close(self) -> None:
         super().close()
-        if self._proc is not None and self._proc.poll() is None:
-            self._proc.terminate()
+        _shutdown_subprocess(self._proc)
 
 
 def _axis_ray_t(pos: float, comp: float, half_w: float) -> float:

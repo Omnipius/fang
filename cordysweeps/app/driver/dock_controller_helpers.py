@@ -155,8 +155,15 @@ def update_dock_odom_target(owner, m: dict, wrap_fn) -> None:
     owner._dock_target_odom_th = wrap_fn(float(getattr(owner, "odom_th", 0.0)) - yaw_err)
 
 
+def _engaged_ready_err(owner) -> str:
+    need_sock = not getattr(getattr(owner, "backend", None), "uses_nav2_controller", False)
+    if not (owner.engaged and owner.auto_mode):
+        return "Engage robot first"
+    return "Engage robot first" if (need_sock and not owner.sock) else ""
+
+
 def _undock_ready_err(owner) -> str:
-    return "" if (owner.engaged and owner.auto_mode and owner.sock) else "Engage robot first"
+    return _engaged_ready_err(owner)
 
 
 def maybe_ros2_undock(owner, res) -> bool:
@@ -169,10 +176,12 @@ def maybe_ros2_undock(owner, res) -> bool:
 
 
 def maybe_ros2_dock(owner, res) -> bool:
-    from driver.robot_backend_ros2 import ros2_dock_service_configured
+    from driver.robot_backend_ros2 import publish_ros2_motors_off, ros2_dock_service_configured
     be = getattr(owner, "backend", None)
     if not (be and getattr(be, "uses_nav2_controller", False) and ros2_dock_service_configured()):
         return False
+    publish_ros2_motors_off(owner)
+    owner.vacuum_on = owner.brush_on = owner.side_brush_on = False
     res.success, res.message = be.call_dock()
     return True
 
@@ -187,7 +196,7 @@ def undock_abort_reason(owner) -> str:
 def _dock_unengaged_msg(owner) -> str:
     if getattr(owner, "wheel_drops", False):
         return "Wheel extended (pickup/drop) active"
-    return "" if (owner.engaged and owner.auto_mode and owner.sock) else "Engage robot first"
+    return _engaged_ready_err(owner)
 
 
 def dock_abort_if_unengaged(owner, res) -> bool:

@@ -246,6 +246,7 @@ def build_state_payload(mgr, mission, since_path_idx: int = None) -> dict:
         "last_motion": mgr.last_motion_summary,
         "preview": _slim_preview(mgr.last_preview) if show_prev else None,
         "last_known_fuel_pct": last_fuel, "last_known_ext_pwr": _ep, "last_known_charging": getattr(mgr, "last_known_charging", None), "last_known_raw_fuel_pct": getattr(mgr, "last_known_raw_fuel_pct", None), "standby_fuel_live": bool(getattr(mgr, "standby_fuel_live", False)), "bridge_switch_dirty": bool(getattr(mgr, "_bridge_switch_dirty", False)),
+        **__import__("web.standby_helpers", fromlist=["backend_state_caps"]).backend_state_caps(mgr),
     }
 
 

@@ -24,7 +24,14 @@ let calibManualDirty = false, calibModelDirty = false, tuningModelDefaults = {},
 let tuningModalEpoch = 0, tuningBusy = false, robotModalEpoch = 0, defaultFloorReqSeq = 0;
 let autoCalActive = false, robotsLoadSeq = 0, tuningRobotId = '', tuningBusyEpoch = 0, tuningOpsInFlight = 0, tuningWriteSeq = 0, tuningCommitEpoch = 0, tuningGlobalResetEpoch = 0, tuningFetchSeq = 0, lastTuningCommit = null, tuningLoaded = false, robotActionsBusy = false, calibBlockedHintShown = false, deleteOpInFlight = false, robotModalWasD8 = false;
 const tuningResetEpoch = {};
-const ROBOT_BACKEND_OPTS = [{ id: 'esp32_bridge', label: 'CordySweeps Bridge (TCP:9100 — ESP32 / Rooted Vacuum)' }, { id: 'ros2_cmd_vel', label: 'ROS 2 Common Transport (/cmd_vel + topics)' }];
+const ROBOT_BACKEND_OPTS = [{ id: 'esp32_bridge', label: 'CordySweeps Bridge (TCP:9100)' }, { id: 'ros2_cmd_vel', label: 'ROS 2 Transport (/cmd_vel)' }];
+function robotBackendLabel(id) {
+  const norm = defaultRobotBackend(id);
+  return (ROBOT_BACKEND_OPTS.find((o) => o.id === norm) || ROBOT_BACKEND_OPTS[0]).label;
+}
+function isRos2BackendState() {
+  return String(st?.robot_backend || '').trim().toLowerCase() === 'ros2_cmd_vel';
+}
 let robotsLoaded = false, defaultFloorInFlight = false, calibPreserveStatus = false, robotsLoadErr = '', robotsRetryAfter = 0, robotsLoadPromise = null, activeRobotsLoadSeq = 0, robotsCommittedSeq = 0, lastTuningOpenFailEp = -1, calibReturnFocusEl = null;
 let calibManualEditSeq = 0, calibModelEditSeq = 0, apiRetryInFlight = false;
 const MANUAL_KIN_LABELS = {
@@ -678,15 +685,20 @@ function missionActionFlags(msState) {
     zoneCount: cleanZoneItems(zones.cleaning_zones).length,
   };
 }
+function syncMapButtons(f) {
+  const r2MapBlock = isRos2BackendState();
+  setBtnDisabled('btn_quiet_remap', f.unmapped || f.mapBlocked || r2MapBlock);
+  setBtnDisabled('btn_map_home', f.mapBlocked || r2MapBlock);
+  setBtnDisabled('btn_onboard_map', f.mapBlocked || r2MapBlock);
+  if (r2MapBlock) ['btn_quiet_remap', 'btn_map_home', 'btn_onboard_map'].forEach((id) => setBtnTitle(id, 'Mapping is not supported on ROS 2 transport'));
+}
 function syncCleanButtons(f) {
   const blocked = f.active || f.stopping || f.inMap || f.unmapped || f.docking || f.calibOn || f.floorPending || f.navigating || f.bridgeBusy;
   setBtnDisabled('btn_clean_sel', blocked || !selectedRooms.size);
   setBtnDisabled('btn_clean_all', blocked || !f.zoneCount);
   setBtnDisabled('btn_preview', blocked || !f.zoneCount || !!planBusyKind);
   setBtnDisabled('btn_sim', blocked || !f.zoneCount || !!planBusyKind);
-  setBtnDisabled('btn_quiet_remap', f.unmapped || f.mapBlocked);
-  setBtnDisabled('btn_map_home', f.mapBlocked);
-  setBtnDisabled('btn_onboard_map', f.mapBlocked);
+  syncMapButtons(f);
   setBtnDisabled('rooms_select_all', !f.zoneCount);
 }
 function syncStopButtonLabel(inMap) {
@@ -700,6 +712,7 @@ function setBtnTitle(id, title) {
   if (el) el.title = title;
 }
 function dockBtnTitle(f, dockDis) {
+  if (isRos2BackendState() && !st.ros2_dock_service) return 'Dock requires a configured ROS 2 service';
   if (f.docking || busyIds.has('btn_dock')) return 'Returning to dock...';
   if (!dockDis) return 'Send the robot back to its charging dock';
   if (f.dockedEngaged) return 'Robot is already on the dock';
@@ -709,12 +722,16 @@ function pauseBtnTitle(msState, canPause) {
   if (!canPause) return 'Start a cleaning mission to pause or resume';
   return msState === 'paused' ? 'Resume the paused cleaning mission' : 'Pause the active cleaning mission';
 }
+function isDockBtnDisabled(f) {
+  if (isRos2BackendState() && !st.ros2_dock_service) return true;
+  return f.inMap || f.docking || f.dockedEngaged || f.calibOn || f.floorPending || f.bridgeBusy || deleteOpInFlight;
+}
 function syncNavControlButtons(f) {
   const pauseBtn = document.getElementById('btn_pause_resume');
   if (pauseBtn) pauseBtn.innerText = f.msState === 'paused' ? 'Resume' : 'Pause';
   const canPause = f.msState === 'running' || f.msState === 'paused';
   const canStop = f.active || f.docking || f.inMap || st.nav_state === 'navigating' || f.engaged;
-  const dockDis = f.inMap || f.docking || f.dockedEngaged || f.calibOn || f.floorPending || f.bridgeBusy || deleteOpInFlight;
+  const dockDis = isDockBtnDisabled(f);
   syncStopButtonLabel(f.inMap);
   setBtnDisabled('btn_pause_resume', !canPause);
   setBtnTitle('btn_pause_resume', pauseBtnTitle(f.msState, canPause));
@@ -747,6 +764,7 @@ function isCalibBlocked(engaged) {
   return isCalibEnvBlocked() || !!engaged || isCalibStackAwake();
 }
 function calibBlockedHint(engaged) {
+  if (isRos2BackendState()) return 'ROS 2 transport — use Manual Calibration or Load Model Defaults.';
   if (bridgeOpBusy()) return 'Wait for bridge operation to finish before calibrating.';
   if (isCalibJobBlocked()) return 'Stop active job before calibrating.';
   if (engaged) return 'Bridge connected — sleep bridge for manual steps, or run Auto-Calibrate All.';
@@ -798,15 +816,18 @@ function relocateFocusFromCalibCancel(cBtn, calibOn) {
   const target = document.getElementById('btn_calib_close') || openModalFallbackBtn();
   if (target && !isElHidden(target) && !target.disabled) target.focus?.();
 }
+function syncCalibStepButtons(r2, blocked) {
+  ['btn_cal_rw', 'btn_cal_fw', 'btn_cal_bw', 'btn_cal_sp'].forEach((id) => {
+    setBtnDisabled(id, r2 || blocked || (id === 'btn_cal_rw' && calibWallSensor === 'none'));
+  });
+}
 function syncCalibButtons(engaged) {
+  const r2 = isRos2BackendState();
   const envBlocked = isCalibEnvBlocked(), blocked = envBlocked || !!engaged || isCalibStackAwake();
   const busy = calibBusyOrLoading(), calibOn = isCalibOn();
   const writeBlocked = blocked || busy;
-  ['btn_cal_rw', 'btn_cal_fw', 'btn_cal_bw', 'btn_cal_sp'].forEach(id => {
-    const noSideSensor = id === 'btn_cal_rw' && calibWallSensor === 'none';
-    setBtnDisabled(id, blocked || noSideSensor);
-  });
-  setBtnDisabled('btn_cal_auto_all', envBlocked);
+  syncCalibStepButtons(r2, blocked);
+  setBtnDisabled('btn_cal_auto_all', r2 || envBlocked);
   setBtnDisabled('btn_cal_load_preset', writeBlocked);
   setBtnDisabled('btn_cal_save_manual', writeBlocked);
   setBtnDisabled('btn_calib_reset', writeBlocked);
@@ -886,13 +907,17 @@ function canSleepIdleBridge(engaged, inMap, flags) {
   return engaged || isCalibStackAwake() || !!st.bridge_switch_dirty;
 }
 function engageBtnTitle(engaged, blocked) {
-  if (engaged) return 'Bridge is already connected';
+  if (engaged) return isRos2BackendState() ? 'Robot is already connected' : 'Bridge is already connected';
   return blocked ? busyLockMsg('connecting bridge') : 'Wake Nav2 and connect to the robot in Test Mode for live scan diagnostics';
 }
-function undockBtnTitle(s, engaged, blocked) {
-  if (blocked) return busyLockMsg('undocking');
-  if (!engaged) return 'Connect bridge first to undock';
+function undockReadyTitle(s, engaged, r2) {
+  if (!engaged) return r2 ? 'Connect robot first to undock' : 'Connect bridge first to undock';
   return isRobotDocked(s) ? 'Drive straight off the charging dock' : 'Robot is not on the dock';
+}
+function undockBtnTitle(s, engaged, blocked) {
+  const r2 = isRos2BackendState();
+  if (r2 && !st.ros2_undock_service) return 'Undock requires a configured ROS 2 service';
+  return blocked ? busyLockMsg('undocking') : undockReadyTitle(s, engaged, r2);
 }
 function isBridgeSwitchDirtyStandby() {
   return !!st.bridge_switch_dirty && !st.status?.engaged && !isCalibStackAwake();
@@ -903,15 +928,25 @@ function disengageBtnTitle(canSleep, inMap, flags) {
   if (sleepBridgeBlocked(inMap, flags, retrySw)) return busyLockMsg(retrySw ? 'retrying switch off' : 'sleeping bridge', retrySw);
   return 'Bridge is already in standby';
 }
+function sleepBtnLabel(r2) {
+  if (isBridgeSwitchDirtyStandby()) return 'Retry Switch Off';
+  return r2 ? 'Standby' : 'Sleep Bridge';
+}
+function syncBridgeButtonLabels() {
+  const r2 = isRos2BackendState();
+  const engBtn = document.getElementById('btn_engage'), disBtn = document.getElementById('btn_disengage');
+  if (engBtn) engBtn.innerText = r2 ? 'Connect Robot' : 'Connect Bridge';
+  if (disBtn) disBtn.innerText = sleepBtnLabel(r2);
+}
 function syncBridgeButtons(s, engaged, inMap, flags) {
   const blocked = sleepBridgeBlocked(inMap, flags);
   const canSleep = canSleepIdleBridge(engaged, inMap, flags);
-  setBtnDisabled('btn_undock', !engaged || !isRobotDocked(s) || blocked);
+  const r2NoUndock = isRos2BackendState() && !st.ros2_undock_service;
+  setBtnDisabled('btn_undock', r2NoUndock || !engaged || !isRobotDocked(s) || blocked);
   setBtnTitle('btn_undock', undockBtnTitle(s, engaged, blocked));
   setBtnDisabled('btn_disengage', !canSleep);
   setBtnTitle('btn_disengage', disengageBtnTitle(canSleep, inMap, flags));
-  const disBtn = document.getElementById('btn_disengage');
-  if (disBtn) disBtn.innerText = isBridgeSwitchDirtyStandby() ? 'Retry Switch Off' : 'Sleep Bridge';
+  syncBridgeButtonLabels();
   setBtnDisabled('btn_engage', engaged || blocked);
   setBtnTitle('btn_engage', engageBtnTitle(engaged, blocked));
 }
@@ -3916,7 +3951,7 @@ async function confirmLoadCalibPreset(model) {
   const cur = currentRobotObj();
   const curBk = defaultRobotBackend(cur?.robot_backend, cur?.model);
   const nextBk = presetBackendFor(cur, model);
-  const bkNote = cur && curBk !== nextBk ? ` It will also switch the transport backend from ${curBk} to ${nextBk}.` : '';
+  const bkNote = cur && curBk !== nextBk ? ` It will also switch the transport backend from ${robotBackendLabel(curBk)} to ${robotBackendLabel(nextBk)}.` : '';
   return showUiDialog('Load Model Defaults', `Load defaults for "${model}"? This will overwrite calibrated kinematics and reset per-robot tuning.${bkNote}`, { mode: 'confirm' });
 }
 function canProceedAfterCalibConfirm(myEp) {
@@ -4194,8 +4229,29 @@ function onRobotModelSelectChange() {
   if (!modelEl || !bkEl) return;
   const nextModel = modelEl.value;
   if (nextModel === 'custom') return;
-  if (nextModel === 'neato_d8_d10') { bkEl.value = 'ros2_cmd_vel'; robotModalWasD8 = true; return; }
-  if (robotModalWasD8) { bkEl.value = backendAfterLeavingD8(findRobotById(robotEditId), nextModel); robotModalWasD8 = false; }
+  if (nextModel === 'neato_d8_d10') { bkEl.value = 'ros2_cmd_vel'; robotModalWasD8 = true; syncRobotBackendFields(); return; }
+  if (robotModalWasD8) { bkEl.value = backendAfterLeavingD8(findRobotById(robotEditId), nextModel); robotModalWasD8 = false; syncRobotBackendFields(); }
+}
+function syncRobotBackendFields() {
+  const isR2 = defaultRobotBackend(elVal('rd_backend')) === 'ros2_cmd_vel';
+  ['rd_host_wrap', 'rd_port_wrap', 'rd_switch_wrap'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.hidden = isR2;
+  });
+  ['rd_host', 'rd_port'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.required = !isR2;
+  });
+  const hint = document.getElementById('rd_backend_hint');
+  if (hint) hint.innerText = isR2
+    ? 'Uses ROS 2 /cmd_vel, /odom, /scan, and optional motor/sensor/dock topics; TCP Host/Port are not used.'
+    : 'Works with ESP32 UART bridges and rooted Linux vacuums (leave Bridge Switch blank for standalone bridges).';
+}
+function wireBackendHintListener(bkEl) {
+  if (bkEl && !bkEl._backendHintWired) {
+    bkEl._backendHintWired = true;
+    bkEl.addEventListener('change', syncRobotBackendFields);
+  }
 }
 function fillRobotModalFields(active) {
   const titleEl = document.getElementById('robot_dlg_title');
@@ -4205,10 +4261,13 @@ function fillRobotModalFields(active) {
   robotModalWasD8 = modelId === 'neato_d8_d10';
   fillSelectOpts(document.getElementById('rd_model'), robotsData.models || [], modelId);
   const bkVal = defaultRobotBackend(active?.robot_backend, modelId);
-  fillSelectOpts(document.getElementById('rd_backend'), ROBOT_BACKEND_OPTS, bkVal);
+  const bkEl = document.getElementById('rd_backend');
+  fillSelectOpts(bkEl, ROBOT_BACKEND_OPTS, bkVal);
   setElValue('rd_backend', bkVal);
+  wireBackendHintListener(bkEl);
   fillSelectOpts(document.getElementById('rd_floor'), knownFloors, floorId, (f) => trimOrFallbackFloor(f.name, f.id));
   fillRobotInputVals(active);
+  syncRobotBackendFields();
 }
 function openRobotModal(editMode) {
   closeMenus();
@@ -4234,12 +4293,13 @@ function elVal(id, fb = '') {
   return document.getElementById(id)?.value || fb;
 }
 function readRobotModalPayload() {
+  const bk = elVal('rd_backend');
+  const isR2 = defaultRobotBackend(bk) === 'ros2_cmd_vel';
   const out = {
     name: elVal('rd_name'), model: elVal('rd_model', 'neato_d3_d7'),
-    host: elVal('rd_host'), port: Number(elVal('rd_port', '9100')),
-    bridge_switch_entity: elVal('rd_switch'), default_floor: elVal('rd_floor', activeFloorId),
+    host: elVal('rd_host') || (isR2 ? 'ros2.local' : ''), port: Number(elVal('rd_port', '9100')) || 9100,
+    bridge_switch_entity: isR2 ? '' : elVal('rd_switch'), default_floor: elVal('rd_floor', activeFloorId),
   };
-  const bk = elVal('rd_backend');
   if (bk) out.robot_backend = bk;
   return out;
 }

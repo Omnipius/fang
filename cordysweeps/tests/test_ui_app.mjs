@@ -4756,6 +4756,23 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.equal(ivCtx.sandbox.defaultRobotBackend('cordysweeps_bridge', 'generic_round'), 'esp32_bridge');
   assert.equal(ivCtx.sandbox.defaultRobotBackend('rooted_bridge', 'generic_round'), 'esp32_bridge');
   assert.equal(ivCtx.sandbox.defaultRobotBackend('tcp_bridge', 'generic_round'), 'esp32_bridge');
+  assert.equal(ivCtx.sandbox.robotBackendLabel('esp32_bridge'), 'CordySweeps Bridge (TCP:9100)');
+  assert.equal(ivCtx.sandbox.robotBackendLabel('ros2_cmd_vel'), 'ROS 2 Transport (/cmd_vel)');
+  // ROS 2 transport state disables mapping, calibration wizard, and unconfigured dock/undock buttons
+  vm.runInContext("st = Object.assign(st || {}, { robot_backend: 'ros2_cmd_vel', ros2_dock_service: false, ros2_undock_service: false });", ivCtx.sandbox);
+  ivCtx.sandbox.syncButtonStates();
+  assert.equal(ivCtx.getEl('btn_map_home').disabled, true);
+  assert.equal(ivCtx.getEl('btn_dock').disabled, true);
+  assert.equal(ivCtx.getEl('btn_undock').disabled, true);
+  assert.equal(ivCtx.getEl('btn_engage').innerText, 'Connect Robot');
+  assert.match(ivCtx.sandbox.calibBlockedHint(false), /ROS 2 transport/);
+  // Robot modal hides host/port/switch and updates hint when switching to ros2_cmd_vel
+  ivCtx.getEl('rd_backend').value = 'ros2_cmd_vel';
+  ivCtx.sandbox.syncRobotBackendFields();
+  assert.equal(ivCtx.getEl('rd_host_wrap').hidden, true);
+  assert.equal(ivCtx.getEl('rd_host').required, false);
+  assert.match(ivCtx.getEl('rd_backend_hint').innerText, /ROS 2/);
+  vm.runInContext("st.robot_backend = 'esp32_bridge';", ivCtx.sandbox);
   // tuningFetchSeq drops stale open GET that resolves after newer resync GET
   const seqResolvers = [];
   const sqCtx = loadAppSandbox((url) => {

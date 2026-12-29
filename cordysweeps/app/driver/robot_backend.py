@@ -217,8 +217,14 @@ class StandardRos2Backend(CommonRobotBackend):
         cancel_follow_path_handle(self.driver)
         return self._publish_twist(0.0, 0.0)
 
+    def _velocity_blocked_wheel_drop(self) -> bool:
+        if not getattr(self.driver, "wheel_drops", False):
+            return False
+        self._publish_twist(0.0, 0.0)
+        return True
+
     def send_velocity(self, lin_x: float, ang_z: float) -> bool:
-        if not self.is_connected():
+        if self._velocity_blocked_wheel_drop() or not self.is_connected():
             return False
         lx, az = float(lin_x), float(ang_z)
         if not (math.isfinite(lx) and math.isfinite(az)):
@@ -228,9 +234,16 @@ class StandardRos2Backend(CommonRobotBackend):
         max_w = float(getattr(d, "max_angular_vel", 0.75))
         return self._publish_twist(max(-max_v, min(max_v, lx)), max(-max_w, min(max_w, az)))
 
+    def _tool_enable_err(self, on: bool) -> str:
+        if not on:
+            return ""
+        if getattr(self.driver, "wheel_drops", False):
+            return "Wheel extended (pickup/drop) active"
+        return "" if self.is_connected() else "Not engaged"
+
     def _set_flag_tool(self, attr: str, on: bool, label: str) -> tuple[bool, str]:
-        if on and not self.is_connected():
-            return False, "Not engaged"
+        if (err := self._tool_enable_err(on)):
+            return False, err
         setattr(self.driver, attr, bool(on))
         return True, (f"{label} ON" if on else f"{label} OFF")
 

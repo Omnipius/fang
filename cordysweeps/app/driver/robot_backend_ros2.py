@@ -35,12 +35,12 @@ def ros2_undock_service_configured() -> bool:
 
 
 def ros2_aux_capabilities(driver) -> dict:
-    """Derive capability flags reflecting configured optional ROS 2 topics/services."""
+    """Derive capability flags reflecting actual created ROS 2 topics and services."""
     return {
-        "accel": bool(_topic_env("NEATO_ROS2_IMU_TOPIC")),
-        "side_brush": bool(getattr(driver, "side_brush_enabled", False) or _topic_env("NEATO_ROS2_SIDE_BRUSH_TOPIC")),
-        "dock_service": ros2_dock_service_configured(),
-        "undock_service": ros2_undock_service_configured(),
+        "accel": getattr(driver, "sub_ros2_imu", None) is not None,
+        "side_brush": bool(getattr(driver, "side_brush_enabled", False)),
+        "dock_service": getattr(driver, "cli_ros2_dock", None) is not None or ros2_dock_service_configured(),
+        "undock_service": getattr(driver, "cli_ros2_undock", None) is not None or ros2_undock_service_configured(),
     }
 
 
@@ -96,37 +96,52 @@ def _bumper_state_from_mask(bmask: int) -> dict:
     return {k: bool(bmask & (1 << idx)) for idx, k in enumerate(_BUMPER_KEYS)}
 
 
-def _any_bumper_active(bumpers: dict) -> bool:
-    return any(bool(bumpers.get(k)) for k in _BUMPER_KEYS)
+def _bumpers_to_mask(bumpers: dict) -> int:
+    return sum((1 << idx) for idx, k in enumerate(_BUMPER_KEYS) if bool(bumpers.get(k)))
+
+
+def _set_hazard_events(driver) -> None:
+    for ev_name in ("obstacle_ev", "goal_cancel_ev", "move_done_ev", "rotate_done_ev", "dock_ev"):
+        ev = getattr(driver, ev_name, None)
+        if ev is not None:
+            ev.set()
+
+
+def _halt_ros2_hazard(backend, driver, err_msg: str) -> None:
+    if hasattr(backend, "stop_wheels"):
+        backend.stop_wheels()
+    publish_ros2_motors_off(driver)
+    driver.vacuum_on = driver.brush_on = driver.side_brush_on = False
+    if not getattr(driver, "last_error", ""):
+        driver.last_error = err_msg
+    _set_hazard_events(driver)
+    if hasattr(driver, "_notify_motion"):
+        driver._notify_motion()
 
 
 def ingest_ros2_bumper(backend, driver, msg) -> None:
-    """Ingest std_msgs/Int32 bumper bitmask (bits 0..5) and halt on new contact."""
+    """Ingest std_msgs/Int32 bumper bitmask (bits 0..5) and halt on newly pressed contact."""
     bmask = _parse_bumper_mask(msg)
-    was_any = _any_bumper_active(getattr(driver, "bumpers", None) or {})
+    prev_mask = _bumpers_to_mask(getattr(driver, "bumpers", None) or {})
     if hasattr(driver, "_update_front_bumper_onsets"):
         driver._update_front_bumper_onsets(bmask, time.monotonic())
     driver.bumpers = _bumper_state_from_mask(bmask)
-    if bmask and not was_any:
+    if bmask & ~prev_mask:
         _stop_and_notify(backend, driver, "bumper_ev")
 
 
 def ingest_ros2_cliff(backend, driver, msg) -> None:
-    """Ingest std_msgs/Bool cliff trigger and halt wheels on hazard."""
-    if not bool(getattr(msg, "data", False)):
-        return
-    _stop_and_notify(backend, driver, "obstacle_ev")
+    """Ingest std_msgs/Bool cliff trigger, halting wheels/motors and aborting motion."""
+    if bool(getattr(msg, "data", False)):
+        _halt_ros2_hazard(backend, driver, "Cliff hazard detected")
 
 
 def ingest_ros2_wheel_drop(backend, driver, msg) -> None:
     """Ingest std_msgs/Bool wheel-drop state, halting and latching an error when active."""
     active = bool(getattr(msg, "data", False))
     driver.wheel_drops = active
-    if not active:
-        return
-    if not getattr(driver, "last_error", ""):
-        driver.last_error = "Wheel extended (pickup/drop) triggered safe stop"
-    _stop_and_notify(backend, driver, "obstacle_ev")
+    if active:
+        _halt_ros2_hazard(backend, driver, "Wheel extended (pickup/drop) triggered safe stop")
 
 
 def ingest_ros2_imu(driver, msg) -> None:
@@ -144,10 +159,27 @@ def ingest_ros2_imu(driver, msg) -> None:
     _check_imu_tilt_hazard(driver)
 
 
+def _ros2_motion_active(driver) -> bool:
+    if not getattr(driver, "engaged", False):
+        return False
+    moving = abs(float(getattr(driver, "vx", 0.0))) > 0.015 or abs(float(getattr(driver, "vth", 0.0))) > 0.05
+    return moving or getattr(driver, "nav_state", "") == "navigating"
+
+
 def _check_imu_tilt_hazard(driver) -> None:
-    if hasattr(driver, "snag_ev") and hasattr(driver, "move_done_ev") and hasattr(driver, "_send_line"):
-        from driver.localization_helpers import check_direct_tilt_hazard
-        check_direct_tilt_hazard(driver, time.monotonic())
+    if not (hasattr(driver, "snag_ev") and hasattr(driver, "move_done_ev") and _ros2_motion_active(driver)):
+        return
+    from driver.localization_helpers import calibrated_tilt_deg, eval_sustained_tilt_hazard, trip_terrain_hazard
+    now_c = time.monotonic()
+    tripped, reason, since = eval_sustained_tilt_hazard(
+        calibrated_tilt_deg(driver), float(getattr(driver, "_tilt_hazard_since_ts", 0.0)), now_c,
+        1, getattr(driver, "busy_maneuver", None), float(getattr(driver, "_last_terrain_hazard_ts", 0.0)),
+        float(getattr(driver, "terrain_tilt_thresh_deg", 3.5)), bool(getattr(driver, "_in_corner_maneuver", False)),
+    )
+    driver._tilt_hazard_since_ts = since
+    if tripped:
+        publish_ros2_motors_off(driver)
+        trip_terrain_hazard(driver, now_c, reason, log_prefix="ROS 2 IMU tilt")
 
 
 def ingest_ros2_brush_rpm(driver, msg) -> None:
@@ -203,6 +235,24 @@ def _trigger_client_ready(client, label: str, timeout_s: float) -> str:
     return "" if client.wait_for_service(timeout_sec=min(3.0, timeout_s)) else f"{label} ROS 2 service unavailable"
 
 
+def _cleanup_timed_out_future(client, future) -> None:
+    if hasattr(future, "cancel"):
+        future.cancel()
+    if hasattr(client, "remove_pending_request"):
+        try:
+            client.remove_pending_request(future)
+        except Exception:
+            pass
+
+
+def _read_trigger_result(future, label: str) -> tuple:
+    try:
+        res = future.result()
+    except Exception as exc:
+        return False, f"{label} ROS 2 service error: {exc}"
+    return (bool(res.success), str(res.message or "")) if res is not None else (False, f"{label} ROS 2 service returned no result")
+
+
 def call_ros2_trigger_service(client, label: str, timeout_s: float = 15.0) -> tuple:
     """Call an optional ROS 2 std_srvs/Trigger client and return ``(success, message)``."""
     if (err := _trigger_client_ready(client, label, timeout_s)):
@@ -210,44 +260,53 @@ def call_ros2_trigger_service(client, label: str, timeout_s: float = 15.0) -> tu
     from std_srvs.srv import Trigger
     future = client.call_async(Trigger.Request())
     if not _wait_future(future, timeout_s):
+        _cleanup_timed_out_future(client, future)
         return False, f"{label} ROS 2 service timed out"
-    res = future.result()
-    return (bool(res.success), str(res.message or "")) if res is not None else (False, f"{label} ROS 2 service returned no result")
+    return _read_trigger_result(future, label)
+
+
+def _import_msg_cls(module: str, attr: str, driver):
+    try:
+        return getattr(__import__(module, fromlist=[attr]), attr)
+    except Exception as exc:
+        log = driver.get_logger() if hasattr(driver, "get_logger") else None
+        if log is not None:
+            log.warning(f"[ROS2_AUX] Skipping {module}.{attr}: {exc}")
+        return None
 
 
 def _try_make_pub(driver, msg_cls, env_name: str, attr: str) -> None:
     topic = _topic_env(env_name)
-    setattr(driver, attr, driver.create_publisher(msg_cls, topic, 10) if topic else None)
+    setattr(driver, attr, driver.create_publisher(msg_cls, topic, 10) if (topic and msg_cls) else None)
 
 
 def _try_make_sub(driver, msg_cls, env_name: str, attr: str, cb) -> None:
     topic = _topic_env(env_name)
-    setattr(driver, attr, driver.create_subscription(msg_cls, topic, cb, 10, callback_group=driver.cb_group) if topic else None)
+    setattr(driver, attr, driver.create_subscription(msg_cls, topic, cb, 10, callback_group=driver.cb_group) if (topic and msg_cls) else None)
 
 
 def _try_make_cli(driver, srv_cls, env_name: str, attr: str) -> None:
     name = _topic_env(env_name)
-    setattr(driver, attr, driver.create_client(srv_cls, name, callback_group=driver.cb_group) if name else None)
+    setattr(driver, attr, driver.create_client(srv_cls, name, callback_group=driver.cb_group) if (name and srv_cls) else None)
 
 
 def init_ros2_aux_interfaces(driver, backend) -> None:
     """Create optional ROS 2 motor publishers, sensor subscriptions, and dock/undock clients."""
-    try:
-        from sensor_msgs.msg import Imu
-        from std_msgs.msg import Bool, Float32, Int32
-        from std_srvs.srv import Trigger
-    except Exception:
-        return
-    _try_make_pub(driver, Float32, "NEATO_ROS2_VACUUM_TOPIC", "pub_ros2_vacuum")
-    _try_make_pub(driver, Float32, "NEATO_ROS2_BRUSH_TOPIC", "pub_ros2_brush")
-    _try_make_pub(driver, Bool, "NEATO_ROS2_SIDE_BRUSH_TOPIC", "pub_ros2_side_brush")
-    _try_make_sub(driver, Int32, "NEATO_ROS2_BUMPER_TOPIC", "sub_ros2_bumper", lambda m: ingest_ros2_bumper(backend, driver, m))
-    _try_make_sub(driver, Bool, "NEATO_ROS2_CLIFF_TOPIC", "sub_ros2_cliff", lambda m: ingest_ros2_cliff(backend, driver, m))
-    _try_make_sub(driver, Bool, "NEATO_ROS2_WHEEL_DROP_TOPIC", "sub_ros2_wheel_drop", lambda m: ingest_ros2_wheel_drop(backend, driver, m))
-    _try_make_sub(driver, Imu, "NEATO_ROS2_IMU_TOPIC", "sub_ros2_imu", lambda m: ingest_ros2_imu(driver, m))
-    _try_make_sub(driver, Float32, "NEATO_ROS2_BRUSH_RPM_TOPIC", "sub_ros2_brush_rpm", lambda m: ingest_ros2_brush_rpm(driver, m))
-    _try_make_cli(driver, Trigger, "NEATO_ROS2_DOCK_SERVICE", "cli_ros2_dock")
-    _try_make_cli(driver, Trigger, "NEATO_ROS2_UNDOCK_SERVICE", "cli_ros2_undock")
+    f32 = _import_msg_cls("std_msgs.msg", "Float32", driver)
+    bmsg = _import_msg_cls("std_msgs.msg", "Bool", driver)
+    i32 = _import_msg_cls("std_msgs.msg", "Int32", driver)
+    imu = _import_msg_cls("sensor_msgs.msg", "Imu", driver)
+    trig = _import_msg_cls("std_srvs.srv", "Trigger", driver)
+    _try_make_pub(driver, f32, "NEATO_ROS2_VACUUM_TOPIC", "pub_ros2_vacuum")
+    _try_make_pub(driver, f32, "NEATO_ROS2_BRUSH_TOPIC", "pub_ros2_brush")
+    _try_make_pub(driver, bmsg, "NEATO_ROS2_SIDE_BRUSH_TOPIC", "pub_ros2_side_brush")
+    _try_make_sub(driver, i32, "NEATO_ROS2_BUMPER_TOPIC", "sub_ros2_bumper", lambda m: ingest_ros2_bumper(backend, driver, m))
+    _try_make_sub(driver, bmsg, "NEATO_ROS2_CLIFF_TOPIC", "sub_ros2_cliff", lambda m: ingest_ros2_cliff(backend, driver, m))
+    _try_make_sub(driver, bmsg, "NEATO_ROS2_WHEEL_DROP_TOPIC", "sub_ros2_wheel_drop", lambda m: ingest_ros2_wheel_drop(backend, driver, m))
+    _try_make_sub(driver, imu, "NEATO_ROS2_IMU_TOPIC", "sub_ros2_imu", lambda m: ingest_ros2_imu(driver, m))
+    _try_make_sub(driver, f32, "NEATO_ROS2_BRUSH_RPM_TOPIC", "sub_ros2_brush_rpm", lambda m: ingest_ros2_brush_rpm(driver, m))
+    _try_make_cli(driver, trig, "NEATO_ROS2_DOCK_SERVICE", "cli_ros2_dock")
+    _try_make_cli(driver, trig, "NEATO_ROS2_UNDOCK_SERVICE", "cli_ros2_undock")
 
 
 def _wrapped_angle_diff(angle_min: float, angle_inc: float, deg: int) -> float:
