@@ -1477,7 +1477,11 @@ inline void brake_and_retract(esphome::uart::UARTComponent *uart, int dL, int dR
     else if (!cliff_hold_active(last_motion_ms)) cliff_retract_hold_until_ms = 0;
   } else {
     retract_hold_until_ms = 0;
-    if (is_cliff_retract || !cliff_hold_active(last_motion_ms)) cliff_retract_hold_until_ms = 0;
+    if (is_cliff_retract) {
+      cliff_retract_hold_until_ms = last_motion_ms + 700u;
+    } else if (!cliff_hold_active(last_motion_ms)) {
+      cliff_retract_hold_until_ms = 0;
+    }
   }
   motors_active = true;
   if (uart) {
@@ -2326,7 +2330,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
         // Keep moving forward smoothly while deflecting away from pure side graze
       } else {
         bool escape_ok = is_bumper_escape_mode(bmask);
-        if (!escape_ok &&
+        if (!escape_ok && !cliff_hold_active(now_ms) &&
             (wheels_moving || v_cmd > 0.01f || fabsf(w_cmd) > 0.05f || ctrl_mode == MODE_PATH ||
              (ctrl_mode == MODE_VEL && (vel_target_v > 0.01f || fabsf(vel_target_w) > 0.05f)) ||
              (ctrl_mode == MODE_MOVE && move_dir > 0.0f) || ctrl_mode == MODE_ROTATE)) {
@@ -2444,7 +2448,7 @@ inline bool handle_cliff_sensor(esphome::uart::UARTComponent *uart, char side_ch
   if (can_retract) {
     brake_and_retract(uart, -35, -35, 60, true);
   } else {
-    brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0);
+    brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0, true);
   }
   rear_clear_until_ms = 0;
   last_reverse_ms = 0;
@@ -3046,10 +3050,55 @@ struct UartRxBodyGuard {
   ~UartRxBodyGuard() { in_uart_rx_body = false; }
 };
 
+inline void sniff_standalone_interlocks(const std::string &payload) {
+  bool seen_drop = false, drop_val = false;
+  int raw_ext = -1;
+  float raw_vext = -1.0f;
+  const char *p = payload.c_str();
+  while (*p) {
+    const char *nl = strchr(p, '\n');
+    size_t llen = nl ? (size_t) (nl - p) : strlen(p);
+    const char *lp = p;
+    size_t ll = llen;
+    while (ll > 0 && (*lp == '\r' || *lp == ' ')) { lp++; ll--; }
+    if (ll > 25 && strncmp(lp, "SNSR_LEFT_WHEEL_EXTENDED,", 25) == 0) {
+      int iv = 0; seen_drop = true;
+      if (parse_strict_int(lp + 25, iv) && iv == 1) drop_val = true;
+    } else if (ll > 26 && strncmp(lp, "SNSR_RIGHT_WHEEL_EXTENDED,", 26) == 0) {
+      int iv = 0; seen_drop = true;
+      if (parse_strict_int(lp + 26, iv) && iv == 1) drop_val = true;
+    } else if (ll > 14 && strncmp(lp, "ExtPwrPresent,", 14) == 0) {
+      int iv = -1;
+      if (parse_strict_int(lp + 14, iv)) raw_ext = iv;
+    } else if (ll > 6 && strncmp(lp, "VExtV,", 6) == 0) {
+      float v = 0.0f;
+      if (parse_finite_float(lp + 6, v)) raw_vext = v;
+    } else if (ll > 19 && strncmp(lp, "ExternalVoltage,mV,", 19) == 0) {
+      float mv = 0.0f;
+      if (parse_finite_float(lp + 19, mv)) { raw_vext = mv * 0.001f; }
+    } else if (ll > 20 && strncmp(lp, "ExternalVoltageInmV,", 20) == 0) {
+      float mv = 0.0f;
+      if (parse_finite_float(lp + 20, mv)) { raw_vext = mv * 0.001f; }
+    }
+    if (!nl) break;
+    p = nl + 1;
+  }
+  if (seen_drop) { raw_wheel_drop = drop_val; wheel_drops = drop_val; }
+  if (raw_vext >= 0.0f) {
+    vext_v = raw_vext;
+    if (raw_vext >= 10.0f) ext_pwr = 1;
+    else if (raw_vext < 5.0f) ext_pwr = 0;
+    else if (raw_ext >= 0) ext_pwr = (raw_ext == 1) ? 1 : 0;
+  } else if (raw_ext >= 0) {
+    ext_pwr = (raw_ext == 1) ? 1 : 0;
+  }
+}
+
 inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::string &payload) {
   UartRxBodyGuard _rx_guard;
   if (client_fd < 0 || payload.empty()) return;
   if (!auto_mode && !passive_mode) {
+    sniff_standalone_interlocks(payload);
     emit_frame(payload);
     return;
   }
@@ -4367,7 +4416,12 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (line == "#STOP_WHEELS") {
     last_motion_ms = esphome::millis();
-    stop_wheels_only(uart);
+    bool cliff_retracting = cliff_hold_active(last_motion_ms) &&
+                            retract_hold_until_ms != 0 &&
+                            ms_before(last_motion_ms, retract_hold_until_ms);
+    if (!cliff_retracting) {
+      stop_wheels_only(uart);
+    }
     ctrl_mode = MODE_IDLE;
     last_reverse_ms = 0;
     move_allow_rear_touch = false;
@@ -5615,6 +5669,7 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
     }
 
     // Confirmed upgrade: pause wheels cleanly (TestMode only), notify driver, schedule two-phase AP switch
+    if (cliff_hold_active(now_ms)) return;
     if (!passive_mode && (wheels_moving || motors_active)) {
       stop_wheels_only(uart);
     }

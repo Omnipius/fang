@@ -178,7 +178,7 @@ def _record_live_power_state(mgr, st: dict) -> None:
         mgr.last_known_ext_pwr = int(ep)
     if ep == 0:
         mgr._dock_snap_ext_pwr, mgr.last_known_charging = 0, 0
-    if "charging_active" in st:
+    elif "charging_active" in st:
         mgr.last_known_charging = int(bool(st.get("charging_active")))
 
 

@@ -802,8 +802,12 @@ function syncDeleteOpLock() {
   if (!deleteOpInFlight) return;
   ['btn_clean_sel', 'btn_clean_all', 'btn_map_home', 'btn_quiet_remap', 'btn_onboard_map', 'draw_save_btn', 'btn_dock', 'btn_preview', 'btn_sim'].forEach((id) => setBtnDisabled(id, true));
 }
+function sleepBridgeBlocked(inMap, flags) {
+  return inMap || flags.active || flags.stopping || flags.docking || flags.calibOn || floorSwitchInFlight || deleteOpInFlight || floorReloadDirty;
+}
 function canSleepIdleBridge(engaged, inMap, flags) {
-  return engaged || (isCalibStackAwake() && !inMap && !flags.docking && !flags.calibOn);
+  if (sleepBridgeBlocked(inMap, flags)) return false;
+  return engaged || isCalibStackAwake();
 }
 function syncButtonStates() {
   const s = st.status || {}, m = st.mission || {};
@@ -1631,7 +1635,10 @@ async function stopMapping() {
     const msg = 'Mapping run already ended.';
     setFoot(msg); showToast(msg); return;
   }
-  await withBusy('btn_stop_map', () => callApi('api/mapping/stop', {}));
+  await withBusy('btn_stop_map', async () => {
+    const r = await callApi('api/mapping/stop', {});
+    if (r) warnKeepoutSync(r);
+  });
 }
 async function loadMetaSafe() {
   try { await loadMeta(); return true; }
@@ -1646,6 +1653,7 @@ async function saveMap() {
   await withBusy('btn_save_map', async () => {
     const r = await callApi('api/mapping/save', {});
     if (!r || r.success === false) return;
+    warnKeepoutSync(r);
     await loadMetaSafe();
     refreshMapImg(buildMapUrl('t=' + Date.now()));
     if (r.dock_calibration) {
@@ -1657,6 +1665,10 @@ async function pauseOrResumeClean() {
   const isPaused = st.mission?.state === 'paused';
   await withBusy('btn_pause_resume', () => callApi(isPaused ? 'api/resume' : 'api/pause', {}));
 }
+async function runStopCleanApi(inMap) {
+  const r = await callApi(inMap ? 'api/mapping/stop' : 'api/stop', {});
+  if (inMap && r) warnKeepoutSync(r);
+}
 async function stopClean() {
   const inMap = isMappingStackMode(st.stack_mode);
   if (inMap && !(await uiConfirm('Stop the active mapping run? Unsaved progress may be lost.'))) return;
@@ -1665,7 +1677,7 @@ async function stopClean() {
     setFoot(msg); showToast(msg); return;
   }
   setFoot(inMap ? 'Stopping mapping run...' : 'Stopping cleaning mission...');
-  await withBusy('btn_stop_clean', () => callApi(inMap ? 'api/mapping/stop' : 'api/stop', {}));
+  await withBusy('btn_stop_clean', () => runStopCleanApi(inMap));
 }
 async function returnToDock() {
   setFoot('Returning to dock...');
@@ -2606,8 +2618,12 @@ function formatHeaderStatus(s, err) {
   if (isRobotDocked(s)) return ['Docked', 'ok'];
   return s.engaged ? ['Ready', 'ok'] : ['Standby', ''];
 }
+function isRobotCharging(s) {
+  if (s.charging_active && s.ext_pwr !== 0) return true;
+  return !isLiveStatus(s) && st.last_known_charging === 1 && st.last_known_ext_pwr !== 0;
+}
 function batteryStatusSuffix(s, hideDocked = false) {
-  if (s.charging_active || (!isLiveStatus(s) && st.last_known_charging === 1 && st.last_known_ext_pwr !== 0)) return ' (Charging)';
+  if (isRobotCharging(s)) return ' (Charging)';
   return (!hideDocked && isRobotDocked(s)) ? ' (Docked)' : '';
 }
 function formatCachedFuelBadge(s, suffix) {

@@ -367,6 +367,19 @@ def set_keepout_sync_state(mgr, ok: bool, msg: str, local_err: bool) -> None:
         _write_keepout_sync_fields(mgr, ok, msg, local_err)
 
 
+def finish_nav_ensure_started(mgr, keep_stack_on_fail: bool) -> dict:
+    """Sync keepout mask after Nav2 wakes; fail closed when reload fails."""
+    import time
+    from web.nav2_manager_helpers import mark_nav_idle
+    sync_res = mgr.sync_keepout_mask()
+    if isinstance(sync_res, dict) and sync_res.get("nav2_reload_ok") is False:
+        if not keep_stack_on_fail:
+            mgr.stop_stack()
+        return {"success": False, "keepout_sync_ok": False, "nav2_reload_ok": False, "message": sync_res.get("message") or "Keepout mask sync failed"}
+    mark_nav_idle(mgr, time.monotonic())
+    return {"success": True, "message": "Nav2 stack active"}
+
+
 def safe_recompute_rooms(mgr, map_pgm: str) -> list:
     """Recompute rooms safely; skip and flag keepout status when zones.json is corrupt."""
     zm = mgr.zones_mgr

@@ -219,9 +219,8 @@ class Nav2Manager(MappingManagerMixin):
         ready, reason = self._wait_driver_ready(timeout_s)
         if not ready:
             return self._fail_ensure_started(timeout_s, reason, keep_stack_on_fail)
-        self.sync_keepout_mask()
-        mark_nav_idle(self, time.monotonic())
-        return {"success": True, "message": "Nav2 stack active"}
+        from web.routes_map_helpers import finish_nav_ensure_started
+        return finish_nav_ensure_started(self, keep_stack_on_fail)
 
     def _stop_on_timeout(self, reason: str):
         if reason in ("timeout", "exited"):
@@ -283,7 +282,7 @@ class Nav2Manager(MappingManagerMixin):
         need_switch_off = self._send_disengage_rpc() if self.is_running() else False
         self.stop_stack()
         if need_switch_off:
-            _turn_bridge_switch_off(self.logger)
+            _turn_bridge_switch_off(self.logger, self)
         return {"success": True, "message": "Disengaged & Nav2 in standby"}
 
     def _is_dock_disconnect(self, dr: dict) -> bool:

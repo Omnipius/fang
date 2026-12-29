@@ -198,9 +198,13 @@ def _parse_port_val(val, default: int = 9100) -> int:
 
 def _robot_host_port(mgr) -> tuple:
     import os
+    from robot_profiles_helpers import active_target_override, safe_robot_port
     from web.config import _env_port
-    host = _first_nonempty(getattr(mgr, "robot_host", ""), os.environ.get("NEATO_HOST"), os.environ.get("NEATO_ROBOT_HOST"))
+    ov_h, ov_p, _ov_sw = active_target_override(mgr)
+    host = _first_nonempty(ov_h, getattr(mgr, "robot_host", ""), os.environ.get("NEATO_HOST"), os.environ.get("NEATO_ROBOT_HOST"))
     env_port = _env_port("NEATO_PORT", _env_port("NEATO_ROBOT_PORT", 9100))
+    if ov_p is not None and str(ov_p).strip():
+        return host, safe_robot_port(ov_p, env_port)
     attr_port = getattr(mgr, "robot_port", None)
     if attr_port is not None and str(attr_port).strip():
         return host, _parse_port_val(attr_port, env_port)

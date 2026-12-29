@@ -195,9 +195,15 @@ def maybe_snap_docked_pose_on_ext_pwr(node, streak: int, mode: int = 0, vx_s: fl
         snap_fn()
 
 
+def _should_reset_ext_pwr_streak(node, ep: int, mode: int, vx_s: float) -> bool:
+    return ep != 1 or not _dock_snap_mode_ok(node, mode) or not _dock_snap_safe(node, vx_s)
+
+
 def apply_telem_power_and_drops(node, wd: bool, ep: int, mode: int = 0, vx_s: float = 0.0) -> None:
     node.wheel_drops, node.ext_pwr = wd, ep
-    if ep != 1 or (_dock_snap_mode_ok(node, mode) and not _dock_snap_safe(node, vx_s)):
+    if ep == 0:
+        node.charging_active = False
+    if _should_reset_ext_pwr_streak(node, ep, mode, vx_s):
         node._ext_pwr_on_streak = 0
         return
     streak = int(getattr(node, "_ext_pwr_on_streak", 0) or 0) + 1

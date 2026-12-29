@@ -664,6 +664,7 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
     }
 
     // Confirmed upgrade: pause wheels cleanly (TestMode only), notify driver, schedule two-phase AP switch
+    if (cliff_hold_active(now_ms)) return;
     if (!passive_mode && (wheels_moving || motors_active)) {
       stop_wheels_only(uart);
     }

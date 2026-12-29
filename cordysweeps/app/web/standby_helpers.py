@@ -63,10 +63,10 @@ def _has_ha_standby_target(bridge_switch: str, sw_overridden: bool = False) -> b
 
 def _effective_standby_target(mgr) -> tuple:
     from web.config import BRIDGE_SWITCH, ROBOT_HOST, ROBOT_PORT
-    from robot_profiles_helpers import active_target_override
+    from robot_profiles_helpers import active_target_override, safe_robot_port
     ov_h, ov_p, ov_sw = active_target_override(mgr)
     host = ov_h if ov_h else ROBOT_HOST
-    port = int(ov_p) if ov_p else ROBOT_PORT
+    port = safe_robot_port(ov_p, ROBOT_PORT) if ov_p is not None else ROBOT_PORT
     sw = ov_sw if ov_sw is not None else BRIDGE_SWITCH
     return host, port, sw
 
@@ -204,8 +204,13 @@ def _dock_status_idle(mgr, status: dict) -> bool:
     return not (status.get("engaged") or status.get("passive_mapping") or getattr(mgr, "docking_active", False))
 
 
+def _mgr_stack_running(mgr) -> bool:
+    fn = getattr(mgr, "is_running", None)
+    return bool(callable(fn) and fn())
+
+
 def _dock_pose_eligible(mgr, status: dict) -> bool:
-    if not _dock_status_idle(mgr, status) or _calibrator_or_handshake_busy(mgr):
+    if not _dock_status_idle(mgr, status) or _calibrator_or_handshake_busy(mgr) or _mgr_stack_running(mgr):
         return False
     return getattr(mgr, "stack_mode", "") not in ("mapping", "remap") and _dock_meta_ready(mgr)
 
@@ -216,13 +221,24 @@ def _dock_pose_needs_update(mgr, target: list) -> bool:
     return (not getattr(mgr, "has_known_pose", False)) or (not is_valid_pose(cur)) or _pose_moved_enough(cur, target)
 
 
-def _apply_dock_pose_to_mgr(mgr, status: dict, target: list, floor_id) -> None:
-    from web.nav2_manager_helpers import maybe_persist_pose
+def _write_dock_pose_fields(mgr, status: dict, target: list) -> None:
     mgr.last_amcl = list(target)
     mgr.has_known_pose = True
     status["amcl"] = list(target)
     if isinstance(getattr(mgr, "latest_status", None), dict):
         mgr.latest_status["amcl"] = list(target)
+    mgr._state_cache_val = None
+    mgr._state_cache_ts = 0.0
+
+
+def _apply_dock_pose_to_mgr(mgr, status: dict, target: list, floor_id) -> None:
+    from web.nav2_manager_helpers import maybe_persist_pose
+    lock = getattr(mgr, "_state_lock", None)
+    if lock is not None:
+        with lock:
+            _write_dock_pose_fields(mgr, status, target)
+    else:
+        _write_dock_pose_fields(mgr, status, target)
     maybe_persist_pose(mgr, force=True, expected_floor_id=floor_id)
 
 
@@ -240,17 +256,25 @@ def _snap_dock_pose_under_sync(mgr, status: dict) -> None:
         _apply_dock_pose_to_mgr(mgr, status, target, active_paths().get("floor_id"))
 
 
+def _snap_dock_pose_under_optional_sync(mgr, status: dict) -> None:
+    lock = getattr(mgr, "sync_lock", None)
+    if lock is None:
+        _snap_dock_pose_under_sync(mgr, status)
+        return
+    if not lock.acquire(blocking=False):
+        return
+    try:
+        _snap_dock_pose_under_sync(mgr, status)
+    finally:
+        lock.release()
+
+
 def _commit_dock_pose_locked(mgr, status: dict) -> None:
     from web.routes_map import _MAPPING_OP_LOCK
     if not _MAPPING_OP_LOCK.acquire(blocking=False):
         return
     try:
-        lock = getattr(mgr, "sync_lock", None)
-        if lock is not None:
-            with lock:
-                _snap_dock_pose_under_sync(mgr, status)
-        else:
-            _snap_dock_pose_under_sync(mgr, status)
+        _snap_dock_pose_under_optional_sync(mgr, status)
     finally:
         _MAPPING_OP_LOCK.release()
 

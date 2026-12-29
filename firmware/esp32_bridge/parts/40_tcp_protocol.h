@@ -238,7 +238,12 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (line == "#STOP_WHEELS") {
     last_motion_ms = esphome::millis();
-    stop_wheels_only(uart);
+    bool cliff_retracting = cliff_hold_active(last_motion_ms) &&
+                            retract_hold_until_ms != 0 &&
+                            ms_before(last_motion_ms, retract_hold_until_ms);
+    if (!cliff_retracting) {
+      stop_wheels_only(uart);
+    }
     ctrl_mode = MODE_IDLE;
     last_reverse_ms = 0;
     move_allow_rear_touch = false;

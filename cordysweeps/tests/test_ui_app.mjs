@@ -4174,3 +4174,32 @@ test('Auto-cal stays enabled when idle awake, robot edit sends diff only, zone 4
   sandbox.syncButtonStates();
   assert.equal(getEl('btn_dock').disabled, false);
 });
+
+test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', async () => {
+  const { sandbox, getEl } = loadAppSandbox(async (u) => ({
+    ok: true, status: 200,
+    json: async () => ({ success: true, keepout_sync_ok: false, keepout_sync_msg: `warn:${u}`, nav2_reload_ok: false }),
+  }));
+  const toasts = [];
+  sandbox.showToast = (m) => toasts.push(String(m));
+  // Stale charging_active must not show (Charging) when ext_pwr is 0
+  assert.equal(sandbox.batteryStatusSuffix({ engaged: true, ext_pwr: 0, charging_active: true }), '');
+  assert.equal(sandbox.batteryStatusSuffix({ engaged: true, ext_pwr: 1, charging_active: true }), ' (Charging)');
+  // Sleep Bridge must be disabled while engaged during mapping, docking, calibration, or active clean
+  vm.runInContext('floorSwitchInFlight = false; deleteOpInFlight = false; floorReloadDirty = false;', sandbox);
+  assert.equal(sandbox.canSleepIdleBridge(true, true, { active: false, stopping: false, docking: false, calibOn: false }), false);
+  assert.equal(sandbox.canSleepIdleBridge(true, false, { active: true, stopping: false, docking: false, calibOn: false }), false);
+  assert.equal(sandbox.canSleepIdleBridge(true, false, { active: false, stopping: false, docking: true, calibOn: false }), false);
+  assert.equal(sandbox.canSleepIdleBridge(true, false, { active: false, stopping: false, docking: false, calibOn: true }), false);
+  assert.equal(sandbox.canSleepIdleBridge(true, false, { active: false, stopping: false, docking: false, calibOn: false }), true);
+  // saveMap and stopMapping surface keepout_sync_ok: false warnings
+  sandbox.loadMetaSafe = async () => true;
+  sandbox.refreshMapImg = () => {};
+  vm.runInContext('globalThis.uiConfirm = async () => true; st.stack_mode = "mapping";', sandbox);
+  await sandbox.saveMap();
+  await sandbox.stopMapping();
+  await sandbox.runStopCleanApi(true);
+  assert.equal(toasts.includes('warn:api/mapping/save'), true);
+  assert.equal(toasts.includes('warn:api/mapping/stop'), true);
+  assert.equal(getEl('btn_save_map').disabled, false);
+});

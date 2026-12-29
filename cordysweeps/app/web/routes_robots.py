@@ -101,6 +101,8 @@ def _sync_active_mgr_fields(mgr, calibrator, robot: dict, clear_draft: bool = Fa
     if _target_changed(mgr, host, port, sw):
         _reset_standby_cache(mgr)
     mgr.robot_host, mgr.robot_port, mgr.bridge_switch_entity, mgr._robot_target_synced = host, port, sw, True
+    from robot_profiles_helpers import sync_mqtt_robot_name
+    sync_mqtt_robot_name(mgr, robot.get("name"))
     _forward_suction_preset(mgr, (robot.get("tuning") or {}).get("suction_preset"))
 
 

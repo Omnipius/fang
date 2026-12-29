@@ -97,10 +97,11 @@ class MappingManagerMixin:
         return self._finish_remap_start()
 
     def _refresh_after_map_save(self):
+        from web.routes_map_helpers import safe_recompute_rooms
         ap = active_paths()
         self.meta = load_map_meta()
         self.last_preview = {"waypoints": [], "segments": [], "stats": {}}
-        self.zones_mgr.recompute_rooms(self.meta, ap["map_pgm"])
+        safe_recompute_rooms(self, ap["map_pgm"])
         compiled = self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
         self._apply_standby_keepout_status(compiled)
         from web.routes_zones import bump_zones_version
@@ -136,12 +137,18 @@ class MappingManagerMixin:
     def _in_mapping_or_remap(self) -> bool:
         return self.is_running() and self.stack_mode in ("mapping", "remap")
 
+    def _with_keepout_sync_fields(self, res: dict) -> dict:
+        if not isinstance(res, dict) or getattr(self, "keepout_sync_ok", True):
+            return res
+        return {**res, "keepout_sync_ok": False, "keepout_sync_msg": getattr(self, "keepout_sync_msg", ""), "nav2_reload_ok": False}
+
     def save_mapping(self) -> dict:
         if not self._in_mapping_or_remap():
             return {"success": False, "message": "Mapping is not running"}
         res = self.call_driver("POST", "/internal/mapping/save", {}, timeout=120.0)
         if res.get("success"):
             self._finalize_saved_mapping()
+            return self._with_keepout_sync_fields(res)
         return res
 
     @staticmethod
@@ -179,6 +186,7 @@ class MappingManagerMixin:
         res = self.stop_stack()
         if saved_explore and os.path.exists(active_paths()["map_pgm"]):
             self._safe_refresh_after_save()
+            return self._with_keepout_sync_fields(res)
         return res
 
     def get_live_map_png(self):

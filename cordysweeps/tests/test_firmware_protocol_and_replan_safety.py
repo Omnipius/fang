@@ -433,7 +433,7 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
             'emit_frame("#E CAP_DISABLED side_brush\\x1A");',
             "if (!queue_aux(line)) pending_stop_wheels = true;",
             "bool active_drive = (ctrl_mode != MODE_IDLE) || wheels_moving ||",
-            "if (!escape_ok &&\n            (wheels_moving ||",
+            "if (!escape_ok && !cliff_hold_active(now_ms) &&\n            (wheels_moving ||",
             "if (aux_free_slots() < 2) { emit_frame(\"#E AUX_FULL\\x1A\"); return; }",
             "if (needs_safe_stop(false, false)) {\n      send_safe_stop(uart);",
         ):

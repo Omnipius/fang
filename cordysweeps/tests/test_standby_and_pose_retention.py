@@ -226,7 +226,9 @@ class PoseRetentionTests(unittest.TestCase):
         poll_spy.assert_not_called()
         mgr._dock_snap_ext_pwr = 1
         rch.resolve_standby_telemetry(mgr, {"engaged": True, "ext_pwr": 0, "charging_active": True, "fuel_valid": False})
-        self.assertEqual((mgr._dock_snap_ext_pwr, mgr.last_known_charging), (0, 1))
+        self.assertEqual((mgr._dock_snap_ext_pwr, mgr.last_known_charging), (0, 0))
+        rch.resolve_standby_telemetry(mgr, {"engaged": True, "ext_pwr": 1, "charging_active": True, "fuel_valid": False})
+        self.assertEqual(mgr.last_known_charging, 1)
         rch.resolve_standby_telemetry(mgr, {"engaged": True, "ext_pwr": 0, "fuel_valid": False})
         self.assertEqual(mgr.last_known_charging, 0)
         from driver.odometry_tf import OdometryTfMixin
@@ -328,6 +330,106 @@ class PoseRetentionTests(unittest.TestCase):
         self.assertFalse(mm.keepout_sync_ok)
         self.assertTrue(mm._keepout_sync_local_err)
         self.assertIn("readonly fs", mm.keepout_sync_msg)
+
+    def test_firmware_cliff_retract_and_standalone_interlock_contracts(self):
+        parts = os.path.abspath(os.path.join(APP_DIR, "..", "..", "firmware", "esp32_bridge", "parts"))
+        checks = {
+            "10_lds_tap_and_transport.h": ["cliff_retract_hold_until_ms = last_motion_ms + 700u;"],
+            "20_uart_and_sensors.h": ["!cliff_hold_active(now_ms)", "brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0, true);", "sniff_standalone_interlocks(payload);"],
+            "40_tcp_protocol.h": ["bool cliff_retracting = cliff_hold_active(last_motion_ms)", "if (!cliff_retracting)"],
+            "50_scheduler_and_wifi.h": ["if (cliff_hold_active(now_ms)) return;"],
+        }
+        for name, needles in checks.items():
+            with open(os.path.join(parts, name), "r", encoding="utf-8") as fp:
+                src = fp.read()
+            for needle in needles:
+                self.assertIn(needle, src)
+
+    def test_floor_restore_preserves_transient_keepout_and_invalidates_cache(self):
+        mgr = SimpleNamespace(_state_lock=threading.Lock(), meta={}, zones_mgr=None, last_amcl=[0.0, 0.0, 0.0], has_known_pose=False, last_preview=None, _last_pose_save_ts=0.0, _last_saved_pose=None, zones_version=0, error_state=None, keepout_sync_ok=False, keepout_sync_msg="Pending startup sync", _keepout_sync_local_err=False, latest_status={}, _state_cache_val={"old": 1}, _state_cache_ts=9.0, mqtt_bridge=None)
+        snap = rf._snapshot_mgr_floor(mgr)
+        mgr.keepout_sync_ok, mgr._keepout_sync_local_err = True, True
+        with patch("web.routes_zones.set_zones_mgr_and_bump"):
+            rf._restore_mgr_floor(mgr, snap)
+        self.assertEqual((mgr.keepout_sync_ok, mgr._keepout_sync_local_err, mgr._state_cache_ts), (False, False, 0.0))
+        mgr._state_cache_ts = 5.0
+        rf._apply_compiled_keepout_status(mgr, {"skipped_corrupt": True})
+        self.assertEqual((mgr.keepout_sync_ok, mgr._keepout_sync_local_err, mgr._state_cache_ts), (False, True, 0.0))
+
+    def test_corrupt_robot_port_preserves_overrides_and_mqtt_name_syncs(self):
+        import robot_profiles_helpers as rph
+        from web import mission_helpers_ops, standby_helpers
+        env = rph.build_robot_env({"name": "BotB", "host": "10.0.0.5", "port": "bad", "bridge_switch_entity": ""})
+        self.assertEqual((env["NEATO_HOST"], env["NEATO_PORT"]), ("10.0.0.5", "9100"))
+        mgr = SimpleNamespace(_robot_target_synced=True, robot_host="10.0.0.5", robot_port="bad", bridge_switch_entity="")
+        self.assertEqual(standby_helpers._effective_standby_target(mgr), ("10.0.0.5", 9100, ""))
+        with patch.object(rph, "has_robots_file", return_value=True), \
+             patch("robot_profiles.get_active_robot", return_value={"host": "10.0.0.9", "port": True, "bridge_switch_entity": ""}):
+            self.assertEqual(rph._profile_target(), ("10.0.0.9", 9100, ""))
+            self.assertEqual(mission_helpers_ops._robot_host_port(SimpleNamespace(_robot_target_synced=False, robot_host="10.0.0.1")), ("10.0.0.9", 9100))
+        bridge = SimpleNamespace(robot_name="OldBot", publish_discovery=MagicMock())
+        rph.sync_mqtt_robot_name(SimpleNamespace(mqtt_bridge=bridge), "NewBot")
+        self.assertEqual(bridge.robot_name, "NewBot")
+        bridge.publish_discovery.assert_called_once()
+
+    def test_dock_pose_guards_lock_nonblocking_and_ensure_started_fail_closed(self):
+        from web import routes_map_helpers as rmh, standby_helpers
+        mgr = SimpleNamespace(_state_lock=threading.Lock(), sync_lock=threading.Lock(), is_running=lambda: True, docking_active=False, stack_mode="nav", meta={"has_real_map": True}, latest_status={}, _state_cache_val={"x": 1}, _state_cache_ts=3.0)
+        self.assertFalse(standby_helpers._dock_pose_eligible(mgr, {"engaged": False}))
+        with patch.object(nmh, "maybe_persist_pose"):
+            standby_helpers._apply_dock_pose_to_mgr(mgr, {}, [1.0, 2.0, 0.5], "main_floor")
+        self.assertEqual((mgr.last_amcl, mgr._state_cache_ts), ([1.0, 2.0, 0.5], 0.0))
+        mgr.sync_lock.acquire()
+        try:
+            with patch.object(standby_helpers, "_snap_dock_pose_under_sync") as snap_mock:
+                standby_helpers._commit_dock_pose_locked(mgr, {})
+            snap_mock.assert_not_called()
+        finally:
+            mgr.sync_lock.release()
+        stop_mock = MagicMock()
+        ns = SimpleNamespace(sync_keepout_mask=lambda: {"nav2_reload_ok": False, "message": "boom"}, stop_stack=stop_mock)
+        res = rmh.finish_nav_ensure_started(ns, keep_stack_on_fail=False)
+        self.assertFalse(res["success"])
+        stop_mock.assert_called_once()
+
+    def test_disengage_passes_mgr_and_live_charging_clears_on_ext_pwr_zero(self):
+        from driver.dock_controller_helpers import apply_telem_power_and_drops
+        from web.nav2_manager import Nav2Manager
+        mgr = SimpleNamespace(is_running=lambda: True, _send_disengage_rpc=lambda: True, stop_stack=MagicMock(), logger=MagicMock())
+        with patch("web.nav2_manager._turn_bridge_switch_off") as sw_off:
+            Nav2Manager.disengage(mgr)
+        sw_off.assert_called_once_with(mgr.logger, mgr)
+        rch._record_live_power_state(mgr, {"ext_pwr": 0, "charging_active": True})
+        self.assertEqual((mgr.last_known_ext_pwr, mgr.last_known_charging), (0, 0))
+        snaps = []
+        node = SimpleNamespace(engaged=True, mode="auto", parallel_slam=False, busy_maneuver="dock_backup", wheel_drops=False, charging_active=True, _engage_handshake_active=False, _goal_thread_alive=lambda: False, _set_docked_seed_pose=lambda: snaps.append(1))
+        apply_telem_power_and_drops(node, False, 1, 0, 0.0)
+        node.busy_maneuver = None
+        apply_telem_power_and_drops(node, False, 1, 0, 0.0)
+        self.assertEqual(snaps, [])
+        apply_telem_power_and_drops(node, False, 1, 0, 0.0)
+        self.assertEqual(snaps, [1])
+        apply_telem_power_and_drops(node, False, 0, 0, 0.0)
+        self.assertFalse(node.charging_active)
+
+    def test_save_and_stop_mapping_expose_keepout_refresh_failure(self):
+        from web.mapping_mixin import MappingManagerMixin
+        mm = SimpleNamespace(
+            _state_lock=threading.Lock(), meta={}, last_preview={}, logger=MagicMock(),
+            keepout_sync_ok=True, keepout_sync_msg="", _keepout_sync_local_err=False,
+            _state_cache_val=None, _state_cache_ts=0.0, zones_version=0, mqtt_bridge=MagicMock(),
+            zones_mgr=SimpleNamespace(_corrupt_on_disk=True, recompute_rooms=MagicMock(side_effect=RuntimeError("corrupt")), compile_keepout_mask=MagicMock(return_value={"skipped_corrupt": True})),
+            _apply_standby_keepout_status=lambda _c: setattr(mm, "keepout_sync_ok", False),
+            _in_mapping_or_remap=lambda: True, call_driver=lambda *_a, **_kw: {"success": True, "message": "saved"},
+            _finalize_saved_mapping=lambda: setattr(mm, "keepout_sync_ok", False) or setattr(mm, "keepout_sync_msg", "refresh failed"),
+            _with_keepout_sync_fields=lambda r: MappingManagerMixin._with_keepout_sync_fields(mm, r),
+        )
+        with patch("web.mapping_mixin.load_map_meta", return_value={}), patch("web.routes_zones.bump_zones_version") as bz:
+            MappingManagerMixin._refresh_after_map_save(mm)
+        bz.assert_called_once()
+        mm.mqtt_bridge.publish_discovery.assert_called_once()
+        saved = MappingManagerMixin.save_mapping(mm)
+        self.assertEqual((saved["keepout_sync_ok"], saved["nav2_reload_ok"]), (False, False))
 
 
 if __name__ == "__main__":

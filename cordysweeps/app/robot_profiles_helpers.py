@@ -190,7 +190,7 @@ def _base_robot_env(robot: dict) -> dict:
     return {
         "NEATO_ROBOT_NAME": _str_or(robot, "name", "CordySweeps"),
         "NEATO_HOST": _str_or(robot, "host", "neato-vacuum.local"),
-        "NEATO_PORT": str(int(robot.get("port") or 9100)),
+        "NEATO_PORT": str(safe_robot_port(robot.get("port"), 9100)),
         "NEATO_BRIDGE_SWITCH": _str_or(robot, "bridge_switch_entity", ""),
         "NEATO_CHASSIS_SHAPE": normalize_chassis_shape(robot.get("kinematics") or {}),
     }
@@ -242,7 +242,7 @@ def _profile_target(data_dir: str = None) -> tuple:
     try:
         from robot_profiles import get_active_robot
         r = get_active_robot(data_dir)
-        return r.get("host"), int(r.get("port") or 9100), str(r.get("bridge_switch_entity") or "")
+        return r.get("host"), safe_robot_port(r.get("port"), 9100), str(r.get("bridge_switch_entity") or "")
     except Exception:
         return (None, None, None)
 
@@ -345,6 +345,24 @@ def _norm_robot_val(key: str, val):
 
 def _field_changed(existing: dict, body: dict, k: str) -> bool:
     return k in body and _norm_robot_val(k, body[k]) != _norm_robot_val(k, existing.get(k))
+
+
+def _publish_discovery_quiet(bridge) -> None:
+    if hasattr(bridge, "publish_discovery"):
+        try:
+            bridge.publish_discovery()
+        except Exception:
+            pass
+
+
+def sync_mqtt_robot_name(mgr, name: str) -> None:
+    """Keep MQTT discovery device name aligned with the active robot profile."""
+    bridge = getattr(mgr, "mqtt_bridge", None)
+    clean = str(name or "").strip()
+    if not (bridge and clean and getattr(bridge, "robot_name", "") != clean):
+        return
+    bridge.robot_name = clean
+    _publish_discovery_quiet(bridge)
 
 
 def robot_target_changes(existing: dict, body: dict) -> tuple:
