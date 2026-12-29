@@ -279,16 +279,45 @@ def run_furn_corner_impl(runner, rs: dict, wpt: dict, w_idx: int, zname: str) ->
     return w_idx + 1, True
 
 
-def prepare_furn_step_impl(runner, rs: dict, wp: dict, zname: str) -> tuple:
-    cur = runner.mgr.get_live_state()["status"]
-    ok, did_rc, cur = runner._check_recharge_and_resume(rs, cur, wp, zname, "edge", f"{zname}_furniture", "edge")
-    if not ok:
+def _furn_offline_msg(mgr, zname: str) -> str:
+    from web.mission_phases_helpers import edge_fault_reason
+    haz = edge_fault_reason(mgr)
+    return f"Stopped edging {zname} furniture ({haz})" if haz in ("wheel_drop", "cliff") else f"Robot offline / disconnected edging {zname} furniture"
+
+
+def _furn_hazard_abort(runner, rs: dict, cur: dict, zname: str) -> bool:
+    from web.mission_phases_helpers import pre_zone_hazard_reason
+    haz = pre_zone_hazard_reason(cur)
+    return runner._abort(rs, "fault", f"Stopped edging {zname} furniture ({haz})", capture_snap=True) if haz else True
+
+
+def _ensure_furn_engaged(runner, rs: dict, cur: dict, did_rc: bool, zname: str) -> tuple:
+    if not _furn_hazard_abort(runner, rs, cur, zname):
         return None, False, False
     if cur.get("engaged"):
         return cur, did_rc, True
     if not runner._recover_disconnect(f"edging {zname} furniture", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="edge"):
-        return None, False, runner._abort(rs, "fault", f"Robot offline / disconnected edging {zname} furniture", capture_snap=True)
+        return None, False, runner._abort(rs, "fault", _furn_offline_msg(runner.mgr, zname), capture_snap=True)
     return runner.mgr.get_live_state(force=True)["status"], did_rc, True
+
+
+def prepare_furn_step_impl(runner, rs: dict, wp: dict, zname: str) -> tuple:
+    cur = runner.mgr.get_live_state()["status"]
+    if not _furn_hazard_abort(runner, rs, cur, zname):
+        return None, False, False
+    ok, did_rc, cur = runner._check_recharge_and_resume(rs, cur, wp, zname, "edge", f"{zname}_furniture", "edge")
+    return (None, False, False) if not ok else _ensure_furn_engaged(runner, rs, cur, did_rc, zname)
+
+
+def ensure_stripe_engaged_impl(runner, rs: dict, cur: dict, idx: int, zname: str) -> bool:
+    from web.mission_phases_helpers import edge_fault_reason, pre_zone_hazard_reason
+    if (haz := pre_zone_hazard_reason(cur)):
+        return runner._abort(rs, "fault", f"Stopped during {zname} ({haz})", capture_snap=True)
+    if cur.get("engaged"):
+        return True
+    if runner._recover_disconnect(f"cleaning {zname} stripe {idx + 1}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="clean"):
+        return True
+    return runner._abort(rs, "fault", f"Stopped during {zname} ({edge_fault_reason(runner.mgr)})", capture_snap=True)
 
 
 def _wrap_angle(a: float) -> float:

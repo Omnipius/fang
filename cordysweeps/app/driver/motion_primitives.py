@@ -213,7 +213,7 @@ class MotionPrimitivesMixin:
     ) -> dict:
         """Execute an explicit linear move (m) with optional right-IR corner-falloff stop."""
         if (reason := self._motion_abort_reason()):
-            return {"success": False, "message": reason}
+            return {"success": False, "status": "fault", "message": reason}
         self.goal_cancel_ev.clear()
         self._in_corner_maneuver = True
         try:

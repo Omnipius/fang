@@ -281,13 +281,19 @@ class StripePathMixin:
             return (False, 0.0, 0)
         return clear_or_hit_msg(*self._tally_corridor_hits(hits, samples, self.motion_profile == "edge", self._corridor_radius() ** 2))
 
-    def _send_path_to_esp(self, pts: list, final_yaw: float, has_yaw: bool, mid_goal: bool = False):
-        self.active_nav_path = [[round(float(px), 3), round(float(py), 3)] for px, py in pts]
+    @staticmethod
+    def _round_path_pts(pts: list) -> list:
+        return [[round(float(px), 3), round(float(py), 3)] for px, py in pts]
+
+    def _send_path_to_esp(self, pts: list, final_yaw: float, has_yaw: bool, mid_goal: bool = False) -> bool:
         pts_str = " ".join(f"{px:.3f},{py:.3f}" for px, py in pts)
         flags = (1 if has_yaw else 0) | (2 if mid_goal else 0)
         cmd = f"#PATH {flags} {final_yaw:.4f} {pts_str}"
         ok = self._send_line(cmd)
+        if ok:
+            self.active_nav_path = self._round_path_pts(pts)
         self.get_logger().info(f"Sent #PATH ({len(pts)} pts, ok={ok}, yaw={has_yaw}:{final_yaw:.2f}, mid={mid_goal}): {cmd[:140]}")
+        return bool(ok)
 
     def _plan_aborted(self) -> bool:
         from driver.dock_controller_helpers import dock_hazard_active

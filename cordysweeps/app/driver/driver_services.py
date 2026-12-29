@@ -372,9 +372,8 @@ class DriverServicesMixin:
             return res
         if (err := clean_motor_ready_err(self)): res.success, res.message = False, err; return res
         pct = self._vac_cmd_pct()
-        self._send_line(f"#VAC {pct}")
-        self.vacuum_on = True
-        res.success, res.message = True, f"Vacuum ON ({pct}%)"
+        if not self._send_line(f"#VAC {pct}"): res.success, res.message = False, (self.last_error or "Robot disconnected"); return res
+        self.vacuum_on = True; res.success, res.message = True, f"Vacuum ON ({pct}%)"
         return res
 
     def srv_vacuum_off(self, req, res):
@@ -386,21 +385,20 @@ class DriverServicesMixin:
         res.success, res.message = True, "Vacuum OFF"
         return res
 
+    def _side_brush_sync_enabled(self) -> bool:
+        return bool(getattr(self, "side_brush_enabled", False) and (getattr(self, "bridge_caps", None) or {}).get("side_brush"))
     def _maybe_sync_side_brush(self, turn_on: bool):
-        caps = getattr(self, "bridge_caps", None) or {}
-        if not (getattr(self, "side_brush_enabled", False) and caps.get("side_brush")):
-            return
-        self._send_line("#SIDE_BRUSH 100" if turn_on else "#SIDE_BRUSH 0")
-        self.side_brush_on = bool(turn_on)
+        if not self._side_brush_sync_enabled(): return
+        ok = bool(self._send_line("#SIDE_BRUSH 100" if turn_on else "#SIDE_BRUSH 0"))
+        self.side_brush_on = bool(turn_on and ok)
 
     def srv_brush_on(self, req, res):
         if maybe_backend_trigger(self, "brush_on", res):
             return res
         if (err := clean_motor_ready_err(self)): res.success, res.message = False, err; return res
         rpm = self._brush_cmd_rpm()
-        self._send_line(f"#BRUSH {rpm}")
-        self.brush_on = True
-        self._maybe_sync_side_brush(True)
+        if not self._send_line(f"#BRUSH {rpm}"): res.success, res.message = False, (self.last_error or "Robot disconnected"); return res
+        self.brush_on = True; self._maybe_sync_side_brush(True)
         res.success, res.message = True, f"Brush ON ({rpm} RPM)"
         return res
 
@@ -414,22 +412,25 @@ class DriverServicesMixin:
         res.success, res.message = True, "Brush OFF"
         return res
 
-    def _send_side_brush_if_active(self, turn_on: bool):
-        if self.sock and self.auto_mode: self._send_line("#SIDE_BRUSH 100" if turn_on else "#SIDE_BRUSH 0")
+    def _send_side_brush_if_active(self, turn_on: bool) -> bool:
+        if self.sock and self.auto_mode: return bool(self._send_line("#SIDE_BRUSH 100" if turn_on else "#SIDE_BRUSH 0"))
+        return not turn_on
     def _side_brush_supported(self) -> bool: return bool((getattr(self, "bridge_caps", None) or {}).get("side_brush"))
     def _side_brush_ready_err(self, turn_on: bool) -> str: return clean_motor_ready_err(self) if turn_on else ""
     def _side_brush_skip_msg(self, turn_on: bool) -> str:
         if not self._side_brush_supported(): return "Side brush not supported by bridge"
         return "Side brush disabled in config" if (turn_on and not getattr(self, "side_brush_enabled", False)) else ""
 
+    def _side_brush_apply(self, turn_on: bool) -> tuple:
+        if not turn_on: self._send_side_brush_if_active(False); self.side_brush_on = False; return True, "Side brush OFF"
+        if not self._send_side_brush_if_active(True): return False, (self.last_error or "Robot disconnected")
+        self.side_brush_on = True; return True, "Side brush ON"
     def _set_side_brush(self, turn_on: bool) -> tuple:
         if (skip_msg := self._side_brush_skip_msg(turn_on)):
             if not turn_on: self.side_brush_on = False
             return True, skip_msg
         if (err := self._side_brush_ready_err(turn_on)): return False, err
-        self._send_side_brush_if_active(turn_on)
-        self.side_brush_on = bool(turn_on)
-        return True, ("Side brush ON" if turn_on else "Side brush OFF")
+        return self._side_brush_apply(turn_on)
 
     def srv_side_brush_on(self, req, res):
         if maybe_backend_trigger(self, "side_brush_on", res):

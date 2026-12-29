@@ -64,7 +64,7 @@ class TestLdsBoundsAndMirrorPruningVacuumPortability(unittest.TestCase):
         drv.bridge_caps = {"side_brush": True}
         drv.side_brush_enabled = True
         drv.side_brush_on = False
-        drv._send_line = lambda s: sent.append(s)
+        drv._send_line = lambda s: (sent.append(s), True)[1]
         drv._restore_tier2_motors(False, False, True)
         self.assertTrue(drv.side_brush_on)
         self.assertIn("#SIDE_BRUSH 100", sent)

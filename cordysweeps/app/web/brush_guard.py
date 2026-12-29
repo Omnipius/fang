@@ -161,11 +161,20 @@ def _resolve_stall_rpm(stall_rpm, fallback: int) -> int:
     return prof if prof is not None else int(os.environ.get("NEATO_BRUSH_STALL_RPM", str(fallback)))
 
 
+def _ext_power_active(s: dict) -> bool:
+    return int(s.get("ext_pwr") or 0) != 0 or float(s.get("vext_v") or 0.0) >= 10.0
+
+
 def _status_allows_brush_rearm(s: dict) -> bool:
     from web.config import status_hazard_active
     if not s or not s.get("engaged"):
         return False
-    return not status_hazard_active(s) and int(s.get("ext_pwr") or 0) == 0
+    return not status_hazard_active(s) and not _ext_power_active(s)
+
+
+def _zone_exit_status_ok(runner, status) -> bool:
+    s = status if isinstance(status, dict) else getattr(getattr(runner, "mgr", None), "latest_status", None)
+    return _status_allows_brush_rearm(s) if isinstance(s, dict) else True
 
 
 class BrushGuard:
@@ -218,21 +227,21 @@ class BrushGuard:
     def _can_rearm_brush(self, runner, brush_enabled: bool) -> bool:
         return bool(getattr(runner, "_motors_desired_on", False) and brush_enabled) and not (self.suppressed_stall or self.latched_off)
 
-    def _exit_brush_off_zone(self, runner, brush_enabled: bool):
+    def _exit_brush_off_zone(self, runner, brush_enabled: bool, status=None):
         if not self._can_rearm_brush(runner, brush_enabled):
             self.suppressed_zone = False
-        elif _call_brush(runner, "/internal/brush_on"):
+        elif _zone_exit_status_ok(runner, status) and _call_brush(runner, "/internal/brush_on"):
             self.suppressed_zone = False
             self.note_brush_on()
             runner.mgr.get_logger().info("[BRUSH_ZONE] Brush ON (exited Brush-Off zone)")
 
-    def _apply_zone_transition(self, runner, in_zone: bool, brush_enabled: bool):
+    def _apply_zone_transition(self, runner, in_zone: bool, brush_enabled: bool, status=None):
         if in_zone and not self.suppressed_zone:
             self._enter_brush_off_zone(runner, brush_enabled)
         elif not in_zone and self.suppressed_zone:
-            self._exit_brush_off_zone(runner, brush_enabled)
+            self._exit_brush_off_zone(runner, brush_enabled, status=status)
 
-    def sync_zone(self, runner, pose, brush_enabled: bool) -> bool:
+    def sync_zone(self, runner, pose, brush_enabled: bool, status: dict = None) -> bool:
         """Toggle brush off inside Brush-Off zones (with hysteresis) while leaving vacuum ON."""
         zones = _get_brush_off_zones(runner)
         pad = self.EXIT_PAD_M if self.suppressed_zone else self.ENTER_PAD_M
@@ -243,7 +252,7 @@ class BrushGuard:
                 brush_half_w=self.brush_half_w,
             ) if zones else False
         )
-        self._apply_zone_transition(runner, in_zone, brush_enabled)
+        self._apply_zone_transition(runner, in_zone, brush_enabled, status=status)
         return self.suppressed_zone
 
     def _cooldown_elapsed(self, now: float) -> bool:
@@ -308,7 +317,7 @@ class BrushGuard:
     @staticmethod
     def _sensor_allows_stall_check(s: dict) -> bool:
         from web.config import status_hazard_active
-        return not status_hazard_active(s) and s.get("brush_on") is not False and int(s.get("ext_pwr") or 0) == 0
+        return not status_hazard_active(s) and s.get("brush_on") is not False and not _ext_power_active(s)
 
     def _stall_check_eligible(self, runner, s: dict, brush_enabled: bool, now: float) -> bool:
         if not self._brush_active_and_engaged(runner, s, brush_enabled):

@@ -447,3 +447,26 @@ class RootedVacuumBridgeTests(unittest.TestCase):
                 with self.assertRaises(OSError):
                     sysfs.close()
             self.assertEqual(reaped, [True])
+
+    def test_preconnect_cliff_reported_once_and_dock_power_stops_running_motors(self):
+        ad = LoopbackSimAdapter(ext_pwr=0, fuel_pct=85.0)
+        sess = BridgeProtocolSession(ad)
+        ad.sensors["cliff"] = True
+        sess.tick_motion(0.05)
+        self.assertTrue(sess._cliff_hold)
+        sess.on_client_connected()
+        self.assertEqual(sess.handle_line("#AUTO ON"), ["#ACK AUTO_ON", "#E CLIFF front 0"])
+        self.assertEqual(sess.handle_line("#VAC 60"), ["#E CLIFF_HOLD", "#E MOTOR_INTERLOCK vac"])
+        sess.handle_line("#CLEAR_ERR")
+        ad.sensors["cliff"] = False
+        self.assertEqual(sess.handle_line("#VAC 60"), ["#ACK VAC"])
+        self.assertEqual(sess.handle_line("#BRUSH 1000"), ["#ACK BRUSH"])
+        ad.ext_pwr = 1
+        ev = sess.tick_motion(0.05)
+        self.assertIn("#E MOTOR_INTERLOCK brush", ev)
+        self.assertIn("#E MOTOR_INTERLOCK vac", ev)
+        self.assertFalse(sess._active_motors)
+        ad.ext_pwr = 0
+        sess.handle_line("#DOCK_BACK 300 25 20")
+        ad.ext_pwr = 1
+        self.assertEqual(sess.handle_line("#DOCK_STEER 0.1 24 80"), ["#E DOCKED"])

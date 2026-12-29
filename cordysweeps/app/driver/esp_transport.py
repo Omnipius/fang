@@ -426,15 +426,15 @@ class EspTransportMixin:
         if not ok: return False
         self.wheel_drops = dropped; return True
     def _run_tier2_handshake(self):
+        from driver.dock_controller_helpers import raise_if_uart_aborted
         self._tier2_sensors_verified = False
         if "#PONG" not in (pong := self._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")): raise RuntimeError(f"Unexpected PING after bridge bounce: {pong!r}")
+        raise_if_uart_aborted(self)
         for cmd, wt in (("TestMode On", 3.0), ("SetLDSRotation On", 2.5), ("SetMotor LWheelEnable RWheelEnable", 2.5)): self._handshake_cmd(cmd, wait_s=wt)
         time.sleep(3.0); self._send_geom_config()
-        self._tier2_sensors_verified = bool(self._verify_tier2_charger() and self._verify_tier2_digital())
-        self._assert_tier2_auto_on()
+        self._tier2_sensors_verified = bool(self._verify_tier2_charger() and self._verify_tier2_digital()); self._assert_tier2_auto_on()
     def _assert_tier2_auto_on(self):
-        from driver.dock_controller_helpers import dock_hazard_active
-        if dock_hazard_active(self): raise RuntimeError("Tier-2 handshake blocked by safety hazard")
+        from driver.dock_controller_helpers import raise_if_uart_aborted; raise_if_uart_aborted(self)
         if "AUTO_ON" not in (ack := self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")): raise RuntimeError(f"Failed to re-enter #AUTO ON: {ack!r}")
     def _reconnect_bridge_tier2(self, saved_vac: bool, saved_brush: bool, saved_profile: str, saved_amcl: list, saved_side_brush: bool = False):
         self.auto_mode = False; self.rx_stop_ev.set(); self._close_sock_quiet()
@@ -446,16 +446,14 @@ class EspTransportMixin:
         return self._finish_tier2_restore(saved_vac, saved_brush, saved_profile, saved_amcl, saved_side_brush)
 
     def _restore_tier2_vac(self):
-        self._send_line(f"#VAC {self._vac_cmd_pct() if hasattr(self, '_vac_cmd_pct') else 65}"); self.vacuum_on = True
+        self.vacuum_on = bool(self._send_line(f"#VAC {self._vac_cmd_pct() if hasattr(self, '_vac_cmd_pct') else 65}"))
     def _restore_tier2_brush(self):
-        self._send_line(f"#BRUSH {self._brush_cmd_rpm() if hasattr(self, '_brush_cmd_rpm') else 1200}"); self.brush_on = True
+        self.brush_on = bool(self._send_line(f"#BRUSH {self._brush_cmd_rpm() if hasattr(self, '_brush_cmd_rpm') else 1200}"))
     def _can_restore_side_brush(self, saved_side_brush: bool) -> bool:
         caps = getattr(self, "bridge_caps", None) or getattr(self, "caps", None) or {}
         return bool(saved_side_brush and caps.get("side_brush") and getattr(self, "side_brush_enabled", False))
     def _restore_tier2_side_brush(self, saved_side_brush: bool):
-        if self._can_restore_side_brush(saved_side_brush):
-            self._send_line("#SIDE_BRUSH 100"); self.side_brush_on = True
-        else: self.side_brush_on = False
+        self.side_brush_on = bool(self._send_line("#SIDE_BRUSH 100")) if self._can_restore_side_brush(saved_side_brush) else False
 
     def _tier2_restore_blocked(self) -> bool:
         from driver.dock_controller_helpers import tier2_restore_blocked; return tier2_restore_blocked(self)
@@ -467,8 +465,8 @@ class EspTransportMixin:
         self._restore_tier2_side_brush(saved_side_brush)
 
     def _finish_tier2_restore(self, saved_vac: bool, saved_brush: bool, saved_profile: str, saved_amcl: list, saved_side_brush: bool = False) -> bool:
-        from driver.dock_controller_helpers import uart_recover_aborted
-        if uart_recover_aborted(self): self.vacuum_on = self.brush_on = self.side_brush_on = False; return False
+        from driver.dock_controller_helpers import abort_tier2_restore, uart_recover_aborted
+        if uart_recover_aborted(self): return abort_tier2_restore(self)
         self.auto_mode = self.engaged = True; self.uart_fault_active = False
         self.uart_fault_ev.clear(); self.uart_dead_ev.clear(); self.stalled_ev.clear(); self.uart_recoveries += 1
         if not self._tier2_restore_blocked(): self.set_motion_profile(saved_profile)

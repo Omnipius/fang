@@ -225,7 +225,7 @@ class CornerRotateMixin:
     def execute_rotate_primitive(self, target_yaw: float, wait_scan: bool = True) -> dict:
         """Stop, scan & fix pose -> rotate to target_yaw -> stop, scan & fix pose -> fine heading trim."""
         if (err := self._rotate_ready_err()):
-            return {"success": False, "message": err}
+            return {"success": False, "status": "fault", "message": err}
         self.goal_cancel_ev.clear()
         self._in_corner_maneuver = True
         try:

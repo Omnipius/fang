@@ -321,3 +321,71 @@ class CliffHazardGuardsTests(unittest.TestCase):
         mp._ensure_engaged = lambda **_kw: self.fail("must not re-engage on cliff")
         self.assertFalse(mp._ensure_pre_zone_engaged({}, {"engaged": False, "cliff_active": True}, "Den"))
         self.assertIn("(cliff)", aborted[-1][1])
+
+    def test_dock_power_tier2_abort_teardown_and_send_failures(self):
+        from driver.corner_rotate import CornerRotateMixin
+        from driver.dock_controller_helpers import clean_motor_ready_err
+        from driver.driver_services import DriverServicesMixin
+        from driver.esp_transport import EspTransportMixin
+        from driver.motion_primitives import MotionPrimitivesMixin
+        from driver.stripe_path import StripePathMixin
+        self.assertIn("power", clean_motor_ready_err(_cliff_driver(cliff_active=False, ext_pwr=1)))
+        self.assertIn("power", clean_motor_ready_err(_cliff_driver(cliff_active=False, vext_v=19.0)))
+        sent, disc = [], []
+        drv_t = _cliff_driver(cliff_active=True, _send_line=lambda c: (sent.append(c), True)[1], _handle_disconnect=lambda: disc.append(True))
+        drv_t.uart_fault_ev, drv_t.uart_fault_active = threading.Event(), True
+        drv_t.uart_fault_ev.set()
+        self.assertFalse(EspTransportMixin._finish_tier2_restore(drv_t, True, True, "clean", [0, 0, 0], False))
+        self.assertEqual((sent, disc, drv_t.uart_fault_ev.is_set(), drv_t.uart_fault_active), (["#STOP", "#AUTO OFF"], [True], True, True))
+        drv_c = _cliff_driver(cliff_active=False)
+        drv_c.goal_cancel_ev.set()
+        drv_c._handshake_cmd = lambda *_a, **_kw: "#PONG"
+        with self.assertRaises(RuntimeError):
+            EspTransportMixin._run_tier2_handshake(drv_c)
+        drv_f = _cliff_driver(cliff_active=False, bridge_caps={"side_brush": True}, side_brush_enabled=True, _send_line=lambda _c: False)
+        ds = DriverServicesMixin()
+        for k, v in vars(drv_f).items(): setattr(ds, k, v)
+        ds._vac_cmd_pct, ds._brush_cmd_rpm = (lambda: 65), (lambda: 1200)
+        ds._can_restore_side_brush = lambda saved: EspTransportMixin._can_restore_side_brush(ds, saved)
+        ds.vacuum_on = ds.brush_on = ds.side_brush_on = False
+        for fn in (DriverServicesMixin.srv_vacuum_on, DriverServicesMixin.srv_brush_on, DriverServicesMixin.srv_side_brush_on):
+            r = SimpleNamespace(success=True, message=""); fn(ds, None, r); self.assertFalse(r.success)
+        self.assertEqual((ds.vacuum_on, ds.brush_on, ds.side_brush_on), (False, False, False))
+        EspTransportMixin._restore_tier2_vac(ds); EspTransportMixin._restore_tier2_brush(ds); EspTransportMixin._restore_tier2_side_brush(ds, True)
+        self.assertEqual((ds.vacuum_on, ds.brush_on, ds.side_brush_on), (False, False, False))
+        sp = StripePathMixin(); sp._send_line = lambda _c: False; sp.active_nav_path = [[0.0, 0.0]]; sp.get_logger = lambda: MagicMock()
+        self.assertFalse(sp._send_path_to_esp([(1.0, 0.0)], 0.0, False))
+        self.assertEqual(sp.active_nav_path, [[0.0, 0.0]])
+        cr, mp = CornerRotateMixin(), MotionPrimitivesMixin()
+        for obj in (cr, mp):
+            for k, v in vars(_cliff_driver(cliff_active=True)).items(): setattr(obj, k, v)
+        self.assertEqual(cr.execute_rotate_primitive(0.5)["status"], "fault")
+        self.assertEqual(mp.execute_move_primitive(0.1)["status"], "fault")
+
+    def test_brush_vext_zone_exit_and_mission_hazard_classification(self):
+        from web.brush_guard import BrushGuard
+        from web.mission_phases import MissionPhasesMixin
+        from web.mission_phases_helpers import entry_abort_msg, quick_wp_call_status
+        from web.mission_stripes_helpers import ensure_stripe_engaged_impl, prepare_furn_step_impl
+        bg = BrushGuard()
+        self.assertFalse(BrushGuard._sensor_allows_stall_check({"cliff_active": False, "brush_on": True, "ext_pwr": 0, "vext_v": 19.0}))
+        bg.suppressed_zone, bg.suppressed_stall, bg.stall_ts, bg.stall_xy = True, False, 0.0, (0.0, 0.0)
+        calls = []
+        zm = SimpleNamespace(get_all=lambda: {"brush_off_zones": [{"id": "r", "enabled": True, "polygon": [[1, 1], [2, 1], [2, 2], [1, 2]]}]})
+        runner = SimpleNamespace(_motors_desired_on=True, mgr=SimpleNamespace(zones_mgr=zm, latest_status={"engaged": True, "ext_pwr": 0, "vext_v": 19.0}, call_driver=lambda *_a, **_kw: calls.append(_a) or {"success": True}, get_logger=lambda: MagicMock()))
+        bg.sync_zone(runner, (0.0, 0.0, 0.0), True, status={"engaged": True, "ext_pwr": 0, "vext_v": 19.0})
+        bg.suppressed_stall = True
+        bg.check_entanglement(runner, {"engaged": True, "ext_pwr": 0, "vext_v": 19.0}, (1.0, 0.0), True, True, now=20.0)
+        self.assertEqual((calls, bg.suppressed_zone, bg.suppressed_stall), ([], True, True))
+        aborted = []
+        m_mgr = SimpleNamespace(latest_status={"wheel_drops": False, "cliff_active": True}, capture_snapshot=lambda: {}, get_live_state=lambda **_kw: {"status": {"engaged": True, "cliff_active": True}})
+        m_run = SimpleNamespace(cancel_ev=threading.Event(), mgr=m_mgr, _abort=lambda _rs, st, msg, **_kw: (aborted.append(msg), False)[1], _recover_disconnect=lambda *_a, **_kw: self.fail("must not recover on cliff"))
+        mp = MissionPhasesMixin.__new__(MissionPhasesMixin)
+        mp.mgr, mp._abort, mp._recover_disconnect, mp.cancel_ev = m_mgr, m_run._abort, m_run._recover_disconnect, m_run.cancel_ev
+        self.assertFalse(mp._ensure_pre_zone_engaged({}, {"engaged": True, "cliff_active": True}, "Den"))
+        self.assertFalse(mp._ensure_edge_engaged({"vacuum": True, "brush": True}, {"engaged": True, "cliff_active": True}, "Den")[1])
+        self.assertFalse(prepare_furn_step_impl(m_run, {"vacuum": True, "brush": True}, {}, "Den")[2])
+        self.assertFalse(ensure_stripe_engaged_impl(m_run, {"vacuum": True, "brush": True}, {"engaged": True, "cliff_active": True}, 0, "Den"))
+        self.assertIn("(cliff)", entry_abort_msg("fault", "Den", m_mgr))
+        self.assertEqual(quick_wp_call_status(threading.Event(), {"success": False, "status": "fault"}), "fault")
+        self.assertTrue(all("(cliff)" in m for m in aborted))

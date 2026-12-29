@@ -38,18 +38,20 @@ class PathEventsMixin:
         if self._path_send_blocked():
             return False
         if hasattr(self, "_send_goal_path"):
-            self._send_goal_path(pts2, ps["yaw"], ps["has_yaw"], bool(ps.get("mid_goal")))
+            res = self._send_goal_path(pts2, ps["yaw"], ps["has_yaw"], bool(ps.get("mid_goal")))
         elif ps.get("mid_goal"):
-            self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"], mid_goal=True)
+            res = self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"], mid_goal=True)
         else:
-            self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"])
-        return True
+            res = self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"])
+        return res is not False
 
     def _send_or_abort_replan(self, ps: dict, pts2: list, is_ideal: bool, last_was_rejoin: bool, guard_edge_s: float, guard_other_s: float, abort_check=None):
         if self._path_send_blocked() or (abort_check is not None and abort_check()):
             return self._ev_abort_status()
+        if not self._send_path_ps(pts2, ps):
+            return self._ev_abort_status()
         self._reset_after_replan(ps, pts2, is_ideal, last_was_rejoin, guard_edge_s, guard_other_s)
-        return None if self._send_path_ps(pts2, ps) else self._ev_abort_status()
+        return None
 
     def _ev_abort_status(self):
         if self.wheel_drops or getattr(self, "cliff_active", False):
@@ -212,17 +214,20 @@ class PathEventsMixin:
         ab_fn = getattr(self, "_recovery_aborted", None)
         return bool((callable(ab_fn) and ab_fn()) or getattr(self, "_last_recovery_snag", False))
 
-    def _send_edge_hold_if_due(self):
-        if self.motion_profile == "edge" and getattr(self, "_edge_hold_next_m", 0.0) > 0.0:
-            self._send_line(f"#EDGE_HOLD {self._edge_hold_next_m:.2f}")
-            self._edge_hold_next_m = 0.0
+    def _send_edge_hold_if_due(self) -> bool:
+        if self._path_send_blocked(): return False
+        if self.motion_profile != "edge" or getattr(self, "_edge_hold_next_m", 0.0) <= 0.0: return True
+        ok = bool(self._send_line(f"#EDGE_HOLD {self._edge_hold_next_m:.2f}"))
+        if ok: self._edge_hold_next_m = 0.0
+        return ok
 
     def _flush_edge_hold_and_send(self, ps: dict, pts2: list, abort_check, is_ideal: bool = False):
         if self._path_send_blocked() or abort_check():
             return self._ev_abort_status()
+        if not self._send_edge_hold_if_due() or not self._send_path_ps(pts2, ps):
+            return self._ev_abort_status()
         self._reset_after_replan(ps, pts2, is_ideal, False, 1.0, 8.5)
-        self._send_edge_hold_if_due()
-        return None if self._send_path_ps(pts2, ps) else self._ev_abort_status()
+        return None
 
     def _handle_goal_bumper_ev(self, ps: dict, abort_check):
         is_snag = self.snag_ev.is_set()
@@ -417,12 +422,12 @@ class PathEventsMixin:
         return self._send_proactive_pts(ps, pts2, abort_check)
 
     def _send_proactive_pts(self, ps: dict, pts2: list, abort_check):
-        if self._path_send_blocked() or abort_check():
+        if self._path_send_blocked() or abort_check() or not self._send_path_ps(pts2, ps):
             return self._ev_abort_status(), True
         old_anchor = ps["progress_anchor"]
         self._reset_after_replan(ps, pts2, False, False, 1.0, 4.5)
         ps["progress_anchor"] = old_anchor
-        return (None, True) if self._send_path_ps(pts2, ps) else (self._ev_abort_status(), True)
+        return None, True
 
     def _rejoin_recovery_pts(self, x: float, y: float, yaw: float, ls_xy, allow_nudge: bool):
         pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_nudge)

@@ -335,15 +335,14 @@ class PathFollowerMixin:
         if hasattr(gfut, "add_done_callback"):
             gfut.add_done_callback(lambda f, g=gen: apply_follow_path_goal(self, g, f, self._on_follow_path_result))
 
-    def _send_goal_path(self, pts: list, yaw: float, has_yaw: bool, mid_goal: bool):
+    def _send_goal_path(self, pts: list, yaw: float, has_yaw: bool, mid_goal: bool) -> bool:
         be = getattr(self, "backend", None)
         if be is not None and getattr(be, "uses_nav2_controller", False):
             self._send_follow_path(pts, yaw, has_yaw)
-            return
+            return True
         if mid_goal:
-            self._send_path_to_esp(pts, yaw, has_yaw, mid_goal=True)
-        else:
-            self._send_path_to_esp(pts, yaw, has_yaw)
+            return self._send_path_to_esp(pts, yaw, has_yaw, mid_goal=True) is not False
+        return self._send_path_to_esp(pts, yaw, has_yaw) is not False
 
     def _goal_aborted_or_stale(self, goal_gen) -> bool:
         return goal_gen is not None and int(getattr(self, "_goal_gen", 0)) != goal_gen

@@ -212,7 +212,7 @@ class MissionHelpersMixin:
         bg = getattr(self, "_brush_guard", None)
         if not (allow_eco and brush and bg is not None):
             return False
-        bg.sync_zone(self, pose, brush)
+        bg.sync_zone(self, pose, brush, status=s)
         return bg.check_entanglement(self, s, pose, vacuum, brush)
 
     def _brush_need_on(self, cur: dict, brush: bool, force: bool) -> bool:

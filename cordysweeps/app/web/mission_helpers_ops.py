@@ -113,7 +113,7 @@ def maybe_note_brush_on(bg, is_rearm: bool) -> None:
 
 def maybe_sync_brush_zone(bg, brush: bool, pose_fn, cur: dict, runner) -> None:
     if bg is not None and brush:
-        bg.sync_zone(runner, pose_fn(cur), brush)
+        bg.sync_zone(runner, pose_fn(cur), brush, status=cur)
 
 
 def close_eco_off_timer(runner, now: float) -> None:

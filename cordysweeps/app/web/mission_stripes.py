@@ -15,7 +15,7 @@ from web.mission_phases import _line_start_for_wp
 from web.mission_phases_helpers import scaled_wp_clr
 from web.mission_stripes_helpers import (
     build_mission_run_record, classify_mission_fault_code, empty_replan_candidates, ensure_dock_engaged_impl,
-    finalize_remap_auto_save, finalize_remap_no_save,
+    ensure_stripe_engaged_impl, finalize_remap_auto_save, finalize_remap_no_save,
     finalize_remap_save_impl, furn_drive_dist, handle_stripe_fault_impl,
     handle_stripe_non_ok_impl, handle_stripe_pause_impl, handle_stripe_rotate_fault_impl, is_brush_snag_retry, is_clean_stripe_done,
     is_lane_stepover, is_remap_stack, live_pose_xy_from_status, prepare_furn_step_impl,
@@ -377,8 +377,8 @@ class MissionStripesMixin:
 
     def _exec_stripe_step(self, rs: dict, ctx: dict, stripes: list, z_idx: int, zname: str, cur: dict, did_rc: bool) -> bool:
         idx, wp = ctx["idx"], stripes[ctx["idx"]]
-        if not cur.get("engaged") and not self._recover_disconnect(f"cleaning {zname} stripe {idx + 1}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="clean"):
-            return self._abort(rs, "fault", f"Stopped during {zname} (fault)", capture_snap=True)
+        if not ensure_stripe_engaged_impl(self, rs, cur, idx, zname):
+            return False
         self._prep_stripe_motors_and_idx(rs, ctx, wp, z_idx, zname, cur)
         if wp.get("action") == "rotate":
             return self._exec_stripe_rotate(rs, ctx, stripes, wp, cur, zname)

@@ -5250,5 +5250,19 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   vm.runInContext(`st = { robot_backend: 'esp32_bridge', nav_state: 'standby', status: { engaged: true } };`, apCtx.sandbox);
   apCtx.sandbox.renderCalibData({ active: false, auto_cal_active: false, draft: { wheel_track_m: 0.25 }, saved: {}, preview: {} });
   assert.equal(apCtx.getEl('btn_calib_apply').disabled, true);
+  // renderCalibData preserves calibCancelPending when auto_cal_active === true and c.active === false
+  vm.runInContext(`calibCancelPending = true; calibPollErrShown = false;`, apCtx.sandbox);
+  apCtx.getEl('calib_status').innerText = 'Cancelling calibration...';
+  apCtx.sandbox.renderCalibData({ active: false, auto_cal_active: true, auto_cal: { active: true, message: 'Running' }, draft: {}, saved: {}, preview: {} });
+  assert.equal(vm.runInContext('calibCancelPending', apCtx.sandbox), true);
+  assert.equal(apCtx.getEl('calib_status').innerText, 'Cancelling calibration...');
+  // Fallback-opened calib_modal (open === false, data-fallback-open="1") stays visible and focusable
+  const dlg = apCtx.getEl('calib_modal');
+  dlg.open = false; dlg.setAttribute('data-fallback-open', '1'); dlg.style.display = 'block';
+  assert.equal(apCtx.sandbox.calibModalVisible(), true);
+  assert.equal(apCtx.sandbox.isClosedContainer(dlg), false);
+  const ccBtn = apCtx.getEl('btn_calib_close');
+  ccBtn.parentElement = dlg;
+  assert.equal(apCtx.sandbox.isElHidden(ccBtn), false);
   }
 });

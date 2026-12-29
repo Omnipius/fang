@@ -25,8 +25,11 @@ def drive_edge_indices(edge_wps: list) -> list:
     return [i for i, w in enumerate(edge_wps[:-1]) if w.get("action", "drive") == "drive"]
 
 
-def entry_abort_msg(st: str, zname: str) -> str:
-    return f"Cancelled entering {zname}" if st == "cancelled" else f"Robot offline / disconnected entering {zname}"
+def entry_abort_msg(st: str, zname: str, mgr=None) -> str:
+    if st == "cancelled":
+        return f"Cancelled entering {zname}"
+    haz = edge_fault_reason(mgr) if mgr is not None else "offline"
+    return f"Stopped entering {zname} ({haz})" if haz in ("wheel_drop", "cliff") else f"Robot offline / disconnected entering {zname}"
 
 
 def corner_abort_msg(rc_st: str, zname: str, act: str) -> str:
@@ -89,6 +92,22 @@ def pre_zone_hazard_reason(cur: dict) -> str:
 
 def cancel_or_ok(cancel_ev) -> str:
     return "cancelled" if cancel_ev.is_set() else "ok"
+
+
+def quick_wp_call_status(cancel_ev, res) -> str:
+    if cancel_ev.is_set():
+        return "cancelled"
+    return "fault" if (isinstance(res, dict) and res.get("status") == "fault") else "ok"
+
+
+def ensure_edge_engaged_impl(runner, rs: dict, cur: dict, zname: str):
+    if (haz := pre_zone_hazard_reason(cur)):
+        return None, runner._abort(rs, "fault", f"Stopped edging {zname} ({haz})", capture_snap=True)
+    if cur.get("engaged"):
+        return cur, True
+    if not runner._recover_disconnect(f"edging {zname}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="edge"):
+        return None, runner._abort(rs, "fault", f"Stopped edging {zname} ({edge_fault_reason(runner.mgr)})", capture_snap=True)
+    return runner.mgr.get_live_state(force=True)["status"], True
 
 
 def reverse_payload(wpt: dict) -> dict:

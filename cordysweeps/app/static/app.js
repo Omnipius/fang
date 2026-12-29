@@ -541,6 +541,7 @@ async function callApi(url, body = null, method = 'POST', reqOpts = {}) {
 }
 function isClosedContainer(p) {
   const tag = String(p.tagName || '').toUpperCase();
+  if (tag === 'DIALOG' && p.getAttribute?.('data-fallback-open') === '1') return false;
   return (tag === 'DETAILS' || tag === 'DIALOG') && p.open === false;
 }
 function isDrawbarHiddenEl(el) {
@@ -3779,7 +3780,11 @@ function formatCalibSummary(k, c) {
 function calibModalVisible() {
   const dlg = document.getElementById('calib_modal');
   if (!dlg) return false;
+  if (dlg.getAttribute?.('data-fallback-open') === '1') return true;
   return typeof dlg.open === 'boolean' ? dlg.open : dlg.style?.display === 'block';
+}
+function isCalibResActive(c) {
+  return Boolean(c && (c.active || c.auto_cal_active === true));
 }
 function setCalibStepTexts(d) {
   document.getElementById('cal_rw').innerText = d.right_wall ? `${d.right_wall.wall_sensor_zero_mm} mm` : '--';
@@ -3795,14 +3800,14 @@ function shouldKeepCalibStatus(c, opts) {
   if (c.error) return false;
   if (opts.preserveStatus) return true;
   if (calibPollErrShown) return false;
-  return Boolean((opts.preserveWhileActive || calibCancelPending || calibPreserveErr) && c.active);
+  return Boolean((opts.preserveWhileActive || calibCancelPending || calibPreserveErr) && isCalibResActive(c));
 }
 function syncCalibStatusIfKept(c, opts) {
   const wasPollErr = calibPollErrShown;
   const keep = shouldKeepCalibStatus(c, opts);
   calibPollErrShown = false;
   if (keep) return;
-  const recoverCancel = wasPollErr && calibCancelPending && c.active && !c.error;
+  const recoverCancel = wasPollErr && calibCancelPending && isCalibResActive(c) && !c.error;
   calibPreserveErr = !!c.error;
   if (recoverCancel) { setCalibStatusText('Cancelling calibration...', false); return; }
   const stEl = document.getElementById('calib_status');
@@ -4925,7 +4930,7 @@ function renderCalibData(c, opts = {}) {
   calibLoading = false;
   hasCalibDraft = Object.keys(d).length > 0;
   activeCalibFlag = !!c.active;
-  if (!c.active) calibCancelPending = false;
+  if (!isCalibResActive(c)) calibCancelPending = false;
   syncCalibPreserveStatus(c, opts);
   setCalibStepTexts(d);
   syncCalibStatusIfKept(c, opts);

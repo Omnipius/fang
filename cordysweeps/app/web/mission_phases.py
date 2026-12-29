@@ -17,10 +17,10 @@ from web.mission_phases_helpers import (
     adjust_reverse_wp, build_edge_replan_ctx, build_edge_retry_ctx, cancel_or_ok,
     corner_action_req, corner_abort_msg, corner_recovery_status, drive_edge_indices,
     edge_fault_reason, edge_replan_base_ok, edge_retry_status_needed, edge_timeout_s,
-    end_segment_record, enter_first_candidate, entry_abort_msg, fallback_anchor,
+    end_segment_record, ensure_edge_engaged_impl, enter_first_candidate, entry_abort_msg, fallback_anchor,
     handle_quick_loop_result, is_edge_drive_skip, maybe_set_replan_sig, non_fault_outcome,
     plain_edge_indices, pre_zone_hazard_reason, pre_zone_replan_apply, prev_wp_allows_replan,
-    record_local_edge_patch, restore_clean_profile, reverse_payload, ring_entry_terminal,
+    quick_wp_call_status, record_local_edge_patch, restore_clean_profile, reverse_payload, ring_entry_terminal,
     run_quick_edge_loop_body, run_quick_loops_iter, scaled_wp_clr, set_wp_index_msg, spliced_tail_ok,
     stamp_env_ver, stripe_entry_cands, zone_needs_replan_msg,
 )
@@ -88,11 +88,9 @@ class MissionPhasesMixin:
     def _exec_quick_edge_wp(self, wpt: dict, tracker, vacuum: bool, brush: bool) -> str:
         act = wpt.get("action")
         if act == "rotate":
-            self.mgr.call_driver("POST", "/internal/rotate", {"yaw": wpt["yaw"], "wait_scan": True}, timeout=28.0)
-            return cancel_or_ok(self.cancel_ev)
+            return quick_wp_call_status(self.cancel_ev, self.mgr.call_driver("POST", "/internal/rotate", {"yaw": wpt["yaw"], "wait_scan": True}, timeout=28.0))
         if act == "reverse":
-            self.mgr.call_driver("POST", "/internal/move", reverse_payload(wpt), timeout=15.0)
-            return cancel_or_ok(self.cancel_ev)
+            return quick_wp_call_status(self.cancel_ev, self.mgr.call_driver("POST", "/internal/move", reverse_payload(wpt), timeout=15.0))
         return self._exec_quick_edge_drive_wp(wpt, tracker, vacuum, brush)
 
     def _abort(self, rs: dict, state: str, msg: str, capture_snap: bool = False) -> bool:
@@ -144,13 +142,14 @@ class MissionPhasesMixin:
         return pre_zone_replan_apply(self, rs, z_idx, replan_or_patch_zone(self, zp, (float(c_p[0]), float(c_p[1]))), cur_env_ver, sig, zname, zp)
 
     def _ensure_pre_zone_engaged(self, rs: dict, cur: dict, zname: str) -> bool:
-        if cur.get("engaged"):
-            return True
-        pre_snap, haz = self.mgr.capture_snapshot(), pre_zone_hazard_reason(cur)
-        if haz or not self._ensure_engaged(max_tries=2):
-            rs["fault_snapshot"] = pre_snap
-            return self._abort(rs, "fault", f"Stopped before {zname} ({haz or 'fault'})")
-        return True
+        if (haz := pre_zone_hazard_reason(cur)):
+            rs["fault_snapshot"] = self.mgr.capture_snapshot()
+            return self._abort(rs, "fault", f"Stopped before {zname} ({haz})")
+        if cur.get("engaged"): return True
+        pre_snap = self.mgr.capture_snapshot()
+        if self._ensure_engaged(max_tries=2): return True
+        rs["fault_snapshot"] = pre_snap
+        return self._abort(rs, "fault", f"Stopped before {zname} (fault)")
 
     def _pre_zone_prepare(self, rs: dict, zp: dict, z_idx: int) -> tuple:
         zname = zp["zone_name"]
@@ -170,7 +169,7 @@ class MissionPhasesMixin:
 
     def _retry_entry_fault(self, rs: dict, attempt: int, max_tries: int, zname: str, label: str) -> bool:
         pre_snap = self.mgr.capture_snapshot()
-        if attempt < max_tries - 1 and self._recover_disconnect(f"entering {zname} {label}", profile="transit"):
+        if edge_fault_reason(self.mgr) not in ("wheel_drop", "cliff") and attempt < max_tries - 1 and self._recover_disconnect(f"entering {zname} {label}", profile="transit"):
             return True
         rs["fault_snapshot"] = pre_snap
         return False
@@ -204,7 +203,7 @@ class MissionPhasesMixin:
         if st == "paused":
             return True if self.resume_from_pause(rs, profile="transit") else self._abort(rs, "cancelled", entry_abort_msg("cancelled", zname))
         if ring_entry_terminal(st):
-            self._abort(rs, st, entry_abort_msg(st, zname))
+            self._abort(rs, st, entry_abort_msg(st, zname, self.mgr))
             return False
         return st == "done:4"
 
@@ -418,11 +417,7 @@ class MissionPhasesMixin:
         return self._edge_waypoints_blocked_by_live_env([wp])
 
     def _ensure_edge_engaged(self, rs: dict, cur: dict, zname: str):
-        if cur.get("engaged"):
-            return cur, True
-        if not self._recover_disconnect(f"edging {zname}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="edge"):
-            return None, self._abort(rs, "fault", f"Robot offline / disconnected edging {zname}", capture_snap=True)
-        return self.mgr.get_live_state(force=True)["status"], True
+        return ensure_edge_engaged_impl(self, rs, cur, zname)
 
     def _prepare_edge_step(self, rs: dict, ring: list, ei: int, zname: str):
         cur = self.mgr.get_live_state()["status"]

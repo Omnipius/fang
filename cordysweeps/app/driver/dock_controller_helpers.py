@@ -283,7 +283,34 @@ def tier1_wait_done(drv) -> bool:
 def clean_motor_ready_err(drv) -> str:
     if not (getattr(drv, "engaged", False) and getattr(drv, "auto_mode", False)):
         return "Not engaged"
-    return _dock_hazard_err(drv)
+    if (haz := _dock_hazard_err(drv)):
+        return haz
+    return "External power (dock) active" if _tier2_power_active(drv) else ""
+
+
+def raise_if_uart_aborted(drv) -> None:
+    if uart_recover_aborted(drv):
+        raise RuntimeError("Tier-2 handshake blocked by safety hazard or cancel")
+
+
+def _send_abort_quiet(drv, cmd: str) -> None:
+    send = getattr(drv, "_send_line", None)
+    if callable(send):
+        try:
+            send(cmd)
+        except Exception:
+            pass
+
+
+def abort_tier2_restore(drv) -> bool:
+    drv.vacuum_on = drv.brush_on = drv.side_brush_on = False
+    if getattr(drv, "sock", None):
+        _send_abort_quiet(drv, "#STOP")
+        _send_abort_quiet(drv, "#AUTO OFF")
+    disc = getattr(drv, "_handle_disconnect", None)
+    if callable(disc):
+        disc()
+    return False
 
 
 def _dock_hazard_abort_code(owner) -> str:
