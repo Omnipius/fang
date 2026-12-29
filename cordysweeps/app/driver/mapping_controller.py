@@ -22,7 +22,7 @@ from driver.mapping_lifecycle_helpers import (
     dispatch_mapping_mode, dry_run_mapping_status,
     has_bumper_overhang, map_yaml_text, maybe_clear_fresh_map_artifacts,
     mirror_checkpoint_ha,
-    open_and_ping_mapping,
+    open_and_ping_mapping, passive_reconnect_blocked, passive_reconnect_gen_stale,
     poll_digital_wheel_drop,
     reconnect_session_busy,
     start_manual_mapping_impl,
@@ -103,26 +103,26 @@ class MappingControllerMixin:
         ack = self._handshake_cmd("#PASSIVE ON", wait_s=2.0, expect="#ACK PASSIVE_ON")
         return "PASSIVE_ON" in ack and self._reconnect_safe_to_engage()
 
-    def _try_reconnect_passive_inner(self) -> bool:
+    def _try_reconnect_passive_inner(self, gen: int = None) -> bool:
         if hasattr(self, "_accumulate_slam_odom_before_reset"):
             self._accumulate_slam_odom_before_reset(zero_odom=True)
         s = self._open_bridge_socket(hot_reconnect=True)
-        if not self._reconnect_safe_to_engage():
+        if passive_reconnect_blocked(self, gen):
             s.close()
             return False
         start_rx_thread(self, s)
-        if not self._finish_passive_handshake():
+        if passive_reconnect_gen_stale(self, gen) or not self._finish_passive_handshake():
             raise RuntimeError("Passive reconnect aborted or handshake failed")
         self._last_telem_ts = 0.0
         self.passive_mapping = True
         return True
 
-    def _reconnect_passive_mapping_once(self) -> bool:
+    def _reconnect_passive_mapping_once(self, gen: int = None) -> bool:
         with self.ctrl_lock:
-            if not self._reconnect_safe_to_engage():
+            if passive_reconnect_blocked(self, gen):
                 return False
             try:
-                return self._try_reconnect_passive_inner()
+                return self._try_reconnect_passive_inner(gen)
             except Exception as exc:
                 self.get_logger().warning(f"[PASSIVE_RECONNECT] Attempt failed: {exc}")
                 teardown_failed_mapping(self, disconnect=False, force_passive=True)

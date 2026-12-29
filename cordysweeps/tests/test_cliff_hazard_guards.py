@@ -347,6 +347,7 @@ class CliffHazardGuardsTests(unittest.TestCase):
         for k, v in vars(drv_f).items(): setattr(ds, k, v)
         ds._vac_cmd_pct, ds._brush_cmd_rpm = (lambda: 65), (lambda: 1200)
         ds._can_restore_side_brush = lambda saved: EspTransportMixin._can_restore_side_brush(ds, saved)
+        ds._tier2_restore_blocked = lambda: False
         ds.vacuum_on = ds.brush_on = ds.side_brush_on = False
         for fn in (DriverServicesMixin.srv_vacuum_on, DriverServicesMixin.srv_brush_on, DriverServicesMixin.srv_side_brush_on):
             r = SimpleNamespace(success=True, message=""); fn(ds, None, r); self.assertFalse(r.success)

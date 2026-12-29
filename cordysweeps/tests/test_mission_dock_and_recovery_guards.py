@@ -339,3 +339,41 @@ class MissionDockAndRecoveryGuardsTests(unittest.TestCase):
         r_st._finalize_remap_save = MagicMock()
         self.assertFalse(ensure_dock_engaged_impl(r_st, rs_st, r_st._finalize_remap_save))
         r_st._ensure_engaged.assert_called_once()
+
+    def test_stale_live_snapshots_fail_safely_across_poll_recover_and_routes(self):
+        from web.mission_helpers import MissionHelpersMixin
+        from web.mission_helpers_ops import _skip_mission_undock, undock_if_on_dock
+        from web.routes_control_helpers import _ensure_engaged_for_cal, engaged_dock_err, sleep_stack
+        from web.routes_map import _refresh_after_map_change
+        stale_eng = {"status": {"engaged": True, "ext_pwr": 0}, "stale": True, "nav_state": "navigating"}
+        stale_dis = {"status": {"engaged": False, "ext_pwr": 0}, "stale": True}
+        on_poll = MagicMock()
+        mh = MissionHelpersMixin.__new__(MissionHelpersMixin)
+        mh.cancel_ev, mh.pause_ev, mh._motors_desired_on = threading.Event(), None, True
+        mh._ensure_engaged = lambda **_kw: True
+        mh._restore_after_disconnect = MagicMock()
+        mh._set_clean_motors = MagicMock()
+        mh.mgr = SimpleNamespace(
+            latest_status={"engaged": True, "amcl": [0.0, 0.0, 0.0]}, last_amcl=[0.0, 0.0, 0.0],
+            get_live_state=lambda force=True: stale_eng, get_logger=lambda: MagicMock(),
+            disengage=MagicMock(), stop_stack=MagicMock(), call_driver=MagicMock(),
+            is_running=lambda: True, engage=MagicMock(return_value={"success": False, "message": "stale"}),
+        )
+        done, _, _ = mh._poll_nav_step(None, False, True, True, None, None, 0.0, on_poll=on_poll)
+        self.assertEqual(done, "fault"); on_poll.assert_not_called()
+        self.assertFalse(mh._recover_disconnect("Den", rearm_clean=True))
+        mh.mgr.disengage.assert_called_once(); mh._restore_after_disconnect.assert_not_called()
+        self.assertFalse(_skip_mission_undock(mh.mgr))
+        self.assertFalse(undock_if_on_dock(mh.mgr)); mh.mgr.call_driver.assert_not_called()
+        self.assertIsNotNone(engaged_dock_err(mh.mgr))
+        self.assertIsNotNone(_ensure_engaged_for_cal(mh.mgr))
+        mh.mgr.get_live_state = lambda force=True: stale_dis
+        self.assertFalse(sleep_stack(mh.mgr)["success"]); mh.mgr.stop_stack.assert_not_called()
+        from unittest.mock import patch
+        mh.mgr.meta = {}
+        with patch("web.routes_map.load_map_meta", return_value={}), \
+             patch("web.routes_map_helpers.safe_recompute_rooms"), \
+             patch("web.routes_zones.bump_zones_version"), \
+             patch("web.routes_map_helpers.notify_mqtt_discovery"):
+            _refresh_after_map_change(mh.mgr)
+        mh.mgr.stop_stack.assert_not_called()

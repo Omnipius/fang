@@ -323,12 +323,28 @@ def invalidate_passive_reconnect(drv) -> None:
     drv._passive_reconnecting = False
 
 
+def passive_reconnect_gen_stale(ctrl, gen) -> bool:
+    return gen is not None and int(getattr(ctrl, "_passive_reconnect_gen", 0)) != gen
+
+
+def passive_reconnect_blocked(ctrl, gen) -> bool:
+    return passive_reconnect_gen_stale(ctrl, gen) or not ctrl._reconnect_safe_to_engage()
+
+
+def _join_rx_thread_quiet(drv) -> None:
+    import threading
+    t = getattr(drv, "rx_thread", None)
+    if t is not None and t is not threading.current_thread() and t.is_alive():
+        t.join(timeout=1.0)
+
+
 def _stop_rx_and_close_sock(drv) -> None:
     if (rx_ev := getattr(drv, "rx_stop_ev", None)) is not None:
         rx_ev.set()
     close_fn = getattr(drv, "_close_sock_quiet", None)
     if callable(close_fn):
         close_fn()
+    _join_rx_thread_quiet(drv)
 
 
 def teardown_stale_passive_for_engage(drv) -> None:

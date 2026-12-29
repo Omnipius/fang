@@ -353,19 +353,34 @@ def _should_poll_tcp(runner, os_mod) -> bool:
     return (not _has_sup_token(os_mod)) or (not _has_ha_fuel_target(mgr, os_mod))
 
 
-def _skip_mission_undock(mgr) -> bool:
+def _undock_state_from_status(mgr, st) -> str:
     from driver.robot_backend_ros2 import ros2_undock_service_configured
     from web.brush_guard import _ext_power_active
     from web.standby_helpers import _is_ros2_cmd_vel_backend
-    if not _ext_power_active(mgr.get_live_state(force=True)["status"]):
-        return True
-    return _is_ros2_cmd_vel_backend(mgr) and not ros2_undock_service_configured()
+    if not _ext_power_active(st or {}):
+        return "skip"
+    return "skip" if (_is_ros2_cmd_vel_backend(mgr) and not ros2_undock_service_configured()) else "undock"
+
+
+def _mission_undock_state(mgr) -> str:
+    raw = mgr.get_live_state(force=True)
+    if not isinstance(raw, dict) or raw.get("stale"):
+        return "stale"
+    return _undock_state_from_status(mgr, raw.get("status"))
+
+
+def _skip_mission_undock(mgr) -> bool:
+    return _mission_undock_state(mgr) == "skip"
 
 
 def undock_if_on_dock(mgr) -> bool:
     from web.standby_helpers import undock_backend_blocked_err
-    if _skip_mission_undock(mgr):
+    ust = _mission_undock_state(mgr)
+    if ust == "skip":
         return True
+    if ust == "stale":
+        mgr.get_logger().error("Resume undock aborted: live state stale")
+        return False
     if (blk := undock_backend_blocked_err(mgr)) is not None:
         mgr.get_logger().error(f"Resume undock blocked: {blk['message']}")
         return False

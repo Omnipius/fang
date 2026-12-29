@@ -5476,13 +5476,39 @@ test('Failed map image load retries after throttle window and clears on recovery
   ctx.sandbox.refreshMapImg('api/map.png?t=1000');
   createdImgs.at(-1).onerror();
   assert.equal(vm.runInContext('mapLoadFailed', ctx.sandbox), true);
+  assert.equal(vm.runInContext('mapLoadInFlight', ctx.sandbox), false);
   await ctx.sandbox.syncMapFromPoll(1, 2500);
   assert.equal(createdImgs.length, 1);
   await ctx.sandbox.syncMapFromPoll(1, 5000);
   assert.equal(createdImgs.length, 2);
   assert.match(createdImgs.at(-1).src, /r=5000/);
+  assert.equal(vm.runInContext('mapLoadInFlight', ctx.sandbox), true);
+  // In-flight retry is not superseded after 3s on slow link
+  await ctx.sandbox.syncMapFromPoll(1, 9000);
+  assert.equal(createdImgs.length, 2);
   createdImgs.at(-1).onload();
   assert.equal(vm.runInContext('mapLoadFailed', ctx.sandbox), false);
-  await ctx.sandbox.syncMapFromPoll(1, 10000);
+  assert.equal(vm.runInContext('mapLoadInFlight', ctx.sandbox), false);
+  assert.equal(ctx.getEl('foot').innerText, vm.runInContext('DEFAULT_FOOT_HINT', ctx.sandbox));
+  await ctx.sandbox.syncMapFromPoll(1, 15000);
   assert.equal(createdImgs.length, 2);
+  // live_obs refresh updates lastMapRefresh so immediate error waits 3s
+  vm.runInContext(`mapLayers.live_obs = true; lastMapRefresh = 0;`, ctx.sandbox);
+  await ctx.sandbox.syncMapFromPoll(2, 20000);
+  assert.equal(createdImgs.length, 3);
+  assert.equal(vm.runInContext('lastMapRefresh', ctx.sandbox), 20000);
+  createdImgs.at(-1).onerror();
+  vm.runInContext(`lastLiveEnvVer = 2;`, ctx.sandbox);
+  await ctx.sandbox.syncMapFromPoll(2, 21000);
+  assert.equal(createdImgs.length, 3);
+  // Floor switch in select mode clears stale map error from #foot
+  ctx.sandbox.resetFloorUiState();
+  assert.equal(ctx.getEl('foot').innerText, vm.runInContext('DEFAULT_FOOT_HINT', ctx.sandbox));
+  // Poll recovery clears stale Status poll error without clobbering unrelated mode hint
+  ctx.getEl('foot').innerText = 'Status poll error: down';
+  ctx.sandbox.clearRecoveredPollErr();
+  assert.equal(ctx.getEl('foot').innerText, vm.runInContext('DEFAULT_FOOT_HINT', ctx.sandbox));
+  ctx.getEl('foot').innerText = 'Custom mode hint';
+  ctx.sandbox.clearRecoveredPollErr();
+  assert.equal(ctx.getEl('foot').innerText, 'Custom mode hint');
 });

@@ -19,7 +19,7 @@ from web.mission_helpers_ops import (
     should_track_eco, step_wait_nav_deadline, transit_dist_or_zero, undock_if_on_dock, wait_nav_pause,
 )
 from web.mission_ops_helpers import battery_glitch_hit, engage_blocked, estimate_dock_return_dist_m, fuel_display_tag, pose3_valid, recharge_ready_eval, status_pose
-from web.mission_phase_helpers import disconnect_abort_reason, live_engaged_fresh, resume_goal_outcome, should_skip_motor_off, valid_fuel_percent
+from web.mission_phase_helpers import disconnect_abort_reason, live_engaged_fresh, live_nav_fault, resume_goal_outcome, should_skip_motor_off, valid_fuel_percent
 
 
 def _norm_state(val) -> str:
@@ -117,7 +117,7 @@ class MissionHelpersMixin:
             return flag, last_xy, last_ts
         live = self.mgr.get_live_state(force=True)
         s = live["status"]
-        if not s.get("engaged") or status_hazard_active(s):
+        if live_nav_fault(live):
             return "fault", last_xy, last_ts
         pose = self._poll_pre_track(s, vacuum, brush, on_poll)
         last_xy, last_ts = self._update_progress_xy(pose, last_xy, last_ts)
@@ -168,8 +168,8 @@ class MissionHelpersMixin:
             res, attempt = engage_step_outcome(self, attempt, max_tries, keep_stack_on_fail, engage_blocked), attempt + 1
         return live_engaged_fresh(self.mgr) if res is None else res
 
-    def _post_disconnect_safe(self, context: str, pre_xy, live_st: dict, vacuum: bool, brush: bool) -> bool:
-        reason = disconnect_abort_reason(pre_xy, live_st)
+    def _post_disconnect_safe(self, context: str, pre_xy, live_st: dict, vacuum: bool, brush: bool, stale: bool = False) -> bool:
+        reason = disconnect_abort_reason(pre_xy, live_st, stale=stale)
         if reason is None:
             return True
         self.mgr.get_logger().warning(reason[0])
@@ -199,7 +199,8 @@ class MissionHelpersMixin:
         self.mgr.get_logger().warning(f"[RECOVER_DISCONNECT] Transient bridge disconnect during {context} — re-engaging...")
         if self.cancel_ev.wait(timeout=1.0) or not self._ensure_engaged(max_tries=5, keep_stack_on_fail=True):
             return False
-        if not self._post_disconnect_safe(context, pre_xy, self.mgr.get_live_state(force=True)["status"], vacuum, brush):
+        live = self.mgr.get_live_state(force=True)
+        if not self._post_disconnect_safe(context, pre_xy, live.get("status"), vacuum, brush, stale=bool(live.get("stale"))):
             return False
         self._restore_after_disconnect(context, rearm_clean, vacuum, brush, profile)
         return True

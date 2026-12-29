@@ -10,6 +10,7 @@ from aiohttp import web
 from map_furniture_recognition import load_furniture_outlines
 from map_polish import compute_dock_meta
 from web.config import ADDON_VERSION, status_hazard_active
+from web.mission_phase_helpers import live_engaged_fresh, sleep_stack_block_msg
 from web.mission_runner import mission_is_busy
 
 
@@ -89,7 +90,7 @@ def estop_call_path(mgr, path: str) -> None:
 def engaged_dock_err(mgr):
     from web.standby_helpers import dock_backend_blocked_err
     if (bk_err := dock_backend_blocked_err(mgr)) is not None: return bk_err
-    if mgr.is_running() and mgr.get_live_state(force=True)["status"].get("engaged"): return None
+    if mgr.is_running() and live_engaged_fresh(mgr): return None
     eng = mgr.engage(); return None if eng.get("success") else eng
 
 
@@ -161,7 +162,7 @@ def sleep_stack(mgr, mission=None) -> dict:
     if (busy := try_begin_sleep_op(mgr, mission)) is not None: return {"success": False, "message": busy, "_status": 409}
     try:
         if not mgr.is_running(): return {"success": True, "message": "Already in standby"}
-        return {"success": False, "message": "Sleep bridge before putting stack to standby"} if mgr.get_live_state(force=True)["status"].get("engaged") else mgr.stop_stack()
+        return {"success": False, "message": blk} if (blk := sleep_stack_block_msg(mgr)) else mgr.stop_stack()
     finally: end_sleep_op(mgr)
 
 
@@ -267,8 +268,7 @@ def _ensure_started_for_cal(mgr):
 
 
 def _ensure_engaged_for_cal(mgr):
-    if (mgr.get_live_state(force=True).get("status") or {}).get("engaged"):
-        return None
+    if live_engaged_fresh(mgr): return None
     eng = mgr.engage(_lock_held=True)
     return None if eng.get("success") else eng
 

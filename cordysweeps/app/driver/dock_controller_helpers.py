@@ -365,7 +365,7 @@ def finish_tier2_restore_impl(drv, saved_vac: bool, saved_brush: bool, saved_pro
     if not drv._tier2_restore_blocked():
         drv.set_motion_profile(saved_profile)
     drv._restore_tier2_motors(saved_vac, saved_brush, saved_side_brush)
-    if not tier2_restore_still_live(drv, base_seq):
+    if not _tier2_post_scan_ok(drv, base_seq):
         return abort_tier2_restore(drv)
     drv._wait_fresh_scan(timeout=4.0)
     if not _tier2_post_scan_ok(drv, base_seq):

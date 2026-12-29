@@ -6,7 +6,7 @@ let lastMapRefresh = 0, lastStackMode = 'standby', zoomFactor = 1.0, baseDispW =
 let lastCleanedVer = -1, lastLiveEnvVer = -1, manualPreview = false, pollInFlight = false;
 let pollTimer = null, accumulatedPath = [], simPath = null, calibTimer = null;
 let animPose = null, animFrom = null, targetPose = null, animStartTs = 0, animRafId = 0;
-let mapLoadSeq = 0, mapLoadFailed = false, cleanedLoadSeq = 0, metaLoadSeq = 0, zonesLoadSeq = 0, floorsLoadSeq = 0, calibLoadSeq = 0, drawEpoch = 0, busyIds = new Set(), activeCalibFlag = false;
+let mapLoadSeq = 0, mapLoadFailed = false, mapLoadInFlight = false, cleanedLoadSeq = 0, metaLoadSeq = 0, zonesLoadSeq = 0, floorsLoadSeq = 0, calibLoadSeq = 0, drawEpoch = 0, busyIds = new Set(), activeCalibFlag = false;
 let dragVertexIdx = -1, panState = null, pinchStartDist = 0, pinchStartZoom = 1, pinchAnchor = null, touchPinching = false, suppressClickOnce = false, suppressClickUntil = 0;
 let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '', lastPreviewGen = -1, overlayZonesVer = -1;
 let viewRotated = false, activeDialogPromise = null, toastTimer = null, lastSrKey = '';
@@ -47,6 +47,7 @@ let lastWinW = (typeof window !== 'undefined' && window.innerWidth) ? window.inn
 const activePointers = new Map(), zoneOpsInFlight = new Set();
 const ANIM_DUR_MS = 220, LAYER_PREFS_KEY = 'neato_nav2_layers_v2', UI_PREFS_KEY = 'neato_nav2_ui_v1';
 const DEFAULT_FOOT_HINT = 'Click the map to select zones, draw keep-out areas, set robot pose, or set a navigation goal.';
+const MAP_LOAD_ERR_MSG = 'Map image failed to load; retrying on next refresh.';
 const ROOM_PALETTE = ['#38bdf8', '#a855f7', '#22c55e', '#f59e0b', '#ef4444', '#14b8a6', '#f472b6', '#eab308'];
 const TOP_SERVER_LAYERS = new Set(['legs', 'live_obs']);
 const MAP_LAYER_IDS = [
@@ -332,9 +333,20 @@ function loadBufferedImg(url, seqRef, onReady, onErr) {
   };
   img.src = url;
 }
+function restoreDefaultFootIf(pred) {
+  const el = document.getElementById('foot');
+  if (el && pred(el.innerText || '')) setFoot(DEFAULT_FOOT_HINT);
+}
 function refreshMapImg(url) {
   const mySeq = ++mapLoadSeq;
-  loadBufferedImg(url, { ok: () => mySeq === mapLoadSeq }, (img) => { mapImg = img; mapLoadFailed = false; }, () => { mapLoadFailed = true; setFoot('Map image failed to load; retrying on next refresh.'); });
+  mapLoadInFlight = true;
+  loadBufferedImg(url, { ok: () => mySeq === mapLoadSeq }, (img) => {
+    mapLoadInFlight = false; mapLoadFailed = false; mapImg = img;
+    restoreDefaultFootIf((t) => t === MAP_LOAD_ERR_MSG);
+  }, () => {
+    mapLoadInFlight = false; mapLoadFailed = true;
+    setFoot(MAP_LOAD_ERR_MSG);
+  });
 }
 function refreshCleanedImg(url, onErr) {
   const mySeq = ++cleanedLoadSeq;
@@ -1365,7 +1377,8 @@ function resetFloorUiState() {
   if (animRafId) { cancelAnimationFrame(animRafId); animRafId = 0; }
   lastMapRefresh = 0;
   animPose = null; animFrom = null; targetPose = null; lastPoseFixSeq = -1;
-  lastCleanedVer = -1; mapLoadFailed = false; mapImg = new Image(); cleanedImg = new Image();
+  lastCleanedVer = -1; mapLoadFailed = false; mapLoadInFlight = false; mapImg = new Image(); cleanedImg = new Image();
+  restoreDefaultFootIf((t) => t === MAP_LOAD_ERR_MSG);
   if (cv && cv.width && cv.height) ctx.clearRect(0, 0, cv.width, cv.height);
   clearPreviewStats();
   renderLists();
@@ -1660,7 +1673,7 @@ function shouldRefreshLiveObsMap(envVer) {
   return envVer !== lastLiveEnvVer && lastLiveEnvVer >= 0 && mapLayers.live_obs;
 }
 function shouldRetryMapImg(now) {
-  return mapLoadFailed && (now - lastMapRefresh) > 3000;
+  return mapLoadFailed && !mapLoadInFlight && (now - lastMapRefresh) > 3000;
 }
 async function syncMapFromPoll(envVer, now, expectedEp) {
   if (shouldRefreshMappingMap(now)) {
@@ -1668,6 +1681,7 @@ async function syncMapFromPoll(envVer, now, expectedEp) {
   } else if (exitedMappingStack()) {
     await refreshExitedMappingMap(now, expectedEp);
   } else if (shouldRefreshLiveObsMap(envVer)) {
+    lastMapRefresh = now;
     refreshMapImg(buildMapUrl('e=' + envVer + '_' + now));
   } else if (shouldRetryMapImg(now)) {
     lastMapRefresh = now;
@@ -1840,6 +1854,12 @@ function applyDirtyFloorTelemetry() {
     syncApiBanner();
   }
 }
+function clearRecoveredPollErr() {
+  clearStartupErrIfReady();
+  pollLoadError = '';
+  syncApiBanner();
+  restoreDefaultFootIf((t) => t.startsWith('Status poll error:'));
+}
 async function applySyncedState(ep, dEp = cleanDispatchEpoch) {
   if (ep !== pollEpoch) return;
   const expectedEp = await resolveSyncedFloorEpoch(ep);
@@ -1848,7 +1868,7 @@ async function applySyncedState(ep, dEp = cleanDispatchEpoch) {
     return;
   }
   await finishSyncedState(expectedEp, dEp);
-  if (expectedEp === pollEpoch) { clearStartupErrIfReady(); pollLoadError = ''; syncApiBanner(); }
+  if (expectedEp === pollEpoch) clearRecoveredPollErr();
 }
 async function syncStartupLists() {
   if (!startupDataReady()) await ensureStartupLoaded();

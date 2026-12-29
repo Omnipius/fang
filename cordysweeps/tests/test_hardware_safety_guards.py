@@ -436,3 +436,38 @@ class HardwareSafetyGuardsTests(unittest.TestCase):
         self.assertEqual(pf._goal_blocked_msg(), "Robot is docked on external power \u2014 undock first")
         pf.cliff_active = True
         self.assertEqual(pf._goal_blocked_msg(), "Robot hazard active (cliff or wheel drop)")
+
+    def test_passive_reconnect_gen_fence_tier2_motor_recheck_and_stale_rx_guard(self):
+        from driver.esp_transport import EspTransportMixin
+        from driver.mapping_controller import MappingControllerMixin
+        mc = MappingControllerMixin.__new__(MappingControllerMixin)
+        mc.ctrl_lock, mc._passive_reconnect_gen = threading.Lock(), 2
+        mc._reconnect_safe_to_engage = lambda: True
+        mc._open_bridge_socket = MagicMock()
+        self.assertFalse(mc._reconnect_passive_mapping_once(1))
+        mc._open_bridge_socket.assert_not_called()
+        sent = []
+        drv = EspTransportMixin.__new__(EspTransportMixin)
+        drv.bridge_caps, drv.side_brush_enabled = {"side_brush": True}, True
+        drv._vac_cmd_pct, drv._brush_cmd_rpm = lambda: 65, lambda: 1200
+        blocked = [False]
+        drv._tier2_restore_blocked = lambda: blocked[0]
+        def send_and_block(line):
+            sent.append(line)
+            if line.startswith("#VAC"):
+                blocked[0] = True
+            return True
+        drv._send_line = send_and_block
+        drv._restore_tier2_motors(True, True, True)
+        self.assertEqual(sent, ["#VAC 65"])
+        self.assertFalse(drv.brush_on or drv.side_brush_on)
+        sock_old, sock_new = object(), object()
+        rx = EspTransportMixin.__new__(EspTransportMixin)
+        rx.rx_stop_ev, rx.engaged, rx.passive_mapping = threading.Event(), True, False
+        rx.sock, rx._last_wifi_roam_ts, rx.uart_fault_active = sock_new, 0.0, False
+        rx._handle_disconnect, rx.get_logger = MagicMock(), lambda: MagicMock()
+        self.assertFalse(rx._rx_active(sock_old))
+        rx._rx_fail("old eof", sock_old)
+        self.assertFalse(rx._rx_timeout_exceeded(0.0, sock_old))
+        rx._handle_disconnect.assert_not_called()
+        self.assertTrue(rx._rx_active(sock_new))

@@ -91,15 +91,15 @@ def _active_map_paths():
 
 
 def _refresh_after_map_change(mgr):
-    from web.routes_map_helpers import safe_recompute_rooms
+    from web.mission_phase_helpers import live_disengaged_fresh
+    from web.routes_map_helpers import notify_mqtt_discovery, safe_recompute_rooms
     from web.routes_zones import bump_zones_version
     ap = _active_map_paths()
     mgr.meta = load_map_meta()
     safe_recompute_rooms(mgr, ap["map_pgm"])
     bump_zones_version(mgr)
-    from web.routes_map_helpers import notify_mqtt_discovery
     notify_mqtt_discovery(mgr)
-    if mgr.is_running() and not mgr.get_live_state(force=True)["status"].get("engaged"):
+    if mgr.is_running() and live_disengaged_fresh(mgr):
         mgr.stop_stack()
 
 
@@ -203,8 +203,8 @@ def _do_map_patch_cells_impl(mgr, patches: list, include_raw: bool) -> dict:
     rooms = safe_recompute_rooms(mgr, ap["map_pgm"])
     bump_zones_version(mgr)
     _refresh_patched_map_meta(mgr, ap)
-    if mgr.is_running() and not mgr.get_live_state(force=True)["status"].get("engaged"):
-        mgr.stop_stack()
+    from web.mission_phase_helpers import live_disengaged_fresh
+    if mgr.is_running() and live_disengaged_fresh(mgr): mgr.stop_stack()
     return {"success": True, "patched": changed, "room_count": len(rooms)}
 
 

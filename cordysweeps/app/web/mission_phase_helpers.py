@@ -69,11 +69,19 @@ def _pose_jump_m(pre_xy, live_st: dict) -> float:
     return math.hypot(float(new_amcl[0]) - pre_xy[0], float(new_amcl[1]) - pre_xy[1])
 
 
-def disconnect_abort_reason(pre_xy, live_st: dict) -> Optional[tuple]:
+def _disconnect_hazard_reason(live_st: dict) -> Optional[tuple]:
     from web.brush_guard import _ext_power_active
     from web.config import status_hazard_active
     if _ext_power_active(live_st) or status_hazard_active(live_st):
         return ("[RECOVER_DISCONNECT] Robot is back on dock / wheel drop after disconnect — aborting mission cleanly", "on dock")
+    return None
+
+
+def disconnect_abort_reason(pre_xy, live_st: dict, stale: bool = False) -> Optional[tuple]:
+    if stale or not isinstance(live_st, dict):
+        return ("[RECOVER_DISCONNECT] Live state stale after reconnect — aborting mission cleanly", "stale state")
+    if (haz := _disconnect_hazard_reason(live_st)) is not None:
+        return haz
     jump_m = _pose_jump_m(pre_xy, live_st)
     if jump_m > 1.0:
         return (f"[RECOVER_DISCONNECT] Robot pose jumped {jump_m:.2f}m after disconnect — aborting mission cleanly", "moved")
@@ -164,4 +172,30 @@ def live_engaged_fresh(mgr) -> bool:
         return False
     st = raw.get("status")
     return bool(st.get("engaged")) if isinstance(st, dict) else False
+
+
+def live_disengaged_fresh(mgr) -> bool:
+    raw = mgr.get_live_state(force=True)
+    if not isinstance(raw, dict) or raw.get("stale"):
+        return False
+    st = raw.get("status")
+    return isinstance(st, dict) and not st.get("engaged")
+
+
+def sleep_stack_block_msg(mgr) -> str:
+    raw = mgr.get_live_state(force=True)
+    if not isinstance(raw, dict) or raw.get("stale"):
+        return "Unable to verify robot standby state; try again"
+    return "Sleep bridge before putting stack to standby" if (raw.get("status") or {}).get("engaged") else ""
+
+
+def _live_status_fault(s) -> bool:
+    from web.config import status_hazard_active
+    return (not isinstance(s, dict)) or (not s.get("engaged")) or status_hazard_active(s)
+
+
+def live_nav_fault(live: dict) -> bool:
+    if not isinstance(live, dict) or live.get("stale"):
+        return True
+    return _live_status_fault(live.get("status"))
 

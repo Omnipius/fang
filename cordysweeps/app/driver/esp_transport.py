@@ -195,7 +195,7 @@ class EspTransportMixin:
 
     def _passive_reconnect_hit(self, attempt: int, gen: int = 0) -> bool:
         if self._passive_reconnect_stale(gen): return True
-        if hasattr(self, "_reconnect_passive_mapping_once") and self._reconnect_passive_mapping_once():
+        if hasattr(self, "_reconnect_passive_mapping_once") and self._reconnect_passive_mapping_once(gen):
             self.get_logger().info(f"[PASSIVE_RECONNECT] Resumed passive mapping stream on attempt {attempt}/5")
             return True
         return False
@@ -253,11 +253,12 @@ class EspTransportMixin:
             exp = expect or ("#PONG" if cmd_str.strip() == "#PING" else cmd_str.strip().split()[0])
             return self._await_handshake_reply(exp, wait_s)
 
-    def _rx_active(self) -> bool:
-        return bool(not self.rx_stop_ev.is_set() and (self.engaged or self.passive_mapping))
+    def _rx_active(self, sock=None) -> bool:
+        same = (sock is None) or (getattr(self, "sock", None) is sock)
+        return bool(same and not self.rx_stop_ev.is_set() and (self.engaged or self.passive_mapping))
 
-    def _rx_fail(self, msg: str):
-        if self._rx_active():
+    def _rx_fail(self, msg: str, sock=None):
+        if self._rx_active(sock):
             self.last_error = msg
             self.get_logger().error(self.last_error)
             self._handle_disconnect()
@@ -280,9 +281,9 @@ class EspTransportMixin:
         roam_recent = (time.monotonic() - self._last_wifi_roam_ts) < 25.0
         return 22.0 if (self.uart_fault_active or roam_recent) else 15.0
 
-    def _rx_timeout_exceeded(self, last_rx_ts: float) -> bool:
+    def _rx_timeout_exceeded(self, last_rx_ts: float, sock=None) -> bool:
         lim_s = self._rx_timeout_limit_s()
-        timed_out = (self.engaged or self.passive_mapping) and (time.monotonic() - last_rx_ts) > lim_s
+        timed_out = self._rx_active(sock) and (time.monotonic() - last_rx_ts) > lim_s
         if not timed_out:
             return False
         self.last_error = f"TCP bridge telemetry timeout (>{lim_s:.0f}s — robot offline or powered down)"
@@ -296,7 +297,7 @@ class EspTransportMixin:
             raise socket.timeout("rx poll")
         chunk = sock.recv(8192)
         if not chunk:
-            self._rx_fail("TCP bridge closed by ESP32")
+            self._rx_fail("TCP bridge closed by ESP32", sock)
             return None
         return chunk
 
@@ -307,9 +308,9 @@ class EspTransportMixin:
                 return False, buf, last_rx_ts
             return True, self._drain_rx_frames(buf + chunk), time.monotonic()
         except socket.timeout:
-            return (not self._rx_timeout_exceeded(last_rx_ts)), buf, last_rx_ts
+            return (not self._rx_timeout_exceeded(last_rx_ts, sock)), buf, last_rx_ts
         except OSError as exc:
-            self._rx_fail(f"TCP recv error: {exc}")
+            self._rx_fail(f"TCP recv error: {exc}", sock)
             return False, buf, last_rx_ts
 
     def _rx_loop(self, sock):
@@ -450,14 +451,14 @@ class EspTransportMixin:
         return self._finish_tier2_restore(saved_vac, saved_brush, saved_profile, saved_amcl, saved_side_brush)
 
     def _restore_tier2_vac(self):
-        self.vacuum_on = bool(self._send_line(f"#VAC {self._vac_cmd_pct() if hasattr(self, '_vac_cmd_pct') else 65}"))
+        self.vacuum_on = False if self._tier2_restore_blocked() else bool(self._send_line(f"#VAC {self._vac_cmd_pct() if hasattr(self, '_vac_cmd_pct') else 65}"))
     def _restore_tier2_brush(self):
-        self.brush_on = bool(self._send_line(f"#BRUSH {self._brush_cmd_rpm() if hasattr(self, '_brush_cmd_rpm') else 1200}"))
+        self.brush_on = False if self._tier2_restore_blocked() else bool(self._send_line(f"#BRUSH {self._brush_cmd_rpm() if hasattr(self, '_brush_cmd_rpm') else 1200}"))
     def _can_restore_side_brush(self, saved_side_brush: bool) -> bool:
         caps = getattr(self, "bridge_caps", None) or getattr(self, "caps", None) or {}
         return bool(saved_side_brush and caps.get("side_brush") and getattr(self, "side_brush_enabled", False))
     def _restore_tier2_side_brush(self, saved_side_brush: bool):
-        self.side_brush_on = bool(self._send_line("#SIDE_BRUSH 100")) if self._can_restore_side_brush(saved_side_brush) else False
+        self.side_brush_on = False if self._tier2_restore_blocked() else (bool(self._send_line("#SIDE_BRUSH 100")) if self._can_restore_side_brush(saved_side_brush) else False)
 
     def _tier2_restore_blocked(self) -> bool:
         from driver.dock_controller_helpers import tier2_restore_blocked; return tier2_restore_blocked(self)
