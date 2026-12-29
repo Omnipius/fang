@@ -30,7 +30,6 @@ inline void halt_motion_to_idle(esphome::uart::UARTComponent *uart) {
   edge_hold_rem_m = 0.0f;
   dock_seat_stage = 0; dock_rock_start_ms = 0;
   rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear();
-  retract_hold_until_ms = 0; cliff_retract_hold_until_ms = 0;
   clear_aux_wheel_cmds();
   stop_wheels_only(uart);
 }

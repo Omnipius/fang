@@ -1464,6 +1464,8 @@ async function applyActivatedFloor(floorId, res) {
   if (!(await loadMeta()) || !(await refreshZones())) return;
   lastActiveFloor = activeFloorId;
   floorReloadDirty = false;
+  pollLoadError = '';
+  syncApiBanner();
   restoreFootAfterRecovery((t) => isFloorAssetErrTxt(t) || t.startsWith('Floor list refresh failed:'));
   syncFloorSelectVal();
   syncButtonStates();
@@ -1514,7 +1516,7 @@ async function createFloor() {
   const name = await showUiDialog('Add Floor', 'Name for the new floor:', { mode: 'prompt', value: 'Upstairs' });
   if (floorPromptInvalid(name, myEp)) return;
   const res = await callApi('api/floors', { name: name.trim() }, 'POST', { epoch: myEp });
-  if (res && res.success !== false && !floorChangedAbort(myEp)) await loadFloors();
+  if (res && res.success !== false && myEp === pollEpoch) await loadFloors();
 }
 async function renameFloor() {
   const sel = document.getElementById('floor_select'), fid = sel?.value;
@@ -1524,7 +1526,7 @@ async function renameFloor() {
   const name = await showUiDialog('Rename Floor', 'New floor name:', { mode: 'prompt', value: curName });
   if (floorPromptInvalid(name, myEp)) return;
   const res = await callApi(`api/floors/${encodeURIComponent(fid)}`, { name: name.trim() }, 'PATCH', { epoch: myEp });
-  if (res && res.success !== false && !floorChangedAbort(myEp)) await loadFloors();
+  if (res && res.success !== false && myEp === pollEpoch) await loadFloors();
 }
 async function pickInactiveFloorToDelete(inactive) {
   if (inactive.length === 1) return inactive[0].id;
@@ -1544,7 +1546,7 @@ async function runLockedDelete(fn) {
 }
 async function execDeleteFloorReq(fid, myEp) {
   const res = await callApi(`api/floors/${encodeURIComponent(fid)}`, null, 'DELETE', { epoch: myEp });
-  if (res && res.success !== false && !floorChangedAbort(myEp)) await loadFloors();
+  if (res && res.success !== false && myEp === pollEpoch) await loadFloors();
 }
 async function confirmAndDeleteFloor(fid, inactive, myEp) {
   const target = inactive.find((fl) => fl.id === fid) || { id: fid, name: fid };
@@ -2643,15 +2645,22 @@ function makePlanAbortCtrl() {
   activePlanReq = req;
   return req;
 }
+function isPlanReqOwnedOrIdle(req) {
+  return !planBusyKind || activePlanReq === req;
+}
 function clearStalePlanFoot(req, myEp) {
-  if (myEp === pollEpoch && !planBusyKind && isFootShowingStartMsg(req)) setFoot('Path planning cancelled.');
+  if (myEp === pollEpoch && isPlanReqOwnedOrIdle(req) && isFootShowingStartMsg(req)) setFoot('Path planning cancelled.');
+}
+function clearSuppressedTimeoutUi(req, mySeq, myEp) {
+  if (mySeq === planOverlaySeq && isPlanReqOwnedOrIdle(req) && !activeMissionStatsShown) clearPreviewStats();
+  clearStalePlanFoot(req, myEp);
 }
 function planTimeoutSuppressed(mySeq) {
   return mySeq !== planOverlaySeq || isRobotBusyForPlan() || activeMissionStatsShown;
 }
 function showPlanTimeout(req, mySeq, myEp) {
   if (myEp !== pollEpoch) return;
-  if (planTimeoutSuppressed(mySeq)) { clearStalePlanFoot(req, myEp); return; }
+  if (planTimeoutSuppressed(mySeq)) { clearSuppressedTimeoutUi(req, mySeq, myEp); return; }
   const msg = 'Path planning timed out after 90s.';
   setPlanStatsMsg(msg, 'polite');
   setFoot(msg);
@@ -2661,17 +2670,17 @@ function isFootShowingStartMsg(req) {
   const el = document.getElementById('foot');
   return Boolean(el && req?.startMsg && el.innerText === req.startMsg);
 }
-function canShowPlanCancel(myEp) {
-  return myEp === pollEpoch && !planBusyKind && !isRobotBusyForPlan() && !activeMissionStatsShown;
+function canShowPlanCancel(req, myEp) {
+  return myEp === pollEpoch && isPlanReqOwnedOrIdle(req) && !isRobotBusyForPlan() && !activeMissionStatsShown;
 }
 function applyPlanCancel(req, isCurSeq) {
   if (isCurSeq) clearPreviewStats();
   if (isCurSeq || isFootShowingStartMsg(req)) setFoot('Path planning cancelled.');
 }
 function handlePlanAbort(req, mySeq, myEp) {
-  if (myEp === pollEpoch && !planBusyKind) setPlanStatsLive('polite');
+  if (myEp === pollEpoch && isPlanReqOwnedOrIdle(req)) setPlanStatsLive('polite');
   if (req?.timedOut) { showPlanTimeout(req, mySeq, myEp); return; }
-  if (!canShowPlanCancel(myEp)) { clearStalePlanFoot(req, myEp); return; }
+  if (!canShowPlanCancel(req, myEp)) { clearStalePlanFoot(req, myEp); return; }
   applyPlanCancel(req, mySeq === planOverlaySeq);
 }
 function surfacePlanApiFeedback(url, res) {
@@ -4358,11 +4367,16 @@ function notifyCalibSaveResult(res, okMsg, myEp, mySeq, reloadRobots, ok, editSn
   if (isCalibModalFresh(myEp, mySeq)) { finalizeCalibSaveView(res, okMsg, reloadRobots, ok, editSnap); return; }
   if (myPollEp === pollEpoch) showToast(calibSaveToastMsg(okMsg, reloadRobots, ok));
 }
+function shouldReloadRobotsAfterCalib(reloadRobots, myRobotId, myPollEp) {
+  if (!reloadRobots) return false;
+  return myRobotId ? myRobotId === robotsData.active_robot : myPollEp === pollEpoch;
+}
 async function applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots, editSnap = null, myPollEp = pollEpoch, myRobotId = '') {
   clearCalibRobotTuningIfReload(reloadRobots, myRobotId, myPollEp);
-  const ok = reloadRobots ? await loadRobots() : true;
-  if (reloadRobots && ok) syncActiveRobotBackendNow();
-  notifyCalibSaveResult(res, okMsg, myEp, mySeq, reloadRobots, ok, editSnap, myPollEp);
+  const doReload = shouldReloadRobotsAfterCalib(reloadRobots, myRobotId, myPollEp);
+  const ok = doReload ? await loadRobots() : true;
+  if (doReload && ok) syncActiveRobotBackendNow();
+  notifyCalibSaveResult(res, okMsg, myEp, mySeq, doReload, ok, editSnap, myPollEp);
   refreshMetaWithNotice(myPollEp);
 }
 function reportCalibSaveFail(res, failMsg, myEp, mySeq, myPollEp = pollEpoch) {
@@ -4555,12 +4569,15 @@ async function reloadRobotSwitchAssets() {
     switchAssetFailMsg(m, mzFallback),
     m.ok ? switchAssetFailMsg(z, mzFallback) : '',
   ]);
-  return { ok: fl.ok && m.ok && z.ok, toastMsg };
+  return { ok: fl.ok && m.ok && z.ok, toastMsg, primaryErr: fl.err || m.err || z.err || '' };
 }
 function handleSwitchAssetsFail(assets) {
   floorReloadDirty = true;
+  const msg = assets.toastMsg || 'Robot switched, but failed to reload map/zones.';
+  pollLoadError = assets.primaryErr || msg;
+  syncApiBanner();
   syncButtonStates();
-  showToast(assets.toastMsg || 'Robot switched, but failed to reload map/zones.');
+  showToast(msg);
 }
 async function finishSwitchRobotOk(res, robotId) {
   const hasRobots = Array.isArray(res?.robots);
@@ -4586,6 +4603,8 @@ async function finishSwitchRobotOk(res, robotId) {
   if (!assets.ok) { handleSwitchAssetsFail(assets); return; }
   lastActiveFloor = activeFloorId;
   floorReloadDirty = false;
+  pollLoadError = '';
+  syncApiBanner();
   restoreFootAfterRecovery((t) => isFloorAssetErrTxt(t) || t.startsWith('Floor list refresh failed:'));
   syncFloorSelectVal();
   refreshMapImgAt(buildMapUrl(`t=${Date.now()}`));

@@ -662,7 +662,7 @@ inline void maybe_stop_clean_motors_on_pwr() {
     rear_clear_until_ms = 0;
     rear_clear_recovery_cmd.clear();
     retract_hold_until_ms = 0;
-    cliff_retract_hold_until_ms = 0;
+    if (!cliff_hold_active(esphome::millis())) cliff_retract_hold_until_ms = 0;
   }
   bool any_vac = (desired_vac_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_VAC) != 0);
   bool any_brush = (desired_brush_rpm > 0) || ((raw_clean_motor_mask & RAW_CLEAN_BRUSH) != 0);

@@ -5875,13 +5875,19 @@ test('robot-switch asset recovery, mapping refresh ordering, cleaned abort, and 
   assert.match(swAssets.toastMsg, /failed to reload map\/zones/);
   ctx.sandbox.loadFloors = origLF;
   ctx.sandbox.loadMeta = origLoadMeta;
-  // finishCalibSaveRes toasts partial robot-list failure when modal closed and success when reopened on same pollEpoch
+  // finishCalibSaveRes toasts partial robot-list failure when modal closed, skips stale-robot reload, and toasts success when reopened on same pollEpoch
   const origLR = ctx.sandbox.loadRobots;
-  ctx.sandbox.loadRobots = async () => false;
+  let lrCalls = 0;
+  ctx.sandbox.loadRobots = async () => { lrCalls++; return false; };
   toast.innerText = '';
   vm.runInContext('document.getElementById("calib_modal").open = false;', ctx.sandbox);
-  await ctx.sandbox.finishCalibSaveRes({ success: true }, 'Preset loaded.', 'fail', 0, 0, true, null, vm.runInContext('pollEpoch', ctx.sandbox), 'bot_a');
+  await ctx.sandbox.finishCalibSaveRes({ success: true }, 'Preset loaded.', 'fail', 0, 0, true, null, vm.runInContext('pollEpoch', ctx.sandbox), 'r1');
+  assert.equal(lrCalls, 1);
   assert.match(toast.innerText, /Failed to refresh robot list/);
+  toast.innerText = '';
+  await ctx.sandbox.finishCalibSaveRes({ success: true }, 'Old bot preset.', 'fail', 0, 0, true, null, vm.runInContext('pollEpoch', ctx.sandbox), 'bot_a');
+  assert.equal(lrCalls, 1);
+  assert.equal(toast.innerText, 'Old bot preset.');
   toast.innerText = '';
   vm.runInContext('document.getElementById("calib_modal").open = true; calibModalEpoch = 5;', ctx.sandbox);
   await ctx.sandbox.finishCalibSaveRes({ success: true }, 'Manual saved.', 'fail', 4, 0, false, null, vm.runInContext('pollEpoch', ctx.sandbox), '');
@@ -5904,14 +5910,34 @@ test('robot-switch asset recovery, mapping refresh ordering, cleaned abort, and 
   foot.innerText = 'Map metadata refresh failed: 500';
   assert.equal(await ctx.sandbox.loadMeta(), true);
   assert.doesNotMatch(foot.innerText, /Map metadata refresh failed:/);
-  // floor CRUD passes epoch so stale-epoch responses never overwrite #foot
+  // floor CRUD passes epoch and does not overwrite new floor #foot with false cancel text on stale-epoch success
   const seenCallOpts = [];
   const origCallApi = ctx.sandbox.callApi;
-  ctx.sandbox.callApi = async (u, b, m, o) => { seenCallOpts.push([u, m, o?.epoch]); return { success: false }; };
+  ctx.sandbox.callApi = async (u, b, m, o) => { seenCallOpts.push([u, m, o?.epoch]); vm.runInContext('pollEpoch++;', ctx.sandbox); return { success: true }; };
+  foot.innerText = 'New floor ready';
   const epCur = vm.runInContext('pollEpoch', ctx.sandbox);
   await ctx.sandbox.execDeleteFloorReq('f2', epCur);
   assert.deepEqual(seenCallOpts[0], ['api/floors/f2', 'DELETE', epCur]);
+  assert.equal(foot.innerText, 'New floor ready');
   ctx.sandbox.callApi = origCallApi;
+  // showPlanTimeout clears #preview_stats and stuck #foot during non-running busy state while planBusyKind is still owned
+  const ownedReq = { startMsg: 'Computing route preview...' };
+  pStats.innerText = 'Computing route preview... (90s)';
+  foot.innerText = 'Computing route preview...';
+  ctx.sandbox.__ownedReq = ownedReq;
+  vm.runInContext('planBusyKind = "preview"; activePlanReq = __ownedReq; planOverlaySeq = 40; activeMissionStatsShown = false; st.docking_active = true;', ctx.sandbox);
+  ctx.sandbox.showPlanTimeout(ownedReq, 40, vm.runInContext('pollEpoch', ctx.sandbox));
+  assert.equal(pStats.innerText, '');
+  assert.equal(foot.innerText, 'Path planning cancelled.');
+  delete ctx.sandbox.__ownedReq;
+  vm.runInContext('planBusyKind = ""; activePlanReq = null; st.docking_active = false;', ctx.sandbox);
+  // handleSwitchAssetsFail sets pollLoadError so retry does not duplicate toast
+  toast.innerText = '';
+  ctx.sandbox.handleSwitchAssetsFail({ ok: false, toastMsg: 'Floor list refresh failed: floors-503', primaryErr: 'Floor list refresh failed: floors-503' });
+  assert.equal(vm.runInContext('pollLoadError', ctx.sandbox), 'Floor list refresh failed: floors-503');
+  toast.innerText = '';
+  ctx.sandbox.handleDirtyFloorListErr('floors-503');
+  assert.equal(toast.innerText, '');
   ctx.sandbox.apiRequest = origApi;
   assert.ok(metaCalls >= 0);
 });

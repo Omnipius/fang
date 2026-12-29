@@ -187,8 +187,15 @@ def ingest_ros2_imu(driver, msg) -> None:
     _check_imu_tilt_hazard(driver)
 
 
-def abort_active_goal_on_dock(driver) -> None:
-    bump_stop_cancel_seq(driver)
+def has_active_nav_goal(d) -> bool:
+    """Return True when the driver has an active Nav2 handle, goal thread, or navigating state."""
+    fn = getattr(d, "_goal_thread_alive", None)
+    return bool(getattr(d, "_follow_path_handle", None) is not None or getattr(d, "nav_state", "") == "navigating" or (callable(fn) and fn()))
+
+
+def abort_active_goal_on_dock(driver, bump_seq: bool = True) -> None:
+    if bump_seq:
+        bump_stop_cancel_seq(driver)
     ev = getattr(driver, "goal_cancel_ev", None)
     if ev is not None:
         ev.set()

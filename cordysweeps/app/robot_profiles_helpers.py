@@ -440,6 +440,7 @@ _ROBOT_VAL_NORMALIZERS = {
     "port": lambda v, _m: safe_robot_port(v, -1),
     "robot_backend": lambda v, m: __import__("robot_tuning_env").normalize_robot_backend(v, m),
     "model": lambda v, _m: str(v or "").strip().lower(),
+    "battery_profile": lambda v, _m: str(v or "").strip().lower(),
 }
 
 
@@ -482,7 +483,7 @@ def robot_target_changes(existing: dict, body: dict) -> tuple:
     """Return (any_target_or_model_changed, model_changed) comparing values to existing."""
     if not isinstance(existing, dict) or not isinstance(body, dict):
         return False, False
-    changed = any(_field_changed(existing, body, k) for k in ("host", "port", "bridge_switch_entity", "model", "robot_backend"))
+    changed = any(_field_changed(existing, body, k) for k in ("host", "port", "bridge_switch_entity", "model", "robot_backend", "battery_profile"))
     return changed, _field_changed(existing, body, "model")
 
 

@@ -48,6 +48,31 @@ def activate_locked_maneuver(drv, maneuver: str, pre_stop_seq: int) -> str:
         return ""
 
 
+def read_stop_cancel_seq(drv) -> int:
+    """Read current cancel sequence under the driver's cancel-sequence lock."""
+    with _cancel_seq_lock(drv):
+        return int(getattr(drv, "_stop_cancel_seq", 0))
+
+
+def check_and_clear_goal_cancel(drv, pre_stop_seq: int) -> bool:
+    """Clear goal_cancel_ev atomically if cancel sequence has not changed since pre_stop_seq."""
+    with _cancel_seq_lock(drv):
+        if int(getattr(drv, "_stop_cancel_seq", 0)) != pre_stop_seq:
+            return False
+        if (ev := getattr(drv, "goal_cancel_ev", None)) is not None:
+            ev.clear()
+        return True
+
+
+def clear_goal_cancel_for_seq(drv, pre_stop_seq) -> bool:
+    """Clear goal_cancel_ev unconditionally when pre_stop_seq is None, else require match."""
+    if pre_stop_seq is not None:
+        return check_and_clear_goal_cancel(drv, pre_stop_seq)
+    if (ev := getattr(drv, "goal_cancel_ev", None)) is not None:
+        ev.clear()
+    return True
+
+
 def ros2_dock_already_powered(owner, res) -> bool:
     """Short-circuit ROS 2 dock Trigger calls when already seated on external dock power."""
     ep = int(getattr(owner, "ext_pwr", 0) or 0)

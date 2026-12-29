@@ -68,28 +68,27 @@ class PathFollowerMixin:
             self._stop_wheels_quiet()
             return GoalStatus.STATUS_ABORTED
 
-    def _nav_goal_worker(self, x: float, y: float, yaw: float, st_holder: dict, done_ev: threading.Event):
-        try:
-            st_holder["st"] = self._run_goal_safe(lambda: self.execute_path_goal(x, y, yaw=yaw, has_yaw=True, timeout_s=180.0))
-        finally:
-            done_ev.set()
+    def _nav_goal_worker(self, x: float, y: float, yaw: float, st_holder: dict, done_ev: threading.Event, pre_stop_seq: int = None):
+        try: st_holder["st"] = self._run_goal_safe(lambda: self.execute_path_goal(x, y, yaw=yaw, has_yaw=True, timeout_s=180.0, pre_stop_seq=pre_stop_seq))
+        finally: done_ev.set()
 
     def _run_nav_pose_locked(self, goal_handle, x: float, y: float, yaw: float):
-        self.cancel_active_goal()
+        from driver.follow_path_helpers import check_and_clear_goal_cancel, snapshot_and_cancel_goal
+        pre_seq = snapshot_and_cancel_goal(self)
         with self.goal_lock:
-            self.nav_state = "navigating"
-            self.goal_cancel_ev.clear()
-            done_ev, st_holder = threading.Event(), {"st": GoalStatus.STATUS_ABORTED}
-            t = threading.Thread(target=self._nav_goal_worker, args=(x, y, yaw, st_holder, done_ev), daemon=True)
-            self.goal_thread = t
-            t.start()
-            self._wait_nav_goal_thread(goal_handle, x, y, done_ev)
-            t.join(timeout=3.0)
-            st = st_holder["st"]
-            self.nav_state = f"done:{st}"
-            if hasattr(self, "_notify_motion"):
-                self._notify_motion()
+            if not check_and_clear_goal_cancel(self, pre_seq): st = GoalStatus.STATUS_CANCELED
+            else: st = self._exec_nav_goal_locked(goal_handle, x, y, yaw, pre_seq)
         self._finish_goal_handle(goal_handle, st)
+
+    def _exec_nav_goal_locked(self, goal_handle, x: float, y: float, yaw: float, pre_seq: int) -> int:
+        self.nav_state = "navigating"
+        done_ev, st_holder = threading.Event(), {"st": GoalStatus.STATUS_ABORTED}
+        t = threading.Thread(target=self._nav_goal_worker, args=(x, y, yaw, st_holder, done_ev, pre_seq), daemon=True)
+        self.goal_thread = t; t.start()
+        self._wait_nav_goal_thread(goal_handle, x, y, done_ev); t.join(timeout=3.0)
+        st = st_holder["st"]; self.nav_state = f"done:{st}"
+        if hasattr(self, "_notify_motion"): self._notify_motion()
+        return st
 
     def execute_navigate_to_pose(self, goal_handle):
         p = goal_handle.request.pose.pose
@@ -392,23 +391,22 @@ class PathFollowerMixin:
     def execute_path_goal(
         self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False,
         timeout_s: float = 120.0, allow_goal_nudge: bool = True,
-        line_start: list = None, via_points: list = None, mid_goal: bool = False, goal_gen: int = None,
+        line_start: list = None, via_points: list = None, mid_goal: bool = False, goal_gen: int = None, pre_stop_seq: int = None,
     ) -> int:
-        if not self._goal_conn_ready():
-            return GoalStatus.STATUS_ABORTED
+        from driver.follow_path_helpers import clear_goal_cancel_for_seq
+        if not self._goal_conn_ready(): return GoalStatus.STATUS_ABORTED
         self.last_error, self._edge_hold_next_m = "", 0.0
-        self._clear_goal_events((self.goal_cancel_ev, self.reached_ev, self.bumper_ev, self.obstacle_ev, self.snag_ev, self.stalled_ev))
+        self._clear_goal_events((self.reached_ev, self.bumper_ev, self.obstacle_ev, self.snag_ev, self.stalled_ev))
+        if not clear_goal_cancel_for_seq(self, pre_stop_seq): return GoalStatus.STATUS_CANCELED
         ls_xy, pts, pts_is_ideal, early_st = self._prepare_or_abort_goal(x, y, yaw, allow_goal_nudge, line_start, via_points, goal_gen)
-        if early_st is not None:
-            return early_st
+        if early_st is not None: return early_st
         self._clear_goal_events((self.stalled_ev, self.bumper_ev, self.obstacle_ev))
-        if not self._send_goal_path(pts, yaw, has_yaw, mid_goal):
-            return GoalStatus.STATUS_ABORTED
+        if not self._send_goal_path(pts, yaw, has_yaw, mid_goal): return GoalStatus.STATUS_ABORTED
         ps = self._init_path_state(x, y, yaw, has_yaw, timeout_s, allow_goal_nudge, ls_xy, pts, pts_is_ideal, mid_goal=mid_goal)
         return self._run_path_wait_loop(ps, self._goal_wait_aborted)
 
-    def _goal_thread_runner(self, gid: str, gen: int, x: float, y: float, yaw: float, has_yaw: bool, line_start, via_points, mid_goal: bool):
-        st = self._run_goal_safe(lambda: self.execute_path_goal(float(x), float(y), yaw=float(yaw), has_yaw=bool(has_yaw), timeout_s=120.0, line_start=line_start, via_points=via_points, mid_goal=bool(mid_goal), goal_gen=gen))
+    def _goal_thread_runner(self, gid: str, gen: int, x: float, y: float, yaw: float, has_yaw: bool, line_start, via_points, mid_goal: bool, pre_stop_seq: int = None):
+        st = self._run_goal_safe(lambda: self.execute_path_goal(float(x), float(y), yaw=float(yaw), has_yaw=bool(has_yaw), timeout_s=120.0, line_start=line_start, via_points=via_points, mid_goal=bool(mid_goal), goal_gen=gen, pre_stop_seq=pre_stop_seq))
         if int(getattr(self, "_goal_gen", 0)) != gen:
             return
         self.active_nav_path = []
@@ -421,8 +419,8 @@ class PathFollowerMixin:
         if hasattr(self, "_notify_motion"):
             self._notify_motion()
 
-    def _launch_goal_thread(self, gid: str, gen: int, x: float, y: float, yaw: float, has_yaw: bool, line_start, via_points, mid_goal: bool):
-        args = (gid, gen, x, y, yaw, has_yaw, line_start, via_points, mid_goal)
+    def _launch_goal_thread(self, gid: str, gen: int, x: float, y: float, yaw: float, has_yaw: bool, line_start, via_points, mid_goal: bool, pre_stop_seq: int = None):
+        args = (gid, gen, x, y, yaw, has_yaw, line_start, via_points, mid_goal, pre_stop_seq)
         self.goal_thread = threading.Thread(target=self._goal_thread_runner, args=args, daemon=True)
         self.goal_thread.start()
 
@@ -433,18 +431,21 @@ class PathFollowerMixin:
             return "Robot is docked on external power — undock first"
         return "Engage robot first"
 
-    def start_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None, line_start: list = None, via_points: list = None, mid_goal: bool = False) -> dict:
-        if not self._goal_conn_ready():
-            return {"success": False, "message": self._goal_blocked_msg()}
-        gid = goal_id or f"g_{int(time.monotonic() * 1000)}"
+    def _cancel_prev_goal_if_alive(self):
         t_prev = getattr(self, "goal_thread", None)
         if t_prev and t_prev.is_alive():
             self.cancel_active_goal()
+
+    def start_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None, line_start: list = None, via_points: list = None, mid_goal: bool = False) -> dict:
+        from driver.follow_path_helpers import check_and_clear_goal_cancel, read_stop_cancel_seq
+        if not self._goal_conn_ready(): return {"success": False, "message": self._goal_blocked_msg()}
+        gid, pre_seq = goal_id or f"g_{int(time.monotonic() * 1000)}", read_stop_cancel_seq(self)
+        self._cancel_prev_goal_if_alive()
         with self.goal_lock:
+            if not check_and_clear_goal_cancel(self, pre_seq): return {"success": False, "message": "Cancelled by stop"}
             gen = int(getattr(self, "_goal_gen", 0)) + 1
             self._goal_gen, self.active_goal_id, self.nav_state = gen, gid, "navigating"
-            self.goal_cancel_ev.clear()
-            self._launch_goal_thread(gid, gen, x, y, yaw, has_yaw, line_start, via_points, mid_goal)
+            self._launch_goal_thread(gid, gen, x, y, yaw, has_yaw, line_start, via_points, mid_goal, pre_stop_seq=pre_seq)
         return {"success": True, "message": f"Goal ({x:.2f}, {y:.2f}) accepted"}
 
     def on_goal_cmd(self, msg: String):

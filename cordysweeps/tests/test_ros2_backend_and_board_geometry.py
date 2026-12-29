@@ -314,5 +314,47 @@ class TestRos2BackendAndBoardGeometry(unittest.TestCase):
             self.assertTrue(maybe_ros2_dock(d, res))
         self.assertTrue(res.success); self.assertIn("Already docked", res.message); self.assertEqual(called, [])
 
+    def test_dock_heartbeat_skips_cancel_bump_and_goal_launch_checks_cancel_seq(self):
+        import threading
+        from driver.path_follower import PathFollowerMixin
+        from driver.robot_backend import StandardRos2Backend
+        from driver.robot_backend_ros2 import bump_stop_cancel_seq, has_active_nav_goal
+        from robot_profiles_helpers import robot_target_changes
+        from action_msgs.msg import GoalStatus
+        ev = threading.Event()
+        d = type("D", (), {
+            "engaged": True, "ext_pwr": 1, "charging_active": True, "busy_maneuver": None,
+            "vacuum_on": False, "brush_on": False, "side_brush_on": False,
+            "_follow_path_handle": None, "nav_state": "standby", "goal_cancel_ev": ev,
+            "goal_lock": threading.Lock(), "wheel_drops": False, "cliff_active": False, "vext_v": 0.0,
+            "_stop_cancel_seq": 0, "_goal_gen": 0, "_goal_conn_ready": lambda self: True,
+            "_notify_motion": lambda self: None, "cancel_active_goal": lambda self: self.goal_cancel_ev.set(),
+            "_clear_goal_events": lambda self, evs: [e.clear() for e in evs],
+            "_cancel_prev_goal_if_alive": lambda self: None,
+            "_finish_goal_handle": lambda self, gh, st: setattr(gh, "status", st),
+            "reached_ev": threading.Event(), "bumper_ev": threading.Event(),
+            "obstacle_ev": threading.Event(), "snag_ev": threading.Event(), "stalled_ev": threading.Event(),
+        })()
+        be = StandardRos2Backend(d); be.stop_wheels = lambda: True
+        with patch("driver.robot_backend_ros2.publish_ros2_motors_off"):
+            be.ingest_external_battery(type("B", (), {"percentage": 0.9, "power_supply_status": 1})())
+            self.assertEqual(d._stop_cancel_seq, 0)
+            d.ext_pwr = 0
+            be.ingest_external_battery(type("B", (), {"percentage": 0.9, "power_supply_status": 1})())
+            self.assertEqual(d._stop_cancel_seq, 1)
+        d.nav_state = "navigating"; self.assertTrue(has_active_nav_goal(d))
+        self.assertEqual(robot_target_changes({"battery_profile": "raw"}, {"battery_profile": "neato_d3_liion_degraded"})[0], True)
+        self.assertEqual(robot_target_changes({"battery_profile": "raw"}, {"battery_profile": " RAW "})[0], False)
+        pre = d._stop_cancel_seq
+        with patch("driver.follow_path_helpers.read_stop_cancel_seq", side_effect=lambda drv: (bump_stop_cancel_seq(drv), pre)[1]):
+            res = PathFollowerMixin.start_goal(d, 1.0, 2.0)
+        self.assertFalse(res["success"]); self.assertTrue(ev.is_set())
+        self.assertEqual(PathFollowerMixin.execute_path_goal(d, 1.0, 2.0, pre_stop_seq=pre), GoalStatus.STATUS_CANCELED)
+        self.assertTrue(ev.is_set())
+        gh = type("GH", (), {"status": None})()
+        with patch("driver.follow_path_helpers.snapshot_and_cancel_goal", side_effect=lambda drv: (bump_stop_cancel_seq(drv), pre)[1]):
+            PathFollowerMixin._run_nav_pose_locked(d, gh, 1.0, 2.0, 0.0)
+        self.assertEqual(gh.status, GoalStatus.STATUS_CANCELED)
+
 if __name__ == "__main__":
     unittest.main()
