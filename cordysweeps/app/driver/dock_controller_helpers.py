@@ -219,9 +219,10 @@ def _dock_snap_goal_busy(node) -> bool:
 
 
 def _dock_snap_mode_ok(node, mode: int) -> bool:
+    from driver.follow_path_helpers import maneuver_busy_name
     if getattr(node, "mode", "") in ("mapping", "remap") or getattr(node, "parallel_slam", False):
         return False
-    return int(mode) == 0 and not getattr(node, "busy_maneuver", None) and not _dock_snap_goal_busy(node)
+    return int(mode) == 0 and not maneuver_busy_name(node) and not _dock_snap_goal_busy(node)
 
 
 def _dock_snap_safe(node, vx_s: float) -> bool:
@@ -406,13 +407,14 @@ def undock_move_aborted(drv) -> str:
     return ""
 
 
-def prepare_undock_wait(drv) -> None:
-    if (ce := getattr(drv, "goal_cancel_ev", None)) is not None:
-        ce.clear()
-    drv.dock_result = None
+def prepare_undock_wait(drv) -> bool:
+    from driver.follow_path_helpers import prepare_undock_move_locked
+    if not prepare_undock_move_locked(drv):
+        return False
     drv.move_done_ev.clear()
     for name in ("stalled_ev", "snag_ev", "bumper_ev"):
         clear_named_ev(drv, name)
+    return True
 
 
 def _undock_status_err(st: str) -> str:
@@ -431,7 +433,8 @@ def _wait_undock_motion(drv) -> str:
 
 
 def send_and_wait_undock_move(drv) -> str:
-    prepare_undock_wait(drv)
+    if not prepare_undock_wait(drv):
+        return f"Undock aborted: {getattr(drv, 'last_error', '') or 'safety interlock'}"
     if drv._send_line("#MOVE 340 120") is False:
         return "Undock aborted: robot disconnected"
     return _wait_undock_motion(drv)

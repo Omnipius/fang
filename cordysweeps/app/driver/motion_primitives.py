@@ -7,6 +7,7 @@ import threading
 import time
 
 from driver.dock_controller_helpers import _dock_hazard_err, dock_hazard_active
+from driver.follow_path_helpers import _dock_cancel_or_seq, clear_primitive_cancel_if_valid
 
 MAX_DOCKED_UNDOCK_M = 0.60
 _MOTION_FAIL_STATUSES = ("cancelled", "fault", "snag", "timeout", "uart_recovered")
@@ -30,7 +31,7 @@ class MotionPrimitivesMixin:
         if self._motion_fault_active(allow_dock_power):
             self._stop_wheels_on_dock_fault(allow_dock_power)
             return "fault"
-        if self.goal_cancel_ev.is_set():
+        if _dock_cancel_or_seq(self, getattr(self, "_active_maneuver_seq", None)):
             self._send_line("#STOP_WHEELS")
             return "cancelled"
         if self.uart_recovered_ev.is_set():
@@ -42,7 +43,7 @@ class MotionPrimitivesMixin:
         if self._motion_fault_active(allow_dock_power):
             self._stop_wheels_on_dock_fault(allow_dock_power)
             return "fault"
-        if self.goal_cancel_ev.is_set():
+        if _dock_cancel_or_seq(self, getattr(self, "_active_maneuver_seq", None)):
             self._send_line("#STOP_WHEELS")
             return "cancelled"
         return None
@@ -91,7 +92,7 @@ class MotionPrimitivesMixin:
         if self._motion_fault_active(allow_dock_power):
             self._stop_wheels_on_dock_fault(allow_dock_power)
             return "fault"
-        if self.goal_cancel_ev.is_set():
+        if _dock_cancel_or_seq(self, getattr(self, "_active_maneuver_seq", None)):
             self._send_line("#STOP_WHEELS")
             return "cancelled"
         return None
@@ -245,7 +246,8 @@ class MotionPrimitivesMixin:
         allow_dock = 0.0 < float(dist_m) <= MAX_DOCKED_UNDOCK_M
         if (reason := self._motion_abort_reason(allow_dock_power=allow_dock)):
             return {"success": False, "status": "fault", "message": reason}
-        self.goal_cancel_ev.clear()
+        if not clear_primitive_cancel_if_valid(self):
+            return {"success": False, "status": "cancelled"}
         self._in_corner_maneuver = True
         try:
             return self._run_move_primitive_body(dist_m, speed_mps, stop_on_ir_falloff, stop_on_obstacle, allow_rear_touch=allow_rear_touch)
@@ -304,7 +306,8 @@ class MotionPrimitivesMixin:
         """Creep smoothly into an inside corner until front bumper sits ~12mm from the physical end wall."""
         if (reason := self._motion_abort_reason()):
             return {"success": False, "crept_m": 0.0, "recommended_back_m": 0.065, "message": reason}
-        self.goal_cancel_ev.clear()
+        if not clear_primitive_cancel_if_valid(self):
+            return {"success": False, "crept_m": 0.0, "recommended_back_m": 0.065, "status": "cancelled"}
         self._in_corner_maneuver = True
         try:
             self._wait_fresh_scan(timeout=1.2)

@@ -454,10 +454,11 @@ class OdometryTfMixin:
         return bool(self.goal_thread and self.goal_thread.is_alive())
 
     def _cmd_vel_suppressed(self) -> bool:
+        from driver.follow_path_helpers import maneuver_busy_name
         be = getattr(self, "backend", None)
         if be is not None and getattr(be, "uses_nav2_controller", False):
             return True
-        return not self._cmd_vel_conn_ok() or bool(self.busy_maneuver) or self._goal_thread_alive()
+        return not self._cmd_vel_conn_ok() or bool(maneuver_busy_name(self)) or self._goal_thread_alive()
 
     def _cmd_vel_blocked_or_nonfinite(self, v_raw: float, w_raw: float) -> bool:
         return (not (math.isfinite(v_raw) and math.isfinite(w_raw))) or bool(getattr(self, "wheel_drops", False) or getattr(self, "cliff_active", False))

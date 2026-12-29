@@ -10,26 +10,14 @@ import time
 import numpy as np
 
 from driver.auto_calibrator_helpers import (
-    append_spin_step, apply_right_wall_ir, apply_side_ir_if_ready, arc_vals,
-    assign_validated_kin, back_off_front_wall, back_off_rear_wall, bumper_dict_to_bits,
-    cal_entry_busy, cal_under_lock_ready, compute_odom_scale, copy_spin_fields,
-    corner_split_ready, driver_ready_for_cal, ensure_spin_room, find_wall_for_lds,
-    finite_col, flush_run_if_long, front_bumper_hit, imu_moving, imu_samples_valid,
-    ir_fit_from_arrays, ir_pair_arrays, median_clamped, odom_check_ready,
-    ranges_short, right_ir_in_range, rotate_ok, run_fit_pts, side_wall_params,
-    solve_spin_safe, sync_saved_kinematics_to_profiles,
-    sync_round_radius,
-    run_side_and_rear_cal,
-    run_step_continues,
-    run_to_xy_pts,
-    safe_driver_log,
-    stop_driver_motion,
-    valid_ir_pair,
-    valid_range_in,
-    wait_fresh_scan,
-    wall_cands_from_run,
-    wall_mm_bounds,
-    wall_rms_and_span,
+    append_spin_step, apply_right_wall_ir, apply_side_ir_if_ready, arc_vals, assign_validated_kin,
+    back_off_front_wall, back_off_rear_wall, bumper_dict_to_bits, cal_entry_busy, cal_under_lock_ready,
+    compute_odom_scale, copy_spin_fields, corner_split_ready, driver_ready_for_cal, ensure_spin_room,
+    find_wall_for_lds, finite_col, flush_run_if_long, front_bumper_hit, imu_moving, imu_samples_valid,
+    ir_fit_from_arrays, ir_pair_arrays, median_clamped, odom_check_ready, ranges_short, right_ir_in_range,
+    rotate_ok, run_fit_pts, side_wall_params, solve_spin_safe, sync_saved_kinematics_to_profiles,
+    sync_round_radius, run_side_and_rear_cal, run_step_continues, run_to_xy_pts, safe_driver_log,
+    stop_driver_motion, valid_ir_pair, valid_range_in, wait_fresh_scan, wall_cands_from_run, wall_mm_bounds, wall_rms_and_span,
 )
 from driver.dock_geometry import ols_y_of_x
 from driver.geom_utils import wrap_angle
@@ -193,16 +181,9 @@ class AutoCalibrator:
     """Autonomous 4-phase sensor, chassis dimension, and wheel kinematics calibrator."""
 
     def __init__(self):
-        self._lock = threading.Lock()
-        self._stop_ev = threading.Event()
-        self._thread = None
-        self._driver = None
-        self.active = False
-        self.phase = "idle"
-        self.message = "Ready"
-        self.error = ""
-        self.result = None
-        self.odom_scale_check = None
+        self._lock, self._stop_ev, self._thread, self._driver = threading.Lock(), threading.Event(), None, None
+        self.active, self.phase, self.message, self.error = False, "idle", "Ready", ""
+        self.result = self.odom_scale_check = self._maneuver_seq = None
 
     def _set_state(self, phase: str, msg: str, active: bool = None):
         with self._lock:
@@ -222,17 +203,19 @@ class AutoCalibrator:
         if drv is not None: stop_driver_motion(drv)
         if th is not None and th.is_alive() and th is not threading.current_thread(): th.join(timeout=2.0)
 
+    def _auto_cal_start_blocked(self, driver) -> bool:
+        from driver.follow_path_helpers import _prev_goal_alive, maneuver_busy_name
+        return bool(self.active or maneuver_busy_name(driver) or _prev_goal_alive(driver))
+
     def _begin_auto_cal_locked(self, driver) -> bool:
-        from driver.follow_path_helpers import claim_auto_cal_maneuver, maneuver_busy_name
-        if self.active or maneuver_busy_name(driver): return False
+        from driver.follow_path_helpers import claim_auto_cal_maneuver
+        if self._auto_cal_start_blocked(driver): return False
         ok, msg = driver_ready_for_cal(driver)
         if not ok: self.error, self.phase, self.message, self.active = msg, "error", msg, False; return False
-        if not claim_auto_cal_maneuver(driver): return False
-        self.active, self.error, self._driver = True, "", driver
-        self.phase, self.message = "starting", "Starting autonomous calibration"
-        self._stop_ev.clear()
-        self._thread = threading.Thread(target=self.run_sync, args=(driver, False, True), daemon=True)
-        self._thread.start()
+        if (seq := claim_auto_cal_maneuver(driver, clear_cancel=True)) is None: return False
+        self._maneuver_seq, self.active, self.error, self._driver = seq, True, "", driver
+        self.phase, self.message = "starting", "Starting autonomous calibration"; self._stop_ev.clear()
+        self._thread = threading.Thread(target=self.run_sync, args=(driver, False, True), daemon=True); self._thread.start()
         return True
     def start(self, driver):
         clk = getattr(driver, "ctrl_lock", None)
@@ -245,7 +228,8 @@ class AutoCalibrator:
     def _aborted(self, driver) -> bool:
         from driver.dock_controller_helpers import dock_hazard_active
         from driver.follow_path_helpers import _dock_cancel_or_seq
-        cancelled = _dock_cancel_or_seq(driver, getattr(driver, "_active_maneuver_seq", None))
+        seq = getattr(self, "_maneuver_seq", None)
+        cancelled = _dock_cancel_or_seq(driver, getattr(driver, "_active_maneuver_seq", None) if seq is None else seq)
         return self._stop_ev.is_set() or cancelled or not getattr(driver, "engaged", False) or dock_hazard_active(driver)
 
     def _collect_imu_sample(self, driver, samples: list) -> bool:
@@ -323,7 +307,7 @@ class AutoCalibrator:
             _log(driver, f"Phase 2 front wall skipped: {exc}")
 
     def _cal_front_wall(self, driver, wall: dict, world_yaw: float, cand: dict):
-        if not rotate_ok(driver.execute_rotate_primitive(world_yaw, wait_scan=True)):
+        if not rotate_ok(driver.execute_rotate_primitive(world_yaw, wait_scan=True)) or self._aborted(driver):
             return
         driver.execute_move_primitive(wall["dist_m"] + 0.05, 0.05, stop_on_obstacle=True)
         b = getattr(driver, "bumpers", None) or {}
@@ -359,9 +343,11 @@ class AutoCalibrator:
         except ValueError as exc:
             _log(driver, f"Phase 2 rear wall skipped: {exc}")
 
+    def _rear_wall_rot_ready(self, driver, world_yaw: float) -> bool:
+        return rotate_ok(driver.execute_rotate_primitive(wrap_angle(world_yaw + math.pi), wait_scan=True)) and not self._aborted(driver)
+
     def _cal_rear_wall(self, driver, world_yaw: float, cand: dict):
-        if not rotate_ok(driver.execute_rotate_primitive(wrap_angle(world_yaw + math.pi), wait_scan=True)):
-            return
+        if not self._rear_wall_rot_ready(driver, world_yaw): return
         from chassis_geom import turret_extent_front_m, turret_extent_rear_m
         r_lo, r_hi = self._lds_bounds(driver)
         rear_med = _arc_median(getattr(driver, "last_ranges", []), 170, 190, r_lo, r_hi)
@@ -445,7 +431,6 @@ class AutoCalibrator:
         if self._cal_cancelled(cancel_ev, clear_stop, stopped):
             self._set_state("cancelled", "Autonomous calibration cancelled", active=False)
             return False, "Cancelled"
-        if clear_stop and cancel_ev is not None: cancel_ev.clear()
         return True, ""
 
     def _exec_run_phases(self, driver, base: dict) -> dict:
@@ -471,22 +456,30 @@ class AutoCalibrator:
         if getattr(driver, "busy_maneuver", None) == "auto_cal": release_locked_maneuver(driver)
 
     def _abort_owned_cal(self, driver, msg: str):
+        self._maneuver_seq = None
         self._release_auto_cal_busy(driver)
         ph = "cancelled" if self._stop_ev.is_set() else "error"
         self._set_state(ph, f"Auto-calibration {ph}: {msg}", active=False)
 
-    def _exec_run_under_lock(self, driver, _owns_busy: bool) -> dict:
-        ok, msg = cal_under_lock_ready(self, driver, _owns_busy)
-        if not ok:
-            if _owns_busy: self._abort_owned_cal(driver, msg)
-            return {"success": False, "message": msg}
-        driver.busy_maneuver = "auto_cal"
+    def _claim_unowned_cal(self, driver, clear_stop: bool) -> bool:
+        from driver.follow_path_helpers import claim_auto_cal_maneuver
+        if (seq := claim_auto_cal_maneuver(driver, clear_cancel=clear_stop)) is None: return False
+        self._maneuver_seq = seq; return True
+
+    def _run_cal_phases_safe(self, driver) -> dict:
         try: return self._exec_run_phases(driver, load_kinematics())
         except Exception as exc:
             with self._lock: self.error = str(exc)
-            self._set_state("error", f"Auto-calibration failed: {exc}", active=False)
-            return {"success": False, "message": str(exc)}
-        finally: self._cleanup_after_cal(driver)
+            self._set_state("error", f"Auto-calibration failed: {exc}", active=False); return {"success": False, "message": str(exc)}
+        finally: self._maneuver_seq = None; self._cleanup_after_cal(driver)
+
+    def _exec_run_under_lock(self, driver, _owns_busy: bool, clear_stop: bool = False) -> dict:
+        ok, msg = cal_under_lock_ready(self, driver, _owns_busy, clear_stop=clear_stop)
+        if not ok:
+            if _owns_busy: self._abort_owned_cal(driver, msg)
+            return {"success": False, "message": msg}
+        if (not _owns_busy) and (not self._claim_unowned_cal(driver, clear_stop)): return {"success": False, "message": "Driver busy with another maneuver"}
+        return self._run_cal_phases_safe(driver)
 
     def run_sync(self, driver, clear_stop: bool = True, _owns_busy: bool = False) -> dict:
         """Execute full 4-phase calibration safely under ctrl_lock, persist, and push #GEOM."""
@@ -495,5 +488,4 @@ class AutoCalibrator:
         if not ok:
             if _owns_busy: self._abort_owned_cal(driver, msg)
             return {"success": False, "message": msg}
-        with (getattr(driver, "ctrl_lock", None) or nullcontext()):
-            return self._exec_run_under_lock(driver, _owns_busy)
+        with (getattr(driver, "ctrl_lock", None) or nullcontext()): return self._exec_run_under_lock(driver, _owns_busy, clear_stop=clear_stop)

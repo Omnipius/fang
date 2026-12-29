@@ -17,6 +17,11 @@ from driver.dock_controller_helpers import (
     valid_fwd_range, wait_scan_step,
 )
 from driver.dock_geometry import measure_dock_from_scan
+from driver.follow_path_helpers import (
+    activate_locked_maneuver, already_docked_tuple, dock_seq_aborted,
+    dock_servo_alive, ext_dock_power_active, release_locked_maneuver,
+    run_guarded_maneuver, seq_cancelled,
+)
 from driver.geom_utils import wrap_angle
 
 
@@ -46,7 +51,6 @@ class DockControllerMixin:
         return m
 
     def _dock_alive(self) -> bool:
-        from driver.follow_path_helpers import dock_servo_alive
         return dock_servo_alive(self)
 
     def _dock_recover_lost(self, label: str):
@@ -417,7 +421,6 @@ class DockControllerMixin:
         return in_staging_box_ok(self, pre_m, wrap_angle)
 
     def _staging_stop_now(self, st, pre_stop_seq=None) -> bool:
-        from driver.follow_path_helpers import dock_seq_aborted
         return st in (GoalStatus.STATUS_SUCCEEDED, GoalStatus.STATUS_CANCELED) or dock_seq_aborted(self, pre_stop_seq)
 
     def _navigate_to_dock_staging(self, pre_stop_seq=None):
@@ -444,8 +447,7 @@ class DockControllerMixin:
         return self._fresh_rear_tight_pull("Pre-restage")
 
     def _dock_step_aborted(self, pre_stop_seq=None) -> bool:
-        from driver.follow_path_helpers import seq_cancelled
-        return bool(self._dock_aborted() or seq_cancelled(self, pre_stop_seq))
+        return bool(self._dock_aborted() or ext_dock_power_active(self) or seq_cancelled(self, pre_stop_seq))
 
     def _exec_restage_goal(self, pre_stop_seq=None) -> bool:
         st = self.execute_path_goal(self.dock_staging_x, self.dock_staging_y, yaw=self.dock_staging_yaw, has_yaw=True, timeout_s=60.0, allow_goal_nudge=True, pre_stop_seq=pre_stop_seq)
@@ -461,7 +463,6 @@ class DockControllerMixin:
         return self._exec_restage_goal(pre_stop_seq)
 
     def _ensure_in_staging(self, pre_stop_seq=None):
-        from driver.follow_path_helpers import dock_seq_aborted
         in_box = self._in_dock_staging(self._measure_dock_walls(self._wait_fresh_scan(timeout=3.0)))
         if dock_seq_aborted(self, pre_stop_seq): return "Dock staging aborted"
         if in_box: return None
@@ -469,7 +470,6 @@ class DockControllerMixin:
         return f"Failed to reach dock staging pose (status={st}): {self.last_error}" if (st != GoalStatus.STATUS_SUCCEEDED or dock_seq_aborted(self, pre_stop_seq)) else None
 
     def _dock_stage_and_restage_err(self, pre_stop_seq=None) -> str:
-        from driver.follow_path_helpers import seq_cancelled
         if (err := self._ensure_in_staging(pre_stop_seq=pre_stop_seq)) is not None: return err
         if not self._maybe_restage_after_drift(pre_stop_seq=pre_stop_seq): return f"Dock re-staging failed after drift: {self.last_error}"
         return "Cancelled by stop" if seq_cancelled(self, pre_stop_seq) else ""
@@ -477,14 +477,14 @@ class DockControllerMixin:
     def _run_dock_sequence(self, pre_stop_seq=None) -> tuple:
         self._send_line("#VAC 0"); self._send_line("#BRUSH 0"); self._send_line("#SIDE_BRUSH 0")
         self.vacuum_on = self.brush_on = self.side_brush_on = False
-        if self.ext_pwr == 1 or self.vext_v >= 10.0: self.dock_result = "DOCKED"; return True, f"Already docked (ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V)"
-        if (err := self._dock_stage_and_restage_err(pre_stop_seq)): return False, err
+        if (done := already_docked_tuple(self)): return done
+        if (err := self._dock_stage_and_restage_err(pre_stop_seq)): return already_docked_tuple(self) or (False, err)
+        if (done := already_docked_tuple(self)): return done
         self.busy_maneuver = "dock_backup"; docked, attempts_used = self._lidar_dock_servo()
         return docked, f"Dock contact ext_pwr={self.ext_pwr} vext={self.vext_v:.2f}V ({self.dock_result}), attempts={attempts_used}, amcl={self.amcl_pose}, odom=({self.odom_x:.2f},{self.odom_y:.2f})"
 
     def _run_dock_locked(self, res, pre_seq: int):
         from driver.dock_controller_helpers import maybe_ros2_dock
-        from driver.follow_path_helpers import activate_locked_maneuver, release_locked_maneuver
         if dock_abort_if_unengaged(self, res): return res
         if (err := activate_locked_maneuver(self, "dock_nav", pre_seq)): res.success, res.message = False, err; return res
         try:
@@ -494,6 +494,5 @@ class DockControllerMixin:
         return res
 
     def srv_dock(self, req, res):
-        from driver.follow_path_helpers import run_guarded_maneuver
         if dock_abort_if_unengaged(self, res): return res
-        return run_guarded_maneuver(self, lambda pre_seq: self._run_dock_locked(res, pre_seq))
+        return run_guarded_maneuver(self, lambda pre_seq: self._run_dock_locked(res, pre_seq), maneuver="dock_nav")

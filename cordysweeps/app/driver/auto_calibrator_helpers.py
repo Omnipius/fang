@@ -416,15 +416,29 @@ def imu_samples_valid(samples: list, ok: bool) -> bool:
 
 
 def cal_entry_busy(driver, owns_busy: bool) -> bool:
-    return (not owns_busy) and bool(getattr(driver, "busy_maneuver", None))
+    from driver.follow_path_helpers import maneuver_busy_name
+    return (not owns_busy) and bool(maneuver_busy_name(driver))
 
 
-def cal_under_lock_ready(cal, driver, owns_busy: bool) -> tuple:
-    ok, msg = cal._prepare_run_sync(driver, False)
+def _owned_cal_conflict(cal, driver) -> str:
+    from driver.follow_path_helpers import seq_cancelled
+    if getattr(driver, "busy_maneuver", None) != "auto_cal":
+        return "Driver busy with another maneuver"
+    return "Cancelled" if seq_cancelled(driver, getattr(cal, "_maneuver_seq", None)) else ""
+
+
+def _cal_owner_conflict(cal, driver, owns_busy: bool) -> str:
+    from driver.follow_path_helpers import _prev_goal_alive, maneuver_busy_name
+    if owns_busy:
+        return _owned_cal_conflict(cal, driver)
+    return "Driver busy with another maneuver" if (maneuver_busy_name(driver) or _prev_goal_alive(driver)) else ""
+
+
+def cal_under_lock_ready(cal, driver, owns_busy: bool, clear_stop: bool = False) -> tuple:
+    ok, msg = cal._prepare_run_sync(driver, clear_stop)
     if not ok:
         return False, msg
-    allowed = (None, "auto_cal") if owns_busy else (None,)
-    if getattr(driver, "busy_maneuver", None) not in allowed:
-        return False, "Driver busy with another maneuver"
+    if (err := _cal_owner_conflict(cal, driver, owns_busy)):
+        return False, err
     return True, ""
 

@@ -7,6 +7,7 @@ import time
 
 from chassis_geom import chassis_front_x_m, chassis_half_w_m, turret_extent_rear_m
 from driver.dock_controller_helpers import _dock_hazard_err, dock_hazard_active
+from driver.follow_path_helpers import _dock_cancel_or_seq, clear_primitive_cancel_if_valid
 from driver.geom_utils import wrap_angle
 
 
@@ -15,7 +16,7 @@ class CornerRotateMixin:
         # Check disconnect/hazard BEFORE goal_cancel_ev because TCP timeout sets both.
         if not self.engaged or dock_hazard_active(self):
             return {"success": False, "status": "fault"}
-        if self.goal_cancel_ev.is_set():
+        if _dock_cancel_or_seq(self, getattr(self, "_active_maneuver_seq", None)):
             return {"success": False, "status": "cancelled"}
         return None
 
@@ -226,7 +227,8 @@ class CornerRotateMixin:
         """Stop, scan & fix pose -> rotate to target_yaw -> stop, scan & fix pose -> fine heading trim."""
         if (err := self._rotate_ready_err()):
             return {"success": False, "status": "fault", "message": err}
-        self.goal_cancel_ev.clear()
+        if not clear_primitive_cancel_if_valid(self):
+            return {"success": False, "status": "cancelled"}
         self._in_corner_maneuver = True
         try:
             return self._execute_rotate_body(target_yaw, wait_scan)

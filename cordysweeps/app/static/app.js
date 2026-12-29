@@ -14,7 +14,7 @@ let hasCalibDraft = false, highlightedItem = null, showOutlines = true, showLive
 let calibPreserveErr = false, calibActionsInFlight = 0, calibActionSeq = 0, calibLoading = false, dismissedPreviewRunId = null, calibModalEpoch = 0;
 let calibCancelPending = false, calibPollErrShown = false, calibPreReopenInFlight = 0, pinchResidualTouch = false;
 let dragPointerId = null, panPointerId = null;
-let metaLoaded = false, zonesLoaded = false, floorsLoaded = false, lastPoseFixSeq = -1;
+let metaLoaded = false, zonesLoaded = false, floorsLoaded = false, floorsCrudRefreshDirty = false, lastPoseFixSeq = -1;
 let startupLoadError = '', pollLoadError = '', calibWallSensor = 'right', floorSwitchInFlight = false;
 let knownFloors = [], activeFloorId = '', pollEpoch = 0, floorReloadDirty = false;
 let planOverlaySeq = 0, activeMissionStatsShown = false, cleanDispatchEpoch = 0, pollPending = false;
@@ -356,8 +356,13 @@ const SWITCH_ASSETS_FALLBACK_ERR = 'Robot switched, but failed to reload map/zon
 function isFloorListErrTxt(txt) {
   return txt.startsWith('Floor list refresh failed:') || txt.startsWith('Floor list refresh failed.');
 }
+function isFloorSwitchReloadErrTxt(txt) {
+  return txt.startsWith('Switched to ') && txt.includes('reloading map/zones failed:');
+}
 function isFloorAssetErrTxt(txt) {
-  return txt.startsWith('Map metadata refresh failed:') || txt.startsWith('Zone refresh failed:') || txt === SWITCH_ASSETS_FALLBACK_ERR;
+  return txt.startsWith('Map metadata refresh failed:') || txt.startsWith('Zone refresh failed:')
+    || txt.startsWith('Floor asset reload failed:') || txt === SWITCH_ASSETS_FALLBACK_ERR
+    || isFloorSwitchReloadErrTxt(txt);
 }
 function isFloorListRecovered(prevPollErr, recoveredFloor) {
   return floorsLoaded && (recoveredFloor || isFloorListErrTxt(prevPollErr));
@@ -365,7 +370,7 @@ function isFloorListRecovered(prevPollErr, recoveredFloor) {
 function isFloorRecoveryFootErr(txt, prevPollErr, recoveredFloor) {
   if (recoveredFloor && isFloorAssetErrTxt(txt)) return true;
   if (isFloorListErrTxt(txt)) return isFloorListRecovered(prevPollErr, recoveredFloor);
-  return txt.startsWith('Switched to ') && txt.includes('reloading map/zones failed:');
+  return isFloorSwitchReloadErrTxt(txt);
 }
 function isRecoveredPollFootErr(txt, prevPollErr = '', recoveredFloor = false) {
   if (txt.startsWith('Status poll error:') || txt.startsWith('Floor asset reload failed:') || txt === SWITCH_ASSETS_FALLBACK_ERR) return true;
@@ -1342,9 +1347,13 @@ function handleDirtyFloorListErr(msg, prefix = 'Floor list refresh failed') {
   syncApiBanner();
   return false;
 }
+function handleQuietFloorsErr() {
+  if (floorsCrudRefreshDirty) { floorsLoaded = false; floorsCrudRefreshDirty = false; }
+  return false;
+}
 function handleLoadFloorsError(e, quiet = false) {
-  if (isMissingFloorsErr(e)) { floorsLoaded = true; return true; }
-  if (quiet) return false;
+  if (isMissingFloorsErr(e)) { floorsLoaded = true; floorsCrudRefreshDirty = false; return true; }
+  if (quiet) return handleQuietFloorsErr();
   const msg = e.message || e;
   if (floorReloadDirty) return handleDirtyFloorListErr(msg);
   if (!floorsLoaded) { startupLoadError = `Startup load error: ${msg}`; setApiBanner(startupLoadError); return false; }
@@ -1382,6 +1391,7 @@ function applyFloorsResponse(sel, res) {
   activeFloorId = nextActive;
   appendChildren(sel, opts);
   floorsLoaded = true;
+  floorsCrudRefreshDirty = false;
   if (metaLoaded && zonesLoaded) { startupLoadError = ''; syncApiBanner(); }
   if (!floorReloadDirty) clearRecoveredFloorListErr();
   syncFloorDeleteButton();
@@ -1525,9 +1535,11 @@ function floorPromptInvalid(name, myEp) {
 async function refreshFloorsAfterCrud(myEp) {
   const quiet = myEp !== pollEpoch;
   if (quiet && floorReloadDirty) { floorsLoaded = false; return; }
+  floorsCrudRefreshDirty = true;
   const reqEp = pollEpoch, reqSeq = floorsLoadSeq;
   if (!(await loadFloors({ quiet })) && pollEpoch === reqEp && floorsLoadSeq <= reqSeq + 1) {
     floorsLoaded = false;
+    floorsCrudRefreshDirty = false;
   }
 }
 async function createFloor() {
@@ -4533,10 +4545,22 @@ function recordRobotsLoadErr(msg) {
   robotsRetryAfter = Date.now() + 15000;
   syncApiBanner();
 }
+function isStaleTuningModalFor(nextActive) {
+  return tuningModalOpen() && Boolean(tuningRobotId) && tuningRobotId !== nextActive;
+}
+function staleModalCloseLabel(closedCalib, closedTuning) {
+  if (closedCalib && closedTuning) return 'calibration/tuning';
+  return closedCalib ? 'calibration' : 'tuning';
+}
+function notifyStaleRobotModalsClosed(closedCalib, closedTuning) {
+  if (closedCalib || closedTuning) showToast(`Active robot changed; reopen ${staleModalCloseLabel(closedCalib, closedTuning)} for the current robot.`);
+}
 function closeCrossTabStaleRobotModals(prevActive, nextActive) {
   if (!prevActive || !nextActive || prevActive === nextActive) return;
-  if (calibModalVisible()) closeCalib();
-  if (tuningModalOpen() && tuningLoaded && tuningRobotId && tuningRobotId !== nextActive) closeTuningModal();
+  const closedCalib = calibModalVisible(), closedTuning = isStaleTuningModalFor(nextActive);
+  if (closedCalib) closeCalib();
+  if (closedTuning) closeTuningModal();
+  notifyStaleRobotModalsClosed(closedCalib, closedTuning);
 }
 function applyRobotsPayload(data, mySeq = robotsLoadSeq) {
   if (!data || !Array.isArray(data.robots)) { recordRobotsLoadErr('Robot list error: invalid response'); return false; }
@@ -5182,10 +5206,18 @@ async function retryInvalidatedTuningOpen(active, myEp, myFetch, allowRetry) {
   closeTuningModal();
   showToast('Active robot changed; reopen tuning for the current robot.');
 }
+function isActiveRobotMismatch(rid) {
+  return Boolean(robotsData.active_robot && rid !== robotsData.active_robot);
+}
 async function fetchAndApplyTuning(active, myEp, allowRetry = true) {
   const myFetch = ++tuningFetchSeq, openWriteSeq = tuningWriteSeq, openCommitEpoch = tuningCommitEpoch;
   const data = await apiRequest(`api/robots/${encodeURIComponent(active.id)}/tuning`, null, 'GET').catch((e) => ({ _err: e?.message || '' }));
   if (myEp !== tuningModalEpoch || myFetch !== tuningFetchSeq) return;
+  if (isActiveRobotMismatch(active.id)) {
+    closeTuningModal();
+    showToast('Active robot changed; reopen tuning for the current robot.');
+    return;
+  }
   if (isTuningCommitInvalidated(active.id, openCommitEpoch)) {
     await retryInvalidatedTuningOpen(active, myEp, myFetch, allowRetry);
     return;

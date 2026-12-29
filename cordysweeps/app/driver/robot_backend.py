@@ -332,14 +332,18 @@ class StandardRos2Backend(CommonRobotBackend):
     def _can_abort_dock_power(d, maneuver) -> bool:
         return maneuver != "dock_nav" and (getattr(d, "engaged", False) or getattr(d, "_follow_path_handle", None) is not None)
 
+    @staticmethod
+    def _dock_power_maneuver_name(d):
+        from driver.follow_path_helpers import active_or_pending_maneuver_is
+        return "dock_nav" if active_or_pending_maneuver_is(d, "dock_nav") else getattr(d, "busy_maneuver", None)
+
     def _halt_on_dock_power(self, d, rising_pwr: bool = True) -> None:
+        from driver.follow_path_helpers import active_or_pending_maneuver_is
         from driver.robot_backend_ros2 import abort_active_goal_on_dock, has_active_nav_goal, publish_ros2_motors_off
-        maneuver = getattr(d, "busy_maneuver", None)
-        if maneuver == "undock":
-            return
+        if active_or_pending_maneuver_is(d, "undock"): return
         if self._has_active_clean_motors(d):
             publish_ros2_motors_off(d); d.vacuum_on = d.brush_on = d.side_brush_on = False
-        if self._can_abort_dock_power(d, maneuver):
+        if self._can_abort_dock_power(d, self._dock_power_maneuver_name(d)):
             abort_active_goal_on_dock(d, bump_seq=bool(rising_pwr or has_active_nav_goal(d))); self.stop_wheels()
 
     def ingest_external_battery(self, msg) -> None:

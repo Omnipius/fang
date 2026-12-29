@@ -97,7 +97,7 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
         self.assertTrue(fe.move_done_ev.is_set())
 
         cal = AutoCalibrator()
-        drv = SimpleNamespace(last_ranges=[0.30] * 360, execute_rotate_primitive=lambda *_a, **_k: {"success": True}, execute_move_primitive=MagicMock(return_value={"status": "done"}))
+        drv = SimpleNamespace(engaged=True, last_ranges=[0.30] * 360, execute_rotate_primitive=lambda *_a, **_k: {"success": True}, execute_move_primitive=MagicMock(return_value={"status": "done"}))
         with patch.object(cal, "_lds_bounds", return_value=(0.14, 5.0)):
             cal._cal_rear_wall(drv, 0.0, dict(rp.DEFAULT_KINEMATICS))
         self.assertTrue(drv.execute_move_primitive.call_args.kwargs.get("allow_rear_touch"))

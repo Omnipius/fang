@@ -473,8 +473,8 @@ class DriverServicesMixin:
 
     def _run_undock_move(self) -> tuple:
         from driver.dock_controller_helpers import send_and_wait_undock_move, undock_move_aborted, wait_undock_ext_pwr_clear
-        if (d_back := self._already_off_dock()) is not None:
-            return True, f"Already off dock (d_back={d_back:.2f}m, ext_pwr=0, vext={self.vext_v:.2f}V)"
+        from driver.follow_path_helpers import undock_already_off_result
+        if (d_back := self._already_off_dock()) is not None: return undock_already_off_result(self, d_back)
         if (err := send_and_wait_undock_move(self) or undock_move_aborted(self) or wait_undock_ext_pwr_clear(self, 4.5)): return False, err
         wcheck = self._measure_dock_walls(self._wait_fresh_scan(timeout=3.0))
         self.get_logger().info(f"Post-undock wall check: {wcheck}")
@@ -482,7 +482,7 @@ class DriverServicesMixin:
 
     def _run_undock_guarded(self, res):
         from driver.follow_path_helpers import exec_undock_locked, run_guarded_maneuver
-        return run_guarded_maneuver(self, lambda pre_seq: exec_undock_locked(self, res, pre_seq))
+        return run_guarded_maneuver(self, lambda pre_seq: exec_undock_locked(self, res, pre_seq), maneuver="undock")
 
     def srv_undock(self, req, res):
         from driver.dock_controller_helpers import undock_abort_reason

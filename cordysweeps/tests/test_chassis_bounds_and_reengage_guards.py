@@ -142,7 +142,7 @@ class TestChassisBoundsAndReengageGuardsVacuum(unittest.TestCase):
 
     def test_auto_calibrator_rear_cap_side_bounds_and_short_scan(self):
         cal = AutoCalibrator()
-        drv = SimpleNamespace(last_ranges=[0.60] * 360, execute_move_primitive=MagicMock(return_value={"status": "done"}))
+        drv = SimpleNamespace(engaged=True, last_ranges=[0.60] * 360, execute_move_primitive=MagicMock(return_value={"status": "done"}))
         cand = {"chassis_shape": "d_shape", "turret_to_rear_m": 0.55, "turret_to_front_m": 0.25}
         with patch.object(cal, "_lds_bounds", return_value=(0.14, 5.0)), patch.object(drv, "execute_move_primitive", return_value={"status": "done"}) as mv:
             drv.execute_rotate_primitive = lambda *a, **k: {"success": True}

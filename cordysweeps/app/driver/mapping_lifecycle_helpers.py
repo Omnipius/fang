@@ -142,15 +142,20 @@ def stop_active_background_tasks(drv) -> None:
         cal.stop()
 
 
+def _auto_cal_motion_conflict(ctrl) -> str:
+    from driver.follow_path_helpers import _prev_goal_alive, maneuver_busy_name
+    if (bm := maneuver_busy_name(ctrl)):
+        return f"Robot busy ({bm})"
+    return "Stop active navigation before calibrating" if _prev_goal_alive(ctrl) else ""
+
+
 def auto_cal_start_conflict(ctrl) -> str:
     if getattr(getattr(ctrl, "backend", None), "uses_nav2_controller", False):
         return "Auto-calibration is not supported on ros2_cmd_vel backend"
     exp = getattr(ctrl, "_frontier_explorer", None)
     if exp is not None and getattr(exp, "active", False):
         return "Stop frontier exploration before calibrating"
-    if getattr(ctrl, "busy_maneuver", None):
-        return f"Robot busy ({ctrl.busy_maneuver})"
-    return ""
+    return _auto_cal_motion_conflict(ctrl)
 
 
 def has_bumper_overhang(feats: list) -> bool:

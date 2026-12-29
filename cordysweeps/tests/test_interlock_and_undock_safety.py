@@ -366,6 +366,89 @@ class InterlockAndUndockSafetyTests(unittest.TestCase):
         self.assertFalse(wait_spin_ev(drv2, drv2.move_done_ev, 4.0, stop_on_obstacle=True))
         self.assertTrue(seen.get("stop_on_obstacle"))
 
+    def test_undock_pre_move_and_motion_primitives_respect_stop_seq(self):
+        from driver.corner_rotate import CornerRotateMixin
+        from driver.dock_controller_helpers import send_and_wait_undock_move
+        from driver.follow_path_helpers import bump_stop_cancel_seq, prepare_undock_move_locked
+        from driver.motion_primitives import MotionPrimitivesMixin
+        drv = _make_base_driver()
+        drv._active_maneuver_seq = 0
+        drv._stop_cancel_seq = 0
+        drv._already_off_dock = lambda: 0.6
+        bump_stop_cancel_seq(drv)
+        ok, msg = DriverServicesMixin._run_undock_move(drv)
+        self.assertFalse(ok); self.assertIn("aborted", msg)
+        self.assertFalse(prepare_undock_move_locked(drv))
+        self.assertIn("aborted", send_and_wait_undock_move(drv))
+        self.assertEqual(drv._sent, [])
+        self.assertTrue(drv.goal_cancel_ev.is_set())
+        drv.goal_cancel_ev.clear()
+        drv.uart_recovered_ev = threading.Event()
+        drv._motion_fault_active = lambda _ad=False: False
+        drv._stop_wheels_on_dock_fault = lambda _ad=False: None
+        drv._motion_abort_reason = lambda allow_dock_power=False: ""
+        drv._rotate_ready_err = lambda: ""
+        self.assertEqual(MotionPrimitivesMixin._check_abort_flags(drv), "cancelled")
+        self.assertEqual(MotionPrimitivesMixin._uart_abort_check(drv), "cancelled")
+        self.assertEqual(MotionPrimitivesMixin._post_uart_wait_status(drv), "cancelled")
+        self.assertEqual(CornerRotateMixin._abort_status(drv)["status"], "cancelled")
+        self.assertEqual(MotionPrimitivesMixin.execute_move_primitive(drv, 0.1)["status"], "cancelled")
+        self.assertEqual(MotionPrimitivesMixin.execute_corner_creep(drv)["status"], "cancelled")
+        self.assertEqual(CornerRotateMixin.execute_rotate_primitive(drv, 0.2)["status"], "cancelled")
+
+    def test_maneuver_ownership_auto_cal_goal_join_and_pending_dock_power(self):
+        from driver.auto_calibrator import AutoCalibrator
+        from driver.dock_controller import DockControllerMixin
+        from driver.dock_controller_helpers import _dock_snap_mode_ok
+        from driver.follow_path_helpers import (
+            activate_locked_maneuver, begin_maneuver_cancel, cancel_prev_goal_for_nav,
+            claim_auto_cal_maneuver, claim_goal_start, end_maneuver_pending,
+        )
+        from driver.mapping_lifecycle_helpers import auto_cal_start_conflict
+        from driver.odometry_tf import OdometryTfMixin
+        from driver.robot_backend import StandardRos2Backend
+        drv = _make_base_driver()
+        drv.backend = None; drv.goal_thread = None; drv._stop_cancel_seq = 0; drv.ctrl_lock = threading.Lock()
+        drv.busy_maneuver = "auto_cal"; drv.goal_cancel_ev.set()
+        self.assertIn("auto_cal", activate_locked_maneuver(drv, "dock_nav", 0))
+        self.assertTrue(drv.goal_cancel_ev.is_set())
+        drv.busy_maneuver = None; drv.goal_cancel_ev.clear()
+        self.assertEqual(claim_auto_cal_maneuver(drv, clear_cancel=False), 0)
+        self.assertEqual(drv._active_maneuver_seq, 0)
+        drv.busy_maneuver = None; drv.goal_cancel_ev.set()
+        self.assertIsNone(claim_auto_cal_maneuver(drv, clear_cancel=False))
+        drv.goal_cancel_ev.clear()
+        live_t = SimpleNamespace(is_alive=lambda: True)
+        drv.goal_thread = live_t
+        self.assertIn("navigation", auto_cal_start_conflict(drv).lower())
+        self.assertEqual(claim_goal_start(drv, 0)[0], "busy")
+        drv._join_other_goal_thread = lambda: None
+        drv._stop_motion_for_cancel = lambda: None
+        self.assertIn("stopping", cancel_prev_goal_for_nav(drv, 0)[1])
+        drv.goal_thread = None
+        drv.vacuum_on = drv.brush_on = drv.side_brush_on = False
+        drv._follow_path_handle = None; drv.nav_state = "navigating"
+        pre = begin_maneuver_cancel(drv, "undock")
+        self.assertFalse(_dock_snap_mode_ok(drv, 0))
+        drv._cmd_vel_conn_ok = lambda: True; drv._goal_thread_alive = lambda: False
+        self.assertTrue(OdometryTfMixin._cmd_vel_suppressed(drv))
+        self.assertIn("undock", auto_cal_start_conflict(drv))
+        be = StandardRos2Backend(drv); stopped = []
+        be.stop_wheels = lambda: stopped.append(1)
+        be._halt_on_dock_power(drv, rising_pwr=True)
+        self.assertEqual((drv._stop_cancel_seq, stopped), (pre, []))
+        end_maneuver_pending(drv, "undock")
+        begin_maneuver_cancel(drv, "dock_nav")
+        self.assertFalse(be._can_abort_dock_power(drv, "dock_nav"))
+        end_maneuver_pending(drv, "dock_nav")
+        drv.ext_pwr = 1; drv.vext_v = 18.0
+        drv._dock_stage_and_restage_err = lambda _s=None: (setattr(drv, "ext_pwr", 1), "")[1]
+        drv._lidar_dock_servo = lambda: self.fail("should not run servo when powered")
+        self.assertTrue(DockControllerMixin._run_dock_sequence(drv, 0)[0])
+        cal = AutoCalibrator(); cal._maneuver_seq = 0; drv._stop_cancel_seq = 1
+        drv.goal_cancel_ev.clear()
+        self.assertTrue(cal._aborted(drv))
+
 
 if __name__ == "__main__":
     unittest.main()

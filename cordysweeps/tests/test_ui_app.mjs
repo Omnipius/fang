@@ -6043,3 +6043,56 @@ test('floor fallback recovery, stale crud reload guard, and cross-tab modal clea
   ctx.sandbox.applyRobotsPayload({ active_robot: 'bot_b', robots: [{ id: 'bot_b', name: 'B' }] }, 10);
   assert.equal(ctx.getEl('tuning_modal').open, true);
 });
+
+test('in-flight tuning modal close with toast, floor asset recovery, and failed superseding crud refresh', async () => {
+  let holdTuning;
+  const ctx = loadAppSandbox((url) => {
+    if (url.endsWith('/tuning')) return new Promise((r) => { holdTuning = r; });
+    return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
+  });
+  const foot = ctx.getEl('foot'), toast = ctx.getEl('toast_txt');
+  // In-flight/failed bot_a tuning modal closes on cross-tab bot_a -> bot_b with explanatory toast
+  toast.innerText = '';
+  vm.runInContext(`robotsData = { active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A' }] }; document.getElementById('calib_modal').open = false; document.getElementById('tuning_modal').open = true; tuningLoaded = false; tuningRobotId = 'bot_a';`, ctx.sandbox);
+  ctx.sandbox.applyRobotsPayload({ active_robot: 'bot_b', robots: [{ id: 'bot_b', name: 'B' }] }, 20);
+  assert.equal(ctx.getEl('tuning_modal').open, false);
+  assert.match(toast.innerText, /Active robot changed; reopen tuning/);
+  // Both calib and tuning open shows combined toast
+  toast.innerText = '';
+  vm.runInContext(`robotsData = { active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A' }] }; document.getElementById('calib_modal').open = true; document.getElementById('tuning_modal').open = true; tuningLoaded = false; tuningRobotId = 'bot_a';`, ctx.sandbox);
+  ctx.sandbox.applyRobotsPayload({ active_robot: 'bot_b', robots: [{ id: 'bot_b', name: 'B' }] }, 21);
+  assert.match(toast.innerText, /calibration\/tuning/);
+  // fetchAndApplyTuning defense-in-depth closes and toasts if active_robot diverged mid-request
+  toast.innerText = '';
+  vm.runInContext(`robotsData = { active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A' }] }; document.getElementById('tuning_modal').open = true; tuningModalEpoch = 1; tuningFetchSeq = 1; tuningRobotId = 'bot_a';`, ctx.sandbox);
+  const p = ctx.sandbox.fetchAndApplyTuning({ id: 'bot_a', name: 'A' }, 1, true);
+  vm.runInContext(`robotsData.active_robot = 'bot_b';`, ctx.sandbox);
+  holdTuning({ ok: true, json: async () => ({ success: true, tuning: {}, model_defaults: {} }) });
+  await p;
+  assert.equal(ctx.getEl('tuning_modal').open, false);
+  assert.match(toast.innerText, /Active robot changed; reopen tuning/);
+  // isFloorAssetErrTxt matches Floor asset reload failed and Switched to ... reloading map/zones failed
+  for (const txt of ['Floor asset reload failed: 500', 'Switched to f2, but reloading map/zones failed: 500. Retrying.']) {
+    assert.equal(ctx.sandbox.isFloorAssetErrTxt(txt), true);
+  }
+  vm.runInContext(`mode = 'select'; mapLoadFailed = false;`, ctx.sandbox);
+  foot.innerText = 'Floor asset reload failed: 500';
+  ctx.sandbox.restoreFootAfterRecovery((t) => ctx.sandbox.isFloorAssetErrTxt(t));
+  assert.equal(foot.innerText, vm.runInContext('DEFAULT_FOOT_HINT', ctx.sandbox));
+  // Failed superseding quiet loadFloors after CRUD clears floorsLoaded; success clears dirty flag
+  const origLF = ctx.sandbox.loadFloors;
+  vm.runInContext('floorsLoaded = true; floorReloadDirty = false; floorsCrudRefreshDirty = false;', ctx.sandbox);
+  ctx.sandbox.loadFloors = async () => {
+    vm.runInContext('floorsLoadSeq += 2;', ctx.sandbox);
+    ctx.sandbox.handleLoadFloorsError(new Error('500'), true);
+    return false;
+  };
+  await ctx.sandbox.refreshFloorsAfterCrud(vm.runInContext('pollEpoch', ctx.sandbox));
+  assert.equal(vm.runInContext('floorsLoaded', ctx.sandbox), false);
+  assert.equal(vm.runInContext('floorsCrudRefreshDirty', ctx.sandbox), false);
+  vm.runInContext('floorsCrudRefreshDirty = true;', ctx.sandbox);
+  ctx.sandbox.applyFloorsResponse(ctx.getEl('floor_select'), { active_floor: 'f1', floors: [{ id: 'f1', name: 'Main' }] });
+  assert.equal(vm.runInContext('floorsLoaded', ctx.sandbox), true);
+  assert.equal(vm.runInContext('floorsCrudRefreshDirty', ctx.sandbox), false);
+  ctx.sandbox.loadFloors = origLF;
+});

@@ -21,7 +21,33 @@ def _cancel_seq_lock(drv) -> threading.Lock:
 def _maneuver_busy_name(drv) -> str:
     if (bm := getattr(drv, "busy_maneuver", None)):
         return str(bm)
-    return "maneuver" if int(getattr(drv, "_maneuver_pending", 0)) > 0 else ""
+    if int(getattr(drv, "_maneuver_pending", 0)) <= 0:
+        return ""
+    pend = getattr(drv, "_pending_maneuvers", None)
+    return str(pend[-1]) if pend else "maneuver"
+
+
+def _push_pending_maneuver(drv, maneuver: str) -> None:
+    drv._maneuver_pending = int(getattr(drv, "_maneuver_pending", 0)) + 1
+    pend = getattr(drv, "_pending_maneuvers", None)
+    if pend is None:
+        pend = []
+        drv._pending_maneuvers = pend
+    pend.append(maneuver or "maneuver")
+
+
+def _pop_pending_maneuver(drv, maneuver: str) -> None:
+    drv._maneuver_pending = max(0, int(getattr(drv, "_maneuver_pending", 0)) - 1)
+    pend = getattr(drv, "_pending_maneuvers", None)
+    target = maneuver or "maneuver"
+    if pend and target in pend:
+        pend.remove(target)
+
+
+def active_or_pending_maneuver_is(drv, name: str) -> bool:
+    """Return True when name matches busy_maneuver or any pending maneuver reservation."""
+    with _cancel_seq_lock(drv):
+        return getattr(drv, "busy_maneuver", None) == name or name in (getattr(drv, "_pending_maneuvers", None) or ())
 
 
 def maneuver_busy_name(drv) -> str:
@@ -52,47 +78,57 @@ def snapshot_and_cancel_goal(drv) -> int:
     return seq
 
 
-def end_maneuver_pending(drv) -> None:
+def end_maneuver_pending(drv, maneuver: str = "") -> None:
     """Release one pending maneuver reservation under the cancel-sequence lock."""
     with _cancel_seq_lock(drv):
-        drv._maneuver_pending = max(0, int(getattr(drv, "_maneuver_pending", 0)) - 1)
+        _pop_pending_maneuver(drv, maneuver)
 
 
-def begin_maneuver_cancel(drv) -> int:
+def begin_maneuver_cancel(drv, maneuver: str = "") -> int:
     """Reserve pending maneuver slot, bump cancel sequence, and cancel any active goal."""
     with _cancel_seq_lock(drv):
-        drv._maneuver_pending = int(getattr(drv, "_maneuver_pending", 0)) + 1
+        _push_pending_maneuver(drv, maneuver)
         seq = int(getattr(drv, "_stop_cancel_seq", 0)) + 1
         drv._stop_cancel_seq = seq
-        if (ev := getattr(drv, "goal_cancel_ev", None)) is not None:
-            ev.set()
+        _set_cancel_ev_if_any(drv)
     try:
         _cancel_active_goal_if_any(drv)
     except Exception:
-        end_maneuver_pending(drv)
+        end_maneuver_pending(drv, maneuver)
         raise
     return seq
 
 
-def run_guarded_maneuver(drv, locked_fn):
+def run_guarded_maneuver(drv, locked_fn, maneuver: str = ""):
     """Cancel active goals while holding pending reservation, then execute locked_fn under ctrl_lock."""
-    pre_seq = begin_maneuver_cancel(drv)
+    pre_seq = begin_maneuver_cancel(drv, maneuver)
     try:
         with drv.ctrl_lock:
             return locked_fn(pre_seq)
     finally:
-        end_maneuver_pending(drv)
+        end_maneuver_pending(drv, maneuver)
+
+
+def _clear_cancel_ev_if_any(drv) -> None:
+    if (ev := getattr(drv, "goal_cancel_ev", None)) is not None:
+        ev.clear()
+
+
+def _cancel_ev_set(drv) -> bool:
+    ev = getattr(drv, "goal_cancel_ev", None)
+    return bool(ev is not None and ev.is_set())
 
 
 def activate_locked_maneuver(drv, maneuver: str, pre_stop_seq: int) -> str:
-    """Atomically verify cancel sequence unchanged, set busy_maneuver, and clear cancel event."""
+    """Atomically verify cancel sequence unchanged and no active maneuver, set busy_maneuver, and clear cancel event."""
     with _cancel_seq_lock(drv):
         if int(getattr(drv, "_stop_cancel_seq", 0)) != pre_stop_seq:
             return "Cancelled by stop"
+        if (bm := getattr(drv, "busy_maneuver", None)):
+            return f"Robot busy ({bm})"
         drv.busy_maneuver = maneuver
         drv._active_maneuver_seq = pre_stop_seq
-        if (ev := getattr(drv, "goal_cancel_ev", None)) is not None:
-            ev.clear()
+        _clear_cancel_ev_if_any(drv)
         return ""
 
 
@@ -103,16 +139,23 @@ def release_locked_maneuver(drv) -> None:
         drv._active_maneuver_seq = None
 
 
-def claim_auto_cal_maneuver(drv) -> bool:
-    """Atomically claim auto_cal maneuver if no active or pending maneuver exists."""
-    with _cancel_seq_lock(drv):
-        if _maneuver_busy_name(drv):
-            return False
-        drv.busy_maneuver = "auto_cal"
-        drv._active_maneuver_seq = int(getattr(drv, "_stop_cancel_seq", 0))
-        if (ev := getattr(drv, "goal_cancel_ev", None)) is not None:
-            ev.clear()
+def _auto_cal_claim_blocked(drv, clear_cancel: bool) -> bool:
+    if _maneuver_busy_name(drv) or _prev_goal_alive(drv):
         return True
+    return (not clear_cancel) and _cancel_ev_set(drv)
+
+
+def claim_auto_cal_maneuver(drv, clear_cancel: bool = True):
+    """Atomically claim auto_cal maneuver if idle and return claimed stop sequence, else None."""
+    with _cancel_seq_lock(drv):
+        if _auto_cal_claim_blocked(drv, clear_cancel):
+            return None
+        drv.busy_maneuver = "auto_cal"
+        seq = int(getattr(drv, "_stop_cancel_seq", 0))
+        drv._active_maneuver_seq = seq
+        if clear_cancel:
+            _clear_cancel_ev_if_any(drv)
+        return seq
 
 
 def read_stop_cancel_seq(drv) -> int:
@@ -127,14 +170,15 @@ def seq_cancelled(drv, pre_stop_seq) -> bool:
 
 
 def claim_goal_start(drv, pre_stop_seq: int) -> tuple:
-    """Atomically verify no maneuver is active/pending and cancel seq matches; clear cancel event."""
+    """Atomically verify idle, no live prior goal, and cancel seq match; clear cancel event."""
     with _cancel_seq_lock(drv):
         if (bm := _maneuver_busy_name(drv)):
             return "busy", f"Robot busy ({bm})"
+        if _prev_goal_alive(drv):
+            return "busy", "Prior goal still active"
         if int(getattr(drv, "_stop_cancel_seq", 0)) != pre_stop_seq:
             return "cancelled", "Cancelled by stop"
-        if (ev := getattr(drv, "goal_cancel_ev", None)) is not None:
-            ev.clear()
+        _clear_cancel_ev_if_any(drv)
         return "", ""
 
 
@@ -189,6 +233,12 @@ def _stop_prev_goal_motion_if_no_ctrl(drv) -> bool:
         clk.release()
 
 
+def _join_prev_goal_and_check(drv) -> bool:
+    if hasattr(drv, "_join_other_goal_thread"):
+        drv._join_other_goal_thread()
+    return not _prev_goal_alive(drv)
+
+
 def cancel_prev_goal_for_nav(drv, pre_seq: int) -> tuple:
     """Cancel a prior goal thread without disturbing an active or pending maneuver."""
     kind, msg, live = _begin_prev_goal_cancel_locked(drv, pre_seq)
@@ -198,9 +248,7 @@ def cancel_prev_goal_for_nav(drv, pre_seq: int) -> tuple:
     drv.active_nav_path = []
     if not _stop_prev_goal_motion_if_no_ctrl(drv):
         return "busy", f"Robot busy ({maneuver_busy_name(drv) or 'maneuver'})"
-    if hasattr(drv, "_join_other_goal_thread"):
-        drv._join_other_goal_thread()
-    return "", ""
+    return ("", "") if _join_prev_goal_and_check(drv) else ("busy", "Prior goal still stopping")
 
 
 def exec_undock_locked(drv, res, pre_seq: int):
@@ -238,6 +286,47 @@ def clear_goal_cancel_for_seq(drv, pre_stop_seq) -> bool:
         return True
     with _cancel_seq_lock(drv):
         return int(getattr(drv, "_stop_cancel_seq", 0)) == pre_stop_seq and not (ev is not None and ev.is_set())
+
+
+def clear_primitive_cancel_if_valid(drv) -> bool:
+    """Clear goal_cancel_ev only when no active maneuver sequence is cancelled or flagged."""
+    return clear_goal_cancel_for_seq(drv, getattr(drv, "_active_maneuver_seq", None))
+
+
+def _undock_hw_or_link_bad(drv) -> bool:
+    from driver.dock_controller_helpers import dock_hazard_active
+    return bool(dock_hazard_active(drv) or not getattr(drv, "engaged", True) or getattr(drv, "sock", object()) is None)
+
+
+def undock_pre_move_blocked(drv) -> bool:
+    """Return True when undock must not move due to hazard, lost link, cancel event, or bumped seq."""
+    return _undock_hw_or_link_bad(drv) or _dock_cancel_or_seq(drv, getattr(drv, "_active_maneuver_seq", None))
+
+
+def undock_already_off_result(drv, d_back: float) -> tuple:
+    """Return abort tuple if undock was cancelled/hazard-tripped during scan wait, else already-off success."""
+    if undock_pre_move_blocked(drv):
+        return False, f"Undock aborted: {getattr(drv, 'last_error', '') or 'safety interlock'}"
+    return True, f"Already off dock (d_back={d_back:.2f}m, ext_pwr=0, vext={drv.vext_v:.2f}V)"
+
+
+def prepare_undock_move_locked(drv) -> bool:
+    """Atomically guard undock move against cancel/seq/hazard and reset stale dock_result."""
+    with _cancel_seq_lock(drv):
+        if undock_pre_move_blocked(drv):
+            return False
+        drv.dock_result = None
+        if getattr(drv, "_active_maneuver_seq", None) is None:
+            _clear_cancel_ev_if_any(drv)
+        return True
+
+
+def already_docked_tuple(drv):
+    """Return (True, message) and latch DOCKED if external dock power is active; else None."""
+    if not ext_dock_power_active(drv):
+        return None
+    drv.dock_result = "DOCKED"
+    return True, f"Already docked (ext_pwr={drv.ext_pwr}, vext={drv.vext_v:.2f}V)"
 
 
 def dock_seq_aborted(drv, pre_stop_seq) -> bool:
