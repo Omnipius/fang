@@ -39,8 +39,8 @@ def ros2_aux_capabilities(driver) -> dict:
     return {
         "accel": getattr(driver, "sub_ros2_imu", None) is not None,
         "side_brush": bool(getattr(driver, "side_brush_enabled", False)),
-        "dock_service": getattr(driver, "cli_ros2_dock", None) is not None or ros2_dock_service_configured(),
-        "undock_service": getattr(driver, "cli_ros2_undock", None) is not None or ros2_undock_service_configured(),
+        "dock_service": getattr(driver, "cli_ros2_dock", None) is not None,
+        "undock_service": getattr(driver, "cli_ros2_undock", None) is not None,
     }
 
 
@@ -131,8 +131,9 @@ def ingest_ros2_bumper(backend, driver, msg) -> None:
 
 
 def ingest_ros2_cliff(backend, driver, msg) -> None:
-    """Ingest std_msgs/Bool cliff trigger, halting wheels/motors and aborting motion."""
+    """Ingest std_msgs/Bool cliff trigger, latching cliff_active and halting motion/motors."""
     if bool(getattr(msg, "data", False)):
+        driver.cliff_active = True
         _halt_ros2_hazard(backend, driver, "Cliff hazard detected")
 
 
@@ -168,6 +169,7 @@ def _ros2_motion_active(driver) -> bool:
 
 def _check_imu_tilt_hazard(driver) -> None:
     if not (hasattr(driver, "snag_ev") and hasattr(driver, "move_done_ev") and _ros2_motion_active(driver)):
+        driver._tilt_hazard_since_ts = 0.0
         return
     from driver.localization_helpers import calibrated_tilt_deg, eval_sustained_tilt_hazard, trip_terrain_hazard
     now_c = time.monotonic()
@@ -179,6 +181,7 @@ def _check_imu_tilt_hazard(driver) -> None:
     driver._tilt_hazard_since_ts = since
     if tripped:
         publish_ros2_motors_off(driver)
+        driver.vacuum_on = driver.brush_on = driver.side_brush_on = False
         trip_terrain_hazard(driver, now_c, reason, log_prefix="ROS 2 IMU tilt")
 
 

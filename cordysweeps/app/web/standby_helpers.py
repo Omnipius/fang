@@ -207,13 +207,19 @@ def undock_backend_blocked_err(mgr=None):
     return backend_op_blocked_err("Undock", mgr=mgr)
 
 
+def _fallback_backend_token(mgr) -> str:
+    if mgr is not None and getattr(mgr, "_robot_target_synced", False):
+        return str(getattr(mgr, "robot_backend", "") or "esp32_bridge")
+    return "esp32_bridge"
+
+
 def backend_state_caps(mgr=None) -> dict:
     """Return effective backend token and ROS 2 dock/undock availability flags for Web UI."""
     from driver.robot_backend_ros2 import ros2_dock_service_configured, ros2_undock_service_configured
     from robot_tuning_env import active_robot_backend_state
     bk, err = active_robot_backend_state()
     if err:
-        bk = str(getattr(mgr, "robot_backend", "") or "esp32_bridge")
+        bk = _fallback_backend_token(mgr)
     is_r2 = bk == "ros2_cmd_vel"
     return {
         "robot_backend": bk,

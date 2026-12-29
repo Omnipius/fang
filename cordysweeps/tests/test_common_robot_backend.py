@@ -262,6 +262,11 @@ class CommonRobotBackendTests(unittest.TestCase):
                 caps_ui = backend_state_caps(mgr)
                 self.assertEqual((caps_ui["ros2_dock_service"], caps_ui["ros2_undock_service"]), (True, True))
                 self.assertEqual(undock_skip_or_err(mgr), (False, ""))
+            with patch("robot_tuning_env.active_robot_backend_state", return_value=("", "corrupt")):
+                unsynced = SimpleNamespace(_robot_target_synced=False, robot_backend="ros2_cmd_vel")
+                self.assertEqual(backend_state_caps(unsynced)["robot_backend"], "esp32_bridge")
+        drv.cli_ros2_dock = drv.cli_ros2_undock = None
+        self.assertFalse(drv.backend.capabilities()["dock_service"])
         self.assertFalse(call_ros2_trigger_service(None, "Dock")[0])
         self.assertFalse(call_ros2_trigger_service(_FakeTriggerClient(ready=False), "Dock")[0])
         self.assertFalse(call_ros2_trigger_service(_FakeTriggerClient(done=False), "Dock", timeout_s=0.05)[0])
@@ -275,6 +280,16 @@ class CommonRobotBackendTests(unittest.TestCase):
         self.assertFalse(drv.backend.set_vacuum(True, 60)[0])
         self.assertFalse(drv.backend.set_brush(True, 1000)[0])
         drv.wheel_drops = False
+        drv.cliff_active = False
+        with patch("driver.robot_backend.Twist", _make_twist):
+            ingest_ros2_cliff(drv.backend, drv, SimpleNamespace(data=True))
+            self.assertTrue(drv.cliff_active)
+            self.assertFalse(drv.backend.send_velocity(0.1, 0.0))
+        self.assertFalse(drv.backend.set_vacuum(True, 60)[0])
+        drv.cliff_active = False
+        drv.ext_pwr = 1
+        self.assertFalse(drv.backend.set_vacuum(True, 60)[0])
+        drv.ext_pwr = 0
         drv.bumpers = {"LSIDE": True, "LFRONT": False, "RFRONT": False, "RSIDE": False, "LLDS": False, "RLDS": False}
         with patch("driver.robot_backend.Twist", _make_twist):
             ingest_ros2_bumper(drv.backend, drv, SimpleNamespace(data=3))

@@ -184,7 +184,8 @@ class RootedVacuumBridgeTests(unittest.TestCase):
         ad.sensors["bmask"] = 0
         ad.sensors["cliff"] = True
         self.assertIn("#E CLIFF front 0", sess.tick_motion(0.05))
-        self.assertEqual(sess.handle_line("#DOCK_STEER 0.1 24 80"), ["#E CLIFF_HOLD"])
+        self.assertEqual(sess.handle_line("#DOCK_STEER 0.1 24 80"), [])
+        self.assertEqual((ad.vx, ad.vth), (0.0, 0.0))
         self.assertEqual(sess.handle_line("#VAC 70"), ["#E MOTOR_INTERLOCK vac"])
         self.assertEqual(sess.handle_line("#CLEAR_ERR"), ["#ACK CLEAR_ERR"])
         ad.sensors["cliff"] = False
@@ -203,6 +204,26 @@ class RootedVacuumBridgeTests(unittest.TestCase):
         self.assertFalse(drv.vacuum_on or drv.brush_on or drv.side_brush_on)
         self.assertEqual(stamped, ["CLIFF front 0"])
         self.assertEqual(woken, [True])
+        hw_drv = SimpleNamespace(vacuum_on=True, brush_on=True, side_brush_on=True, last_error="", _wake_motion_interlock=lambda: woken.append("hw"))
+        FrameEventsMixin._handle_cliff_meta_ev(hw_drv, "HW_DISCONNECTED")
+        self.assertFalse(hw_drv.vacuum_on)
+        self.assertIn("Hardware shim", hw_drv.last_error)
+        sess.handle_line("#CLEAR_ERR")
+        ad.sensors["wheel_drops"] = False
+        ad.ext_pwr = 1
+        self.assertEqual(sess.handle_line("#VAC 60"), ["#E MOTOR_INTERLOCK vac"])
+        ad.ext_pwr = 0
+        self.assertEqual(sess.handle_line("#DOCK_STEER 0.1 24 80"), [])
+        self.assertEqual((ad.vx, ad.vth), (0.0, 0.0))
+        ad.sensors["cliff"] = True
+        sess._cliff_hold = False
+        self.assertEqual(sess.handle_line("#VEL 0.1 0.0"), ["#E CLIFF front 0"])
+        sess.handle_line("#AUTO ON")
+        sess.handle_line("TestMode Off")
+        self.assertFalse(sess.streaming_enabled())
+        ad.is_healthy = lambda: False
+        self.assertEqual(sess.tick_motion(0.05), ["#E HW_DISCONNECTED"])
+        self.assertEqual(sess.tick_motion(0.05), [])
 
     def test_sysfs_power_ordering_gpio_fail_closed_and_malformed_shim(self):
         with tempfile.TemporaryDirectory() as td:
@@ -213,6 +234,8 @@ class RootedVacuumBridgeTests(unittest.TestCase):
                 (os.path.join(td, "power_supply", "BAT0", "voltage_now"), "16700000"),
                 (os.path.join(td, "power_supply", "USB0", "type"), "Mains"),
                 (os.path.join(td, "power_supply", "USB0", "online"), "1"),
+                (os.path.join(td, "power_supply", "USB1", "type"), "USB"),
+                (os.path.join(td, "power_supply", "USB1", "online"), "0"),
                 (os.path.join(td, "lfront"), "1"),
                 (os.path.join(td, "cliff"), "0"),
             ])

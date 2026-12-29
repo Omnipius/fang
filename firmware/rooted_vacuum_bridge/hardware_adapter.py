@@ -124,15 +124,20 @@ def _apply_battery_ps(out: dict, ps_dir: str) -> None:
     _apply_battery_status(out, (_read_text_quiet(os.path.join(ps_dir, "status")) or "").lower())
 
 
-def _apply_mains_ps(out: dict, ps_dir: str) -> None:
-    online = _read_int_file(os.path.join(ps_dir, "online"), -1)
-    if online not in (0, 1):
+def _mains_supply_online(entries: list) -> tuple:
+    vals = [_read_int_file(os.path.join(p, "online"), -1) for p, k in entries if k in ("mains", "usb", "dock")]
+    valid = [v for v in vals if v in (0, 1)]
+    return bool(valid), (1 in valid)
+
+
+def _apply_mains_summary(out: dict, saw_supply: bool, any_online: bool) -> None:
+    if not saw_supply:
         return
-    out["ext_pwr"] = online
-    if online == 0:
-        out["charging_active"] = 0
-    elif out["vext_v"] <= 0.0:
-        out["vext_v"] = 19.0
+    if any_online:
+        out["ext_pwr"] = 1
+        out["vext_v"] = out["vext_v"] if out["vext_v"] > 0.0 else 19.0
+        return
+    out["ext_pwr"], out["charging_active"], out["vext_v"] = 0, 0, 0.0
 
 
 def _apply_voltage_ps(out: dict, ps_dir: str) -> None:
@@ -317,7 +322,8 @@ class SysfsLinuxAdapter(VacuumHardwareAdapter):
         with self._lock:
             out = dict(self._state["battery"])
         entries = [(ps_dir, _ps_type(ps_dir)) for ps_dir in _list_power_supplies(self.sysfs_root)]
-        self._apply_ps_entries(out, entries, ("mains", "usb", "dock"), _apply_mains_ps)
+        saw_supply, any_online = _mains_supply_online(entries)
+        _apply_mains_summary(out, saw_supply, any_online)
         self._apply_ps_entries(out, entries, ("battery",), self._apply_battery_entry)
         return out
 

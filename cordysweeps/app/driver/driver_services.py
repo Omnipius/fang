@@ -456,7 +456,7 @@ class DriverServicesMixin:
 
     def clear_robot_error(self) -> dict:
         """Clear driver error text and send the generation-appropriate clear command if connected."""
-        self.last_error = ""
+        self.last_error = ""; self.cliff_active = False
         sent = bool(self._send_line(self._clear_err_cmd())) if getattr(self, "sock", None) else False
         return {
             "success": True,

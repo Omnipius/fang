@@ -201,7 +201,7 @@ class StandardRos2Backend(CommonRobotBackend):
         self._cancel_driver_goal(d)
         self._publish_twist(0.0, 0.0)
         publish_ros2_motors_off(d)
-        d.engaged = d.auto_mode = d.vacuum_on = d.brush_on = d.side_brush_on = False
+        d.engaged = d.auto_mode = d.vacuum_on = d.brush_on = d.side_brush_on = d.cliff_active = False
         return True, "Disengaged ROS 2 backend"
 
     def stop(self) -> tuple[bool, str]:
@@ -218,10 +218,21 @@ class StandardRos2Backend(CommonRobotBackend):
         return self._publish_twist(0.0, 0.0)
 
     def _velocity_blocked_wheel_drop(self) -> bool:
-        if not getattr(self.driver, "wheel_drops", False):
+        if not (getattr(self.driver, "wheel_drops", False) or getattr(self.driver, "cliff_active", False)):
             return False
         self._publish_twist(0.0, 0.0)
         return True
+
+    def _docked_power_interlock(self) -> bool:
+        d = self.driver
+        return int(getattr(d, "ext_pwr", 0) or 0) == 1 or float(getattr(d, "vext_v", 0.0) or 0.0) >= 10.0
+
+    def _hazard_tool_err(self) -> str:
+        if getattr(self.driver, "wheel_drops", False):
+            return "Wheel extended (pickup/drop) active"
+        if getattr(self.driver, "cliff_active", False):
+            return "Cliff hazard active"
+        return "Docked power interlock active" if self._docked_power_interlock() else ""
 
     def send_velocity(self, lin_x: float, ang_z: float) -> bool:
         if self._velocity_blocked_wheel_drop() or not self.is_connected():
@@ -237,9 +248,7 @@ class StandardRos2Backend(CommonRobotBackend):
     def _tool_enable_err(self, on: bool) -> str:
         if not on:
             return ""
-        if getattr(self.driver, "wheel_drops", False):
-            return "Wheel extended (pickup/drop) active"
-        return "" if self.is_connected() else "Not engaged"
+        return self._hazard_tool_err() or ("" if self.is_connected() else "Not engaged")
 
     def _set_flag_tool(self, attr: str, on: bool, label: str) -> tuple[bool, str]:
         if (err := self._tool_enable_err(on)):

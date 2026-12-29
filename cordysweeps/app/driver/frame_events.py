@@ -342,6 +342,10 @@ class FrameEventsMixin:
         if ev in ("CLIFF_HOLD", "AUX_FULL"):
             FrameEventsMixin._warn_bridge_meta(self, ev)
             return
+        if ev == "HW_DISCONNECTED":
+            self.vacuum_on = self.brush_on = self.side_brush_on = False
+            self.last_error = "Hardware shim disconnected"
+            self._wake_motion_interlock(); return
         if not ev.startswith("CLIFF "):
             return
         self.vacuum_on = False

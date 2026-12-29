@@ -77,6 +77,9 @@ class BridgeProtocolSession:
         self._scan_seq = 0
         self._cliff_hold = False
         self._wheel_drop_hold = False
+        self._hw_disc_emitted = False
+        self._motors_active = False
+        self._wheels_active = False
         self._prev_bmask = 0
         self._motion = None
         self._path_wps = []
@@ -130,9 +133,14 @@ class BridgeProtocolSession:
     def streaming_enabled(self) -> bool:
         return bool(self.auto_mode or self.passive_mode)
 
+    def is_motion_or_motor_active(self) -> bool:
+        return bool(self._motors_active or self._wheels_active or self._motion is not None)
+
     def on_disconnect(self) -> None:
         self.auto_mode = False
         self.passive_mode = False
+        self._motors_active = False
+        self._wheels_active = False
         self.mode = 0
         self.wp_idx = -1
         self._motion = None
@@ -163,24 +171,40 @@ class BridgeProtocolSession:
     def _halt_wheels_only(self) -> None:
         self._motion = None
         self._path_wps = []
+        self._wheels_active = False
         self.mode = 0
         self.adapter.set_wheel_velocity(0.0, 0.0)
 
     def _halt_on_hazard(self) -> None:
         self._motion = None
         self._path_wps = []
+        self._motors_active = False
+        self._wheels_active = False
         self.mode = 0
         self.adapter.stop_all()
 
+    def _docked_power_active(self) -> bool:
+        batt = self.adapter.read_battery()
+        return int(batt.get("ext_pwr", 0)) == 1 or float(batt.get("vext_v", 0.0)) >= 10.0
+
+    def _check_new_or_held_hazard(self, sensors: dict, key: str, flag_attr: str, new_ev: str, held_ev: str) -> str:
+        if not sensors.get(key) and not getattr(self, flag_attr):
+            return ""
+        if getattr(self, flag_attr):
+            return held_ev
+        setattr(self, flag_attr, True)
+        self._halt_on_hazard()
+        return new_ev
+
     def _hazard_active(self) -> str:
+        if not self.adapter.is_healthy():
+            self._halt_on_hazard()
+            return "#E HW_DISCONNECTED"
         sensors = self.adapter.read_sensors()
-        if sensors.get("cliff") or self._cliff_hold:
-            self._cliff_hold = True
-            return "#E CLIFF_HOLD"
-        if sensors.get("wheel_drops") or self._wheel_drop_hold:
-            self._wheel_drop_hold = True
-            return "#E WHEEL_DROP"
-        return ""
+        return (
+            self._check_new_or_held_hazard(sensors, "cliff", "_cliff_hold", "#E CLIFF front 0", "#E CLIFF_HOLD")
+            or self._check_new_or_held_hazard(sensors, "wheel_drops", "_wheel_drop_hold", "#E WHEEL_DROP", "#E WHEEL_DROP")
+        )
 
     def _dispatch_prefix_cmd(self, line: str) -> list:
         for pfx, fn in self._prefix_handlers:
@@ -201,6 +225,7 @@ class BridgeProtocolSession:
 
     def _cmd_test_off(self) -> list:
         self.test_mode = False
+        self.on_disconnect()
         return ["#ACK TEST_OFF"]
 
     def _cmd_lds_on(self) -> list:
@@ -238,6 +263,7 @@ class BridgeProtocolSession:
     def _cmd_clear_err(self) -> list:
         self._cliff_hold = False
         self._wheel_drop_hold = False
+        self._hw_disc_emitted = False
         self.adapter.clear_error()
         return ["#ACK CLEAR_ERR"]
 
@@ -267,8 +293,10 @@ class BridgeProtocolSession:
         return ["#ACK GEOM2"]
 
     def _cmd_motor(self, kind: str, val: int, setter) -> list:
-        if val > 0 and self._hazard_active():
+        if val > 0 and (self._hazard_active() or self._docked_power_active()):
             return [f"#E MOTOR_INTERLOCK {kind}"]
+        if val > 0:
+            self._motors_active = True
         setter(val)
         return [f"#ACK {kind.upper()}"]
 
@@ -293,6 +321,7 @@ class BridgeProtocolSession:
         lin = clamp(safe_float(parts[0]), -self.max_lin, self.max_lin)
         ang = clamp(safe_float(parts[1]), -self.max_ang, self.max_ang)
         self._motion = None
+        self._wheels_active = (abs(lin) > 0.0 or abs(ang) > 0.0)
         self.adapter.set_wheel_velocity(lin, ang)
         return []
 
@@ -354,7 +383,12 @@ class BridgeProtocolSession:
         if rem_m > 0.0:
             self._motion["x0"], self._motion["y0"], self._motion["target"] = ox, oy, -rem_m
 
+    def _in_dock_back_mode(self) -> bool:
+        return isinstance(self._motion, dict) and self._motion.get("kind") == "dock_back"
+
     def _cmd_dock_steer(self, arg: str) -> list:
+        if not self._in_dock_back_mode():
+            return []
         haz = self._hazard_active()
         if haz:
             return [haz]
@@ -368,6 +402,7 @@ class BridgeProtocolSession:
 
     def _finish_motion(self, event: str) -> list:
         self._motion = None
+        self._wheels_active = False
         self.mode = 0
         self.adapter.set_wheel_velocity(0.0, 0.0)
         return [event]
@@ -380,11 +415,18 @@ class BridgeProtocolSession:
             return step_rotate_move(self, self._motion, odom)
         return step_dock_back(self, self._motion, odom) if kind == "dock_back" else step_path_follow(self, odom)
 
+    def _handle_hw_unhealthy_tick(self) -> list:
+        if self._hw_disc_emitted:
+            return []
+        self._hw_disc_emitted = True
+        self._halt_on_hazard()
+        return ["#E HW_DISCONNECTED"]
+
     def tick_motion(self, dt_s: float) -> list:
         """Advance simulator step (if supported), enforce hazards, and progress active motion."""
         if not self.adapter.is_healthy():
-            self._halt_on_hazard()
-            return ["#E HW_DISCONNECTED"]
+            return self._handle_hw_unhealthy_tick()
+        self._hw_disc_emitted = False
         events = self._sync_hazards()
         step_fn = getattr(self.adapter, "step", None)
         if callable(step_fn):

@@ -690,7 +690,8 @@ function syncMapButtons(f) {
   setBtnDisabled('btn_quiet_remap', f.unmapped || f.mapBlocked || r2MapBlock);
   setBtnDisabled('btn_map_home', f.mapBlocked || r2MapBlock);
   setBtnDisabled('btn_onboard_map', f.mapBlocked || r2MapBlock);
-  if (r2MapBlock) ['btn_quiet_remap', 'btn_map_home', 'btn_onboard_map'].forEach((id) => setBtnTitle(id, 'Mapping is not supported on ROS 2 transport'));
+  const msg = r2MapBlock ? 'Mapping is not supported on ROS 2 transport' : '';
+  ['btn_quiet_remap', 'btn_map_home', 'btn_onboard_map'].forEach((id) => setBtnTitle(id, msg));
 }
 function syncCleanButtons(f) {
   const blocked = f.active || f.stopping || f.inMap || f.unmapped || f.docking || f.calibOn || f.floorPending || f.navigating || f.bridgeBusy;
@@ -763,12 +764,15 @@ function isCalibEnvBlocked() {
 function isCalibBlocked(engaged) {
   return isCalibEnvBlocked() || !!engaged || isCalibStackAwake();
 }
+function calibAwakeHint(engaged, r2) {
+  if (r2) return 'Robot active — return to Standby before changing calibration values.';
+  return engaged ? 'Bridge connected — sleep bridge for manual steps, or run Auto-Calibrate All.' : 'Sleep bridge for manual steps, or run Auto-Calibrate All.';
+}
 function calibBlockedHint(engaged) {
-  if (isRos2BackendState()) return 'ROS 2 transport — use Manual Calibration or Load Model Defaults.';
   if (bridgeOpBusy()) return 'Wait for bridge operation to finish before calibrating.';
   if (isCalibJobBlocked()) return 'Stop active job before calibrating.';
-  if (engaged) return 'Bridge connected — sleep bridge for manual steps, or run Auto-Calibrate All.';
-  return isCalibStackAwake() ? 'Sleep bridge for manual steps, or run Auto-Calibrate All.' : '';
+  if (engaged || isCalibStackAwake()) return calibAwakeHint(engaged, isRos2BackendState());
+  return isRos2BackendState() ? 'ROS 2 transport — use Manual Calibration or Load Model Defaults.' : '';
 }
 function syncCalibBlockedHint(engaged) {
   const el = document.getElementById('calib_status');
@@ -906,9 +910,13 @@ function canSleepIdleBridge(engaged, inMap, flags) {
   if (sleepBridgeBlocked(inMap, flags, isBridgeSwitchDirtyStandby())) return false;
   return engaged || isCalibStackAwake() || !!st.bridge_switch_dirty;
 }
+function engageIdleTitle(r2) {
+  return r2 ? 'Wake Nav2 and connect to the ROS 2 robot transport' : 'Wake Nav2 and connect to the robot in Test Mode for live scan diagnostics';
+}
 function engageBtnTitle(engaged, blocked) {
-  if (engaged) return isRos2BackendState() ? 'Robot is already connected' : 'Bridge is already connected';
-  return blocked ? busyLockMsg('connecting bridge') : 'Wake Nav2 and connect to the robot in Test Mode for live scan diagnostics';
+  const r2 = isRos2BackendState();
+  if (engaged) return r2 ? 'Robot is already connected' : 'Bridge is already connected';
+  return blocked ? busyLockMsg(r2 ? 'connecting robot' : 'connecting bridge') : engageIdleTitle(r2);
 }
 function undockReadyTitle(s, engaged, r2) {
   if (!engaged) return r2 ? 'Connect robot first to undock' : 'Connect bridge first to undock';
@@ -922,11 +930,19 @@ function undockBtnTitle(s, engaged, blocked) {
 function isBridgeSwitchDirtyStandby() {
   return !!st.bridge_switch_dirty && !st.status?.engaged && !isCalibStackAwake();
 }
+function disengageActionTitle(retrySw, r2) {
+  if (retrySw) return 'Retry turning off the bridge switch';
+  return r2 ? 'Return Nav2 to low-CPU standby' : 'Release Test Mode and return Nav2 to low-CPU standby';
+}
+function disengageBlockedTitle(retrySw, r2) {
+  const op = retrySw ? 'retrying switch off' : (r2 ? 'returning to standby' : 'sleeping bridge');
+  return busyLockMsg(op, retrySw);
+}
 function disengageBtnTitle(canSleep, inMap, flags) {
-  const retrySw = isBridgeSwitchDirtyStandby();
-  if (canSleep) return retrySw ? 'Retry turning off the bridge switch' : 'Release Test Mode and return Nav2 to low-CPU standby';
-  if (sleepBridgeBlocked(inMap, flags, retrySw)) return busyLockMsg(retrySw ? 'retrying switch off' : 'sleeping bridge', retrySw);
-  return 'Bridge is already in standby';
+  const retrySw = isBridgeSwitchDirtyStandby(), r2 = isRos2BackendState();
+  if (canSleep) return disengageActionTitle(retrySw, r2);
+  if (sleepBridgeBlocked(inMap, flags, retrySw)) return disengageBlockedTitle(retrySw, r2);
+  return r2 ? 'Robot is already in standby' : 'Bridge is already in standby';
 }
 function sleepBtnLabel(r2) {
   if (isBridgeSwitchDirtyStandby()) return 'Retry Switch Off';
@@ -4013,13 +4029,15 @@ function syncRobotTitle(active) {
   const h1 = document.getElementById('app_title');
   if (h1) h1.textContent = `${active.name} Control`;
 }
-function resetRobotTelemetryState() {
+function resetRobotTelemetryState(robotObj = null) {
   if (!st || typeof st !== 'object') st = {};
   Object.assign(st, {
     error_state: null, last_motion: null, last_known_fuel_pct: null, last_known_raw_fuel_pct: null,
     last_known_ext_pwr: null, last_known_charging: null, standby_fuel_live: false,
     nav_state: 'standby', stack_mode: 'standby', docking_active: false, calib_active: false,
     keepout_sync: { ok: true, message: '' }, nav_starting: false, undock_active: false, bridge_switch_dirty: false,
+    robot_backend: robotObj ? defaultRobotBackend(robotObj.robot_backend, robotObj.model) : 'esp32_bridge',
+    ros2_dock_service: false, ros2_undock_service: false,
     status: {}, mission: { state: 'idle', message: '', actual_path: [] },
   });
   activeCalibFlag = false;
@@ -4112,7 +4130,7 @@ async function finishSwitchRobotOk(res, robotId) {
   pollEpoch++;
   resetFloorUiState();
   resetRobotSwitchFloorState();
-  resetRobotTelemetryState();
+  resetRobotTelemetryState(res?.robot);
   if (!hasRobots) await loadRobots();
   if (!(await reloadRobotSwitchAssets())) {
     floorReloadDirty = true;
@@ -4232,16 +4250,14 @@ function onRobotModelSelectChange() {
   if (nextModel === 'neato_d8_d10') { bkEl.value = 'ros2_cmd_vel'; robotModalWasD8 = true; syncRobotBackendFields(); return; }
   if (robotModalWasD8) { bkEl.value = backendAfterLeavingD8(findRobotById(robotEditId), nextModel); robotModalWasD8 = false; syncRobotBackendFields(); }
 }
+function setIdsProp(ids, prop, val) {
+  ids.forEach((id) => { const el = document.getElementById(id); if (el) el[prop] = val; });
+}
 function syncRobotBackendFields() {
   const isR2 = defaultRobotBackend(elVal('rd_backend')) === 'ros2_cmd_vel';
-  ['rd_host_wrap', 'rd_port_wrap', 'rd_switch_wrap'].forEach((id) => {
-    const el = document.getElementById(id);
-    if (el) el.hidden = isR2;
-  });
-  ['rd_host', 'rd_port'].forEach((id) => {
-    const el = document.getElementById(id);
-    if (el) el.required = !isR2;
-  });
+  setIdsProp(['rd_host_wrap', 'rd_port_wrap', 'rd_switch_wrap'], 'hidden', isR2);
+  setIdsProp(['rd_host', 'rd_port', 'rd_switch'], 'disabled', isR2);
+  setIdsProp(['rd_host', 'rd_port'], 'required', !isR2);
   const hint = document.getElementById('rd_backend_hint');
   if (hint) hint.innerText = isR2
     ? 'Uses ROS 2 /cmd_vel, /odom, /scan, and optional motor/sensor/dock topics; TCP Host/Port are not used.'
@@ -4292,14 +4308,16 @@ function closeRobotModal() {
 function elVal(id, fb = '') {
   return document.getElementById(id)?.value || fb;
 }
+function ros2ModalConnFields() {
+  const existing = robotEditId ? findRobotById(robotEditId) : null;
+  if (existing) return { host: existing.host || 'ros2.local', port: Number(existing.port) || 9100, bridge_switch_entity: existing.bridge_switch_entity || '' };
+  return { host: 'ros2.local', port: 9100, bridge_switch_entity: '' };
+}
 function readRobotModalPayload() {
   const bk = elVal('rd_backend');
   const isR2 = defaultRobotBackend(bk) === 'ros2_cmd_vel';
-  const out = {
-    name: elVal('rd_name'), model: elVal('rd_model', 'neato_d3_d7'),
-    host: elVal('rd_host') || (isR2 ? 'ros2.local' : ''), port: Number(elVal('rd_port', '9100')) || 9100,
-    bridge_switch_entity: isR2 ? '' : elVal('rd_switch'), default_floor: elVal('rd_floor', activeFloorId),
-  };
+  const conn = isR2 ? ros2ModalConnFields() : { host: elVal('rd_host'), port: Number(elVal('rd_port', '9100')) || 9100, bridge_switch_entity: elVal('rd_switch') };
+  const out = { name: elVal('rd_name'), model: elVal('rd_model', 'neato_d3_d7'), ...conn, default_floor: elVal('rd_floor', activeFloorId) };
   if (bk) out.robot_backend = bk;
   return out;
 }

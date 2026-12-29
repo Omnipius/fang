@@ -4766,12 +4766,25 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.equal(ivCtx.getEl('btn_undock').disabled, true);
   assert.equal(ivCtx.getEl('btn_engage').innerText, 'Connect Robot');
   assert.match(ivCtx.sandbox.calibBlockedHint(false), /ROS 2 transport/);
-  // Robot modal hides host/port/switch and updates hint when switching to ros2_cmd_vel
+  // Robot modal hides and disables host/port/switch and updates hint when switching to ros2_cmd_vel
   ivCtx.getEl('rd_backend').value = 'ros2_cmd_vel';
   ivCtx.sandbox.syncRobotBackendFields();
   assert.equal(ivCtx.getEl('rd_host_wrap').hidden, true);
+  assert.equal(ivCtx.getEl('rd_host').disabled, true);
+  assert.equal(ivCtx.getEl('rd_port').disabled, true);
   assert.equal(ivCtx.getEl('rd_host').required, false);
   assert.match(ivCtx.getEl('rd_backend_hint').innerText, /ROS 2/);
+  // Active ROS 2 state surfaces active blocker before idle ROS 2 hint
+  vm.runInContext("st.nav_state = 'idle';", ivCtx.sandbox);
+  assert.match(ivCtx.sandbox.calibBlockedHint(true), /Standby/);
+  // Switching back to esp32_bridge clears stale ROS 2 mapping tooltip
+  vm.runInContext("st.robot_backend = 'esp32_bridge';", ivCtx.sandbox);
+  ivCtx.sandbox.syncButtonStates();
+  assert.equal(ivCtx.getEl('btn_map_home').title || '', '');
+  // resetRobotTelemetryState resets ROS 2 service flags and updates backend from robotObj
+  ivCtx.sandbox.resetRobotTelemetryState({ robot_backend: 'ros2_cmd_vel', model: 'neato_d8_d10' });
+  assert.equal(vm.runInContext('st.robot_backend', ivCtx.sandbox), 'ros2_cmd_vel');
+  assert.equal(vm.runInContext('st.ros2_dock_service', ivCtx.sandbox), false);
   vm.runInContext("st.robot_backend = 'esp32_bridge';", ivCtx.sandbox);
   // tuningFetchSeq drops stale open GET that resolves after newer resync GET
   const seqResolvers = [];

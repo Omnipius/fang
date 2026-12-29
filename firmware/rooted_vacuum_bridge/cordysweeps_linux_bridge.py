@@ -171,7 +171,11 @@ class CordySweepsBridgeServer:
         return self._queue_frames(frames)
 
     def _deadman_expired(self, now: float) -> bool:
-        return bool(self._client_sock and self.session.auto_mode and (now - self._last_rx_ts) > self.deadman_timeout_s)
+        active = self.session.auto_mode or self.session.is_motion_or_motor_active()
+        return bool(self._client_sock and active and (now - self._last_rx_ts) > self.deadman_timeout_s)
+
+    def _client_unhealthy(self) -> bool:
+        return bool(self._client_sock and not self.adapter.is_healthy())
 
     def _tick_step(self, now: float, state: dict) -> None:
         if self._deadman_expired(now):
@@ -180,7 +184,7 @@ class CordySweepsBridgeServer:
         dt = max(0.0, min(0.2, now - state["tick"]))
         state["tick"] = now
         events = self.session.tick_motion(dt)
-        if not self._queue_frames(events) or not self._maybe_stream(now, state):
+        if not self._queue_frames(events) or self._client_unhealthy() or not self._maybe_stream(now, state):
             self._drop_client()
 
     def _flush_if_writable(self, writable: list) -> bool:
@@ -244,9 +248,9 @@ def main(argv=None) -> int:
     stop_ev = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda _s, _f: stop_ev.set())
-    bound = server.start()
-    print(f"CordySweeps rooted-vacuum bridge listening on {args.host}:{bound} (adapter={args.adapter})", flush=True)
     try:
+        bound = server.start()
+        print(f"CordySweeps rooted-vacuum bridge listening on {args.host}:{bound} (adapter={args.adapter})", flush=True)
         while not stop_ev.is_set():
             stop_ev.wait(0.5)
     finally:

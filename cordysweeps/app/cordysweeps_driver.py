@@ -242,6 +242,7 @@ class CordySweepsDriver(
             self._init_ros2_battery_sub()
             from driver.robot_backend_ros2 import init_ros2_aux_interfaces
             init_ros2_aux_interfaces(self, self.backend)
+            self.bridge_caps = self.backend.capabilities()
             self._init_follow_path_client()
             return
         self.pub_cmd_vel = None
