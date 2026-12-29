@@ -281,7 +281,7 @@ class SafetyAndPersistenceContractTests(unittest.TestCase):
         EspTransportMixin._handle_disconnect(obj)
         self.assertFalse(obj._engage_handshake_active)
         self.assertTrue(EspTransportMixin._tier2_restore_blocked(obj))
-        obj._tier2_sensors_verified = True
+        obj._tier2_sensors_verified = True; obj.goal_cancel_ev.clear()
         self.assertFalse(EspTransportMixin._tier2_restore_blocked(obj))
 
     def test_web_status_safe_floor_list_and_reset_overlays_no_double_bump(self):

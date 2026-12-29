@@ -308,21 +308,34 @@ def teardown_failed_engage(drv) -> None:
     drv._handle_disconnect()
 
 
-def _teardown_failed_mapping_cmds(ctrl) -> None:
+def _teardown_failed_mapping_cmds(ctrl, force_passive: bool = False) -> None:
     if not getattr(ctrl, "sock", None):
         return
     try:
-        send_passive_teardown(ctrl) if getattr(ctrl, "passive_mapping", False) else send_auto_teardown(ctrl)
+        send_passive_teardown(ctrl) if (force_passive or getattr(ctrl, "passive_mapping", False)) else send_auto_teardown(ctrl)
     except Exception:
         pass
 
 
-def teardown_failed_mapping(ctrl, disconnect: bool = True) -> None:
-    _teardown_failed_mapping_cmds(ctrl)
+def teardown_failed_mapping(ctrl, disconnect: bool = True, force_passive: bool = False) -> None:
+    _teardown_failed_mapping_cmds(ctrl, force_passive=force_passive)
     ctrl.passive_mapping = False
     fn = getattr(ctrl, "_handle_disconnect" if disconnect else "_close_sock_quiet", None)
     if callable(fn):
         fn()
+
+
+def send_disengage_teardown(drv) -> None:
+    if not getattr(drv, "sock", None):
+        return
+    if getattr(drv, "passive_mapping", False):
+        send_passive_teardown(drv)
+        return
+    drv._send_line("#STOP")
+    drv._handshake_cmd("#AUTO OFF", wait_s=1.5, expect="#ACK AUTO_OFF")
+    drv.auto_mode = drv.vacuum_on = drv.brush_on = drv.side_brush_on = False
+    drv._handshake_cmd("SetLDSRotation Off", wait_s=1.5)
+    drv._handshake_cmd("TestMode Off", wait_s=1.5)
 
 
 def send_mapping_teardown(ctrl) -> None:

@@ -22,7 +22,7 @@ from web.mission_phases_helpers import (
     plain_edge_indices, pre_zone_hazard_reason, pre_zone_replan_apply, prepare_edge_step_impl, prev_wp_allows_replan,
     quick_edge_precheck_impl, quick_wp_live_status, record_local_edge_patch, recover_corner_action_impl, recover_fail_or_verify_resumed, restore_clean_profile, resume_fault_msg, reverse_payload, ring_entry_terminal,
     run_corner_action_impl, run_quick_edge_loop_body, run_quick_loops_iter, scaled_wp_clr, set_wp_index_msg, spliced_tail_ok,
-    stamp_env_ver, stripe_entry_cands, zone_needs_replan_msg,
+    stamp_env_ver, stripe_entry_cands, verify_resumed_engaged, zone_needs_replan_msg,
 )
 from web.replan_guard import ReplanGuard
 from web.transit_replan import replan_or_patch_zone, try_local_edge_replan, zone_needs_live_replan
@@ -200,7 +200,9 @@ class MissionPhasesMixin:
 
     def _enter_cand_outcome(self, rs: dict, st: str, zname: str):
         if st == "paused":
-            return True if self.resume_from_pause(rs, profile="transit") else self._abort(rs, "cancelled", entry_abort_msg("cancelled", zname))
+            if not self.resume_from_pause(rs, profile="transit"):
+                return self._abort(rs, "cancelled", entry_abort_msg("cancelled", zname))
+            return verify_resumed_engaged(self, rs, f"entering {zname}")[1]
         if ring_entry_terminal(st):
             self._abort(rs, st, entry_abort_msg(st, zname, self.mgr))
             return False
@@ -248,7 +250,7 @@ class MissionPhasesMixin:
     def _retry_edge_fault(self, rs: dict, e_try: int, label: str, context: str) -> bool:
         if e_try == 0 and self._recover_disconnect(context, rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="edge"):
             return True
-        return abort_or_pause_recovery_fail(self, rs, "edge", f"Cancelled {context}", f"Stopped during {label} ({edge_fault_reason(self.mgr)})") == "paused"
+        return recover_fail_or_verify_resumed(self, rs, "edge", f"Cancelled {context}", f"Stopped during {label} ({edge_fault_reason(self.mgr)})", f"during {label}")[1]
 
     def _finish_edge_goal_status(self, rs: dict, target_wp: dict, st: str, timeout_s: float, label: str, line_s, mid_goal: bool):
         return finish_edge_goal_status_impl(self, rs, target_wp, st, timeout_s, label, line_s, mid_goal)

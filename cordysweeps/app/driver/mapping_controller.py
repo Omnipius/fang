@@ -124,7 +124,7 @@ class MappingControllerMixin:
                 return self._try_reconnect_passive_inner()
             except Exception as exc:
                 self.get_logger().warning(f"[PASSIVE_RECONNECT] Attempt failed: {exc}")
-                self._close_sock_quiet()
+                teardown_failed_mapping(self, disconnect=False, force_passive=True)
                 return False
 
     def _manual_digital_ready(self) -> bool:
@@ -218,7 +218,7 @@ class MappingControllerMixin:
         from driver.dock_controller_helpers import dock_hazard_active
         if dock_hazard_active(self):
             teardown_failed_mapping(self, disconnect=False); raise RuntimeError("Mapping blocked by safety hazard")
-        self._send_line("Clean House")
+        if not self._send_line("Clean House"): raise RuntimeError("Failed to send Clean House")
         return {"success": True, "mode": "stock_clean", "slam_active": self.is_slam_active(), "message": "Mapping started (stock Clean House + slam_toolbox)"}
 
     def _start_frontier_mapping(self, auto_save: bool, auto_calibrate: bool) -> dict:

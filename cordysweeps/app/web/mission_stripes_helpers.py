@@ -175,7 +175,7 @@ def _record_dock_reengage_failed(mgr, rs: dict, remap_save_fn) -> None:
 
 def _dock_result_has_hazard(dr) -> bool:
     low = str((dr or {}).get("message") or "").lower()
-    return any(k in low for k in ("cliff", "wheel_drop", "wheel drop", "hazard"))
+    return any(k in low for k in ("cliff", "wheel_drop", "wheel drop", "wheel extended", "pickup/drop", "hazard", "motor_interlock", "watchdog"))
 
 
 def _dock_live_hazard_or_stale(runner) -> bool:
@@ -331,14 +331,14 @@ def check_stripe_pre_hazard(runner, rs: dict, cur: dict, zname: str) -> bool:
 
 
 def handle_stripe_rotate_fault_impl(runner, rs: dict, ctx: dict, zname: str) -> bool:
-    from web.mission_phases_helpers import abort_or_pause_recovery_fail
+    from web.mission_phases_helpers import recover_fail_or_verify_resumed
     if (haz := _stripe_hazard_reason(runner.mgr.latest_status)):
         return runner._abort(rs, "fault", f"Stopped during {zname} ({haz})", capture_snap=True)
     pre_snap = runner.mgr.capture_snapshot()
     if ctx["rec_tries"] < 2 and runner._recover_disconnect(f"aligning {zname} stripe {ctx['idx'] + 1}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="clean"):
         ctx["rec_tries"] += 1
         return True
-    return abort_or_pause_recovery_fail(runner, rs, "clean", f"Stopped during {zname} (cancelled)", _stripe_post_recover_abort_msg(runner.mgr, zname), pre_snap=pre_snap) == "paused"
+    return recover_fail_or_verify_resumed(runner, rs, "clean", f"Stopped during {zname} (cancelled)", _stripe_post_recover_abort_msg(runner.mgr, zname), f"during {zname}", pre_snap=pre_snap)[1]
 
 
 def _stripe_hazard_reason(status: dict) -> str:
@@ -348,14 +348,14 @@ def _stripe_hazard_reason(status: dict) -> str:
 
 
 def handle_stripe_fault_impl(runner, rs: dict, ctx: dict, zname: str) -> bool:
-    from web.mission_phases_helpers import abort_or_pause_recovery_fail
+    from web.mission_phases_helpers import recover_fail_or_verify_resumed
     if (haz := _stripe_hazard_reason(runner.mgr.latest_status)):
         return runner._abort(rs, "fault", f"Stopped during {zname} ({haz})", capture_snap=True)
     pre_snap = runner.mgr.capture_snapshot()
     if ctx["rec_tries"] < 2 and runner._recover_disconnect(f"cleaning {zname} stripe {ctx['idx'] + 1}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="clean"):
         ctx["rec_tries"] += 1
         return True
-    return abort_or_pause_recovery_fail(runner, rs, "clean", f"Stopped during {zname} (cancelled)", _stripe_post_recover_abort_msg(runner.mgr, zname), pre_snap=pre_snap) == "paused"
+    return recover_fail_or_verify_resumed(runner, rs, "clean", f"Stopped during {zname} (cancelled)", _stripe_post_recover_abort_msg(runner.mgr, zname), f"during {zname}", pre_snap=pre_snap)[1]
 
 
 def _furn_corner_fault_msg(mgr, zname: str, act: str) -> str:

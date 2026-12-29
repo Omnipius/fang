@@ -243,3 +243,29 @@ class MissionDockAndRecoveryGuardsTests(unittest.TestCase):
         runner._set_clean_motors = MagicMock()
         runner._restore_after_pause({"vacuum": True, "brush": True}, profile="edge")
         runner._set_clean_motors.assert_not_called()
+
+    def test_post_resume_verification_on_entry_edge_and_stripe_paths(self):
+        from web.mission_phases_helpers import _paused_non_fault, can_restore_after_pause, enter_first_candidate
+        from web.mission_stripes_helpers import _dock_result_has_hazard
+        for msg in ("Wheel extended (pickup/drop) active", "MOTOR_INTERLOCK tripped", "WATCHDOG timeout"):
+            self.assertTrue(_dock_result_has_hazard({"message": msg}))
+        r_miss, _ = _make_recovery_runner(live_raw={"status": {}, "stale": False}, paused=True)
+        self.assertFalse(can_restore_after_pause(r_miss))
+        r_dis, rs_dis = _make_recovery_runner(live_raw={"status": {"engaged": False}}, paused=True)
+        self.assertEqual(_paused_non_fault(r_dis, rs_dis, "edging Den"), (False, False))
+        self.assertEqual(rs_dis["final_state"], "fault")
+        self.assertFalse(handle_stripe_rotate_fault_impl(r_dis, rs_dis, {"rec_tries": 0, "idx": 0}, "Den"))
+        self.assertEqual(rs_dis["final_state"], "fault")
+        self.assertFalse(handle_stripe_fault_impl(r_dis, rs_dis, {"rec_tries": 0, "idx": 0}, "Den"))
+        self.assertEqual(rs_dis["final_state"], "fault")
+        mp = MissionPhasesMixin.__new__(MissionPhasesMixin)
+        mp.mgr, mp.pause_ev, mp.cancel_ev, mp._abort = r_dis.mgr, r_dis.pause_ev, r_dis.cancel_ev, r_dis._abort
+        mp.resume_from_pause = r_dis.resume_from_pause
+        mp._recover_disconnect = r_dis._recover_disconnect
+        self.assertFalse(mp._retry_edge_fault(rs_dis, 0, "Den edge", "edging Den"))
+        self.assertEqual(rs_dis["final_state"], "fault")
+        cands_seen = []
+        mp._try_enter_candidate = lambda _rs, wp, *_a, **_kw: (cands_seen.append(wp["x"]), "paused")[1]
+        self.assertEqual(enter_first_candidate(mp, rs_dis, [{"x": 1}, {"x": 2}], [0, 1], "Den", "edge", 1), (None, False))
+        self.assertEqual(cands_seen, [1])
+        self.assertEqual(rs_dis["final_state"], "fault")

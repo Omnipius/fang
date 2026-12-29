@@ -324,25 +324,21 @@ class DriverServicesMixin:
 
     def srv_disengage(self, req, res):
         if maybe_backend_trigger(self, "disengage", res): return res
-        from driver.mapping_lifecycle_helpers import stop_active_background_tasks
+        from driver.mapping_lifecycle_helpers import send_disengage_teardown, stop_active_background_tasks
         self.engaged = False
         self.cancel_active_goal(); stop_active_background_tasks(self)
         with self.ctrl_lock:
             self.engaged = False
             self.busy_maneuver = None
             try:
-                if self.sock:
-                    self._send_line("#STOP")
-                    self._handshake_cmd("#AUTO OFF", wait_s=1.5, expect="#ACK AUTO_OFF")
-                    self.auto_mode = self.vacuum_on = self.brush_on = self.side_brush_on = False
-                    self._handshake_cmd("SetLDSRotation Off", wait_s=1.5)
-                    self._handshake_cmd("TestMode Off", wait_s=1.5)
+                send_disengage_teardown(self)
                 res.success, res.message = True, "Disengaged cleanly"
             except Exception as exc:
                 self.last_error = str(exc)
                 res.success, res.message = False, f"Disengage error: {exc}"
             finally:
-                self.auto_mode = False
+                self.auto_mode = self.passive_mapping = self.vacuum_on = self.brush_on = self.side_brush_on = False
+                self._last_disconnect_ts = time.monotonic()
                 self.rx_stop_ev.set()
                 self._close_sock_quiet()
                 try:

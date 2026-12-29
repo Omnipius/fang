@@ -280,7 +280,7 @@ class BridgeProtocolSession:
         self._sync_live_safety_holds(); self.passive_mode = True; return self._unreported_hazards() + ["#ACK PASSIVE_ON"]
 
     def _cmd_passive_off(self) -> list:
-        self.passive_mode = False
+        self.on_disconnect()
         return ["#ACK PASSIVE_OFF"]
 
     def _cmd_stop(self) -> list:

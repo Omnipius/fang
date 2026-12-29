@@ -160,17 +160,20 @@ def ingest_ros2_imu(driver, msg) -> None:
     _check_imu_tilt_hazard(driver)
 
 
+def _ros2_tilt_eligible(driver) -> bool:
+    from driver.dock_controller_helpers import dock_hazard_active
+    ev = getattr(driver, "goal_cancel_ev", None)
+    return bool(getattr(driver, "engaged", False) and not dock_hazard_active(driver) and not (ev is not None and ev.is_set()))
+
+
 def _ros2_motion_active(driver) -> bool:
-    if not getattr(driver, "engaged", False):
+    if not _ros2_tilt_eligible(driver):
         return False
     moving = abs(float(getattr(driver, "vx", 0.0))) > 0.015 or abs(float(getattr(driver, "vth", 0.0))) > 0.05
     return moving or getattr(driver, "nav_state", "") == "navigating"
 
 
-def _check_imu_tilt_hazard(driver) -> None:
-    if not (hasattr(driver, "snag_ev") and hasattr(driver, "move_done_ev") and _ros2_motion_active(driver)):
-        driver._tilt_hazard_since_ts = 0.0
-        return
+def _eval_and_trip_ros2_tilt(driver) -> None:
     from driver.localization_helpers import calibrated_tilt_deg, eval_sustained_tilt_hazard, trip_terrain_hazard
     now_c = time.monotonic()
     tripped, reason, since = eval_sustained_tilt_hazard(
@@ -183,6 +186,15 @@ def _check_imu_tilt_hazard(driver) -> None:
         publish_ros2_motors_off(driver)
         driver.vacuum_on = driver.brush_on = driver.side_brush_on = False
         trip_terrain_hazard(driver, now_c, reason, log_prefix="ROS 2 IMU tilt")
+
+
+def _check_imu_tilt_hazard(driver) -> None:
+    from driver.localization_helpers import _get_tilt_lock
+    with _get_tilt_lock(driver):
+        if not (hasattr(driver, "snag_ev") and hasattr(driver, "move_done_ev") and _ros2_motion_active(driver)):
+            driver._tilt_hazard_since_ts = 0.0
+            return
+        _eval_and_trip_ros2_tilt(driver)
 
 
 def ingest_ros2_brush_rpm(driver, msg) -> None:

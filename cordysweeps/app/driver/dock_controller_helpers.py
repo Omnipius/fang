@@ -263,7 +263,11 @@ def _tier2_power_active(drv) -> bool:
 
 
 def tier2_restore_blocked(drv) -> bool:
-    return (not getattr(drv, "_tier2_sensors_verified", True)) or dock_hazard_active(drv) or _tier2_power_active(drv)
+    return (not getattr(drv, "_tier2_sensors_verified", True)) or uart_recover_aborted(drv) or _tier2_power_active(drv)
+
+
+def tier2_restore_still_live(drv) -> bool:
+    return bool(getattr(drv, "engaged", False) and getattr(drv, "sock", object()) is not None and not uart_recover_aborted(drv))
 
 
 def uart_recover_blocked_msg(drv) -> str:
@@ -273,7 +277,8 @@ def uart_recover_blocked_msg(drv) -> str:
 
 
 def uart_recover_aborted(drv) -> bool:
-    return bool(drv.goal_cancel_ev.is_set() or dock_hazard_active(drv))
+    ev = getattr(drv, "goal_cancel_ev", None)
+    return bool((ev is not None and ev.is_set()) or dock_hazard_active(drv))
 
 
 def tier1_wait_done(drv) -> bool:

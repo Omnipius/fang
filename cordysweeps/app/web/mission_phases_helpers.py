@@ -231,7 +231,9 @@ def stripe_entry_cands(stripes: list, status: dict) -> list:
 
 
 def _paused_non_fault(runner, rs: dict, context: str):
-    return (True, True) if runner.resume_from_pause(rs, profile="edge") else (False, runner._abort(rs, "cancelled", f"Cancelled {context}"))
+    if not runner.resume_from_pause(rs, profile="edge"):
+        return False, runner._abort(rs, "cancelled", f"Cancelled {context}")
+    return (True, True) if verify_resumed_engaged(runner, rs, context)[1] else (False, False)
 
 
 def non_fault_outcome(runner, rs: dict, st: str, e_try: int, context: str):
@@ -331,11 +333,9 @@ def step_enter_cand(runner, rs: dict, wps: list, cand: int, zname: str, label: s
 
 
 def _cand_terminal_res(st: str, ok: bool, cand: int):
-    if st == "paused":
-        return None
     if ok:
-        return (cand, True)
-    return (None, False) if ring_entry_terminal(st) else None
+        return None if st == "paused" else (cand, True)
+    return (None, False) if st in ("paused", "cancelled", "fault") else None
 
 
 def _cand_step_inc(st: str, ok: bool) -> int:
@@ -394,7 +394,7 @@ def _resumed_fault_reason(cur: dict, is_stale: bool) -> str:
 def can_restore_after_pause(runner) -> bool:
     if not runner.mgr.is_running(): return False
     cur, is_stale = _runner_live_snapshot(runner)
-    return (not is_stale) and cur.get("engaged", True) and not pre_zone_hazard_reason(cur)
+    return (not is_stale) and bool(cur.get("engaged")) and not pre_zone_hazard_reason(cur)
 
 def verify_resumed_engaged(runner, rs: dict, ctx_label: str):
     cur, is_stale = _runner_live_snapshot(runner)

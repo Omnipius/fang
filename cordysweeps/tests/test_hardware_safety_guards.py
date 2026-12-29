@@ -195,3 +195,86 @@ class HardwareSafetyGuardsTests(unittest.TestCase):
             self.assertEqual(cmds, ["#STOP", "#AUTO OFF", "SetLDSRotation Off", "TestMode Off", "CLOSE"])
         finally:
             mc_mod.open_and_ping_mapping, mc_mod.dispatch_mapping_mode = orig_op, orig_disp
+
+    def test_ros2_send_velocity_and_imu_tilt_respect_dock_hazard_and_cancel(self):
+        from driver.robot_backend_ros2 import _check_imu_tilt_hazard
+        ros_drv = SimpleNamespace(engaged=True, auto_mode=True, ext_pwr=1, vext_v=0.0, max_linear_vel=0.22, max_angular_vel=0.75, pub_cmd_vel=MagicMock())
+        be = StandardRos2Backend(ros_drv)
+        be._publish_twist = MagicMock(return_value=True)
+        be.is_connected = lambda: True
+        self.assertFalse(be.send_velocity(0.15, 0.0))
+        be._publish_twist.assert_called_with(0.0, 0.0)
+        ros_drv.ext_pwr, ros_drv.vext_v = 0, 18.5
+        self.assertFalse(be.send_velocity(0.15, 0.0))
+        import threading
+        t_drv = SimpleNamespace(engaged=True, nav_state="navigating", cliff_active=True, wheel_drops=False, goal_cancel_ev=threading.Event(), snag_ev=threading.Event(), move_done_ev=threading.Event(), _tilt_hazard_since_ts=5.0)
+        _check_imu_tilt_hazard(t_drv)
+        self.assertEqual(t_drv._tilt_hazard_since_ts, 0.0)
+        t_drv.cliff_active = False; t_drv.goal_cancel_ev.set(); t_drv._tilt_hazard_since_ts = 5.0
+        _check_imu_tilt_hazard(t_drv)
+        self.assertEqual(t_drv._tilt_hazard_since_ts, 0.0)
+
+    def test_rooted_passive_off_and_srv_disengage_passive_mapping_teardown(self):
+        from driver.driver_services import DriverServicesMixin
+        from firmware.rooted_vacuum_bridge.hardware_adapter import LoopbackSimAdapter
+        from firmware.rooted_vacuum_bridge.protocol import BridgeProtocolSession
+        import threading
+        ad = LoopbackSimAdapter(ext_pwr=0, fuel_pct=85.0)
+        sess = BridgeProtocolSession(ad)
+        sess.handle_line("#PASSIVE ON")
+        sess.handle_line("#VAC 65")
+        self.assertEqual(sess.handle_line("#PASSIVE OFF"), ["#ACK PASSIVE_OFF"])
+        self.assertFalse(sess.passive_mode)
+        self.assertFalse(bool(sess._active_motors))
+        cmds = []
+        ds = DriverServicesMixin.__new__(DriverServicesMixin)
+        ds.ctrl_lock, ds.rx_stop_ev = threading.Lock(), threading.Event()
+        ds.engaged, ds.passive_mapping, ds.auto_mode = True, True, False
+        ds.ext_pwr, ds.vext_v, ds.sock, ds._last_disconnect_ts = 0, 0.0, object(), 0.0
+        ds.cancel_active_goal = lambda: None
+        ds._send_line = lambda line: cmds.append(line)
+        ds._handshake_cmd = lambda cmd, **_kw: cmds.append(cmd)
+        ds._close_sock_quiet = lambda: setattr(ds, "sock", None)
+        ds.ha_switch = lambda _on: None
+        res = SimpleNamespace(success=False, message="")
+        ds.srv_disengage(None, res)
+        self.assertTrue(res.success)
+        self.assertFalse(ds.passive_mapping)
+        self.assertGreater(ds._last_disconnect_ts, 0.0)
+        self.assertEqual(cmds, ["Clean Stop", "#PASSIVE OFF"])
+
+    def test_tier2_restore_drop_passive_reconnect_abort_and_clean_house_send_fail(self):
+        from driver.dock_controller_helpers import tier2_restore_blocked
+        from driver.esp_transport import EspTransportMixin
+        from driver.mapping_controller import MappingControllerMixin
+        import threading
+        ev = threading.Event(); ev.set()
+        self.assertTrue(tier2_restore_blocked(SimpleNamespace(_tier2_sensors_verified=True, goal_cancel_ev=ev, wheel_drops=False, cliff_active=False, ext_pwr=0, vext_v=0.0)))
+        drv = SimpleNamespace(
+            uart_fault_ev=threading.Event(), uart_dead_ev=threading.Event(), stalled_ev=threading.Event(),
+            goal_cancel_ev=threading.Event(), wheel_drops=False, cliff_active=False, ext_pwr=0, vext_v=0.0,
+            sock=object(), engaged=False, auto_mode=False, uart_recoveries=0, vacuum_on=True, brush_on=False, side_brush_on=False,
+            _tier2_sensors_verified=True, _tier2_restore_blocked=lambda: False,
+            set_motion_profile=lambda _p: None,
+            _restore_tier2_motors=lambda *_a: setattr(drv, "sock", None),
+            _send_line=lambda _l: False, _handshake_cmd=lambda *_a, **_kw: "",
+            _handle_disconnect=MagicMock(),
+        )
+        self.assertFalse(EspTransportMixin._finish_tier2_restore(drv, True, False, "clean", [0, 0, 0], False))
+        drv._handle_disconnect.assert_called_once()
+        cmds = []
+        mc = MappingControllerMixin.__new__(MappingControllerMixin)
+        mc.ctrl_lock, mc.rx_stop_ev, mc.sock, mc.passive_mapping = threading.Lock(), threading.Event(), object(), False
+        mc.ext_pwr, mc.vext_v, mc.wheel_drops, mc.cliff_active = 0, 0.0, False, False
+        mc.get_logger = lambda: MagicMock()
+        mc._send_line = lambda line: (cmds.append(line), False)[1]
+        mc._handshake_cmd = lambda cmd, **_kw: (cmds.append(cmd), "#ACK PASSIVE_ON")[1]
+        mc._close_sock_quiet = lambda: setattr(mc, "sock", None)
+        mc._reconnect_safe_to_engage = lambda: True
+        mc._try_reconnect_passive_inner = MagicMock(side_effect=RuntimeError("aborted"))
+        self.assertFalse(mc._reconnect_passive_mapping_once())
+        self.assertEqual(cmds, ["Clean Stop", "#PASSIVE OFF"])
+        cmds.clear(); mc.sock = object()
+        mc.scan_ev = MagicMock(wait=lambda **_kw: False)
+        with self.assertRaises(RuntimeError):
+            mc._start_stock_mapping()

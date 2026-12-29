@@ -218,7 +218,7 @@ class StandardRos2Backend(CommonRobotBackend):
         return self._publish_twist(0.0, 0.0)
 
     def _velocity_blocked_wheel_drop(self) -> bool:
-        if not (getattr(self.driver, "wheel_drops", False) or getattr(self.driver, "cliff_active", False)):
+        if not (getattr(self.driver, "wheel_drops", False) or getattr(self.driver, "cliff_active", False) or self._docked_power_interlock()):
             return False
         self._publish_twist(0.0, 0.0)
         return True
