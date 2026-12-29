@@ -4,6 +4,20 @@ inline bool reject_if_cliff_hold() {
   return true;
 }
 
+inline void flush_standalone_clean_offs(esphome::uart::UARTComponent *uart, uint8_t mask) {
+  if (!uart || mask == 0) return;
+  uint8_t injected = 0;
+  if (mask & RAW_CLEAN_VAC) { write_uart_line(uart, "SetMotor VacuumOff"); injected++; }
+  if (mask & RAW_CLEAN_BRUSH) { write_uart_line(uart, "SetMotor BrushDisable"); injected++; }
+  if (mask & RAW_CLEAN_SIDE) { write_uart_line(uart, "SetMotor SideBrushDisable"); injected++; }
+  if (!wheels_moving && raw_clean_motor_mask == 0) motors_active = false;
+  if (injected > 0) {
+    uint16_t tot = (uint16_t) standalone_suppress_replies + injected;
+    standalone_suppress_replies = (tot > 16u) ? 16u : (uint8_t) tot;
+    standalone_suppress_until_ms = nonzero_deadline(esphome::millis(), 1200u);
+  }
+}
+
 inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::string &raw_line) {
   std::string line = raw_line;
   while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
@@ -728,6 +742,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     uint32_t now_sm = esphome::millis();
     bool cliff_retr = cliff_retracting_now(now_sm);
     if (activates && reject_if_cliff_hold()) {
+      if (!managed_mode && final_off_mask != 0) flush_standalone_clean_offs(uart, final_off_mask);
       if (managed_wheel_stop && !cliff_retr) {
         rear_clear_until_ms = 0;
         clear_aux_wheel_cmds();
@@ -747,6 +762,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       return;
     }
     if (activates && (wheel_drops || raw_wheel_drop || is_docked_power())) {
+      if (!managed_mode && final_off_mask != 0) flush_standalone_clean_offs(uart, final_off_mask);
       if (managed_wheel_stop && !cliff_retr) {
         rear_clear_until_ms = 0;
         clear_aux_wheel_cmds();

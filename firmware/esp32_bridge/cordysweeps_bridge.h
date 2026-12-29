@@ -3158,8 +3158,13 @@ inline bool is_standalone_injected_stop_ack(const std::string &payload) {
   if (n == 18 && memcmp(p, "SetMotor VacuumOff", 18) == 0) return true;
   if (n == 21 && memcmp(p, "SetMotor BrushDisable", 21) == 0) return true;
   if (n == 25 && memcmp(p, "SetMotor SideBrushDisable", 25) == 0) return true;
-  if (n == 40 && memcmp(p, "SetMotor LWheelDist 0 RWheelDist 0 Speed 0", 40) == 0) return true;
-  return n > 29 && memcmp(p, "SetMotor LWheelDist ", 20) == 0 && memcmp(p + n - 9, " Speed 20", 9) == 0;
+  static constexpr const char kZeroStop[] = "SetMotor LWheelDist 0 RWheelDist 0 Speed 0";
+  if (stop_dist_mm <= 0) {
+    return n == (sizeof(kZeroStop) - 1) && memcmp(p, kZeroStop, sizeof(kZeroStop) - 1) == 0;
+  }
+  char exp_stop[64];
+  int elen = snprintf(exp_stop, sizeof(exp_stop), "SetMotor LWheelDist %d RWheelDist %d Speed 20", stop_dist_mm, stop_dist_mm);
+  return elen > 0 && n == (size_t) elen && memcmp(p, exp_stop, (size_t) elen) == 0;
 }
 
 inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::string &payload) {
@@ -4259,6 +4264,20 @@ inline bool reject_if_cliff_hold() {
   return true;
 }
 
+inline void flush_standalone_clean_offs(esphome::uart::UARTComponent *uart, uint8_t mask) {
+  if (!uart || mask == 0) return;
+  uint8_t injected = 0;
+  if (mask & RAW_CLEAN_VAC) { write_uart_line(uart, "SetMotor VacuumOff"); injected++; }
+  if (mask & RAW_CLEAN_BRUSH) { write_uart_line(uart, "SetMotor BrushDisable"); injected++; }
+  if (mask & RAW_CLEAN_SIDE) { write_uart_line(uart, "SetMotor SideBrushDisable"); injected++; }
+  if (!wheels_moving && raw_clean_motor_mask == 0) motors_active = false;
+  if (injected > 0) {
+    uint16_t tot = (uint16_t) standalone_suppress_replies + injected;
+    standalone_suppress_replies = (tot > 16u) ? 16u : (uint8_t) tot;
+    standalone_suppress_until_ms = nonzero_deadline(esphome::millis(), 1200u);
+  }
+}
+
 inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::string &raw_line) {
   std::string line = raw_line;
   while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
@@ -4983,6 +5002,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     uint32_t now_sm = esphome::millis();
     bool cliff_retr = cliff_retracting_now(now_sm);
     if (activates && reject_if_cliff_hold()) {
+      if (!managed_mode && final_off_mask != 0) flush_standalone_clean_offs(uart, final_off_mask);
       if (managed_wheel_stop && !cliff_retr) {
         rear_clear_until_ms = 0;
         clear_aux_wheel_cmds();
@@ -5002,6 +5022,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       return;
     }
     if (activates && (wheel_drops || raw_wheel_drop || is_docked_power())) {
+      if (!managed_mode && final_off_mask != 0) flush_standalone_clean_offs(uart, final_off_mask);
       if (managed_wheel_stop && !cliff_retr) {
         rear_clear_until_ms = 0;
         clear_aux_wheel_cmds();

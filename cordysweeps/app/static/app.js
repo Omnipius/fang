@@ -638,6 +638,9 @@ function setBtnDisabled(id, dis) {
 function isAutoCalBusy() {
   return st.status?.busy === 'auto_cal';
 }
+function bridgeOpBusy() {
+  return !!st.nav_starting || !!st.undock_active || busyIds.has('btn_engage') || busyIds.has('btn_disengage') || busyIds.has('btn_undock');
+}
 function missionActionFlags(msState) {
   const status = st.status || {};
   const active = msState === 'running' || msState === 'paused' || msState === 'recharging';
@@ -646,17 +649,18 @@ function missionActionFlags(msState) {
   const docking = !!st.docking_active;
   const calibOn = activeCalibFlag || !!st.calib_active || isAutoCalBusy();
   const floorPending = floorSwitchInFlight || floorReloadDirty;
+  const bridgeBusy = bridgeOpBusy();
   return {
-    msState, active, stopping, inMap, docking, calibOn, floorPending,
-    mapBlocked: active || stopping || inMap || docking || calibOn || floorPending,
+    msState, active, stopping, inMap, docking, calibOn, floorPending, bridgeBusy,
+    mapBlocked: active || stopping || inMap || docking || calibOn || floorPending || bridgeBusy,
     unmapped: meta?.has_real_map === false,
     engaged: !!status.engaged,
-    dockedEngaged: !!(status.engaged && status.ext_pwr),
+    dockedEngaged: !!(status.engaged && isRobotDocked(status)),
     zoneCount: cleanZoneItems(zones.cleaning_zones).length,
   };
 }
 function syncCleanButtons(f) {
-  const blocked = f.active || f.stopping || f.inMap || f.unmapped || f.docking || f.calibOn || f.floorPending;
+  const blocked = f.active || f.stopping || f.inMap || f.unmapped || f.docking || f.calibOn || f.floorPending || f.bridgeBusy;
   setBtnDisabled('btn_clean_sel', blocked || !selectedRooms.size);
   setBtnDisabled('btn_clean_all', blocked || !f.zoneCount);
   setBtnDisabled('btn_preview', blocked || !f.zoneCount || !!planBusyKind);
@@ -680,7 +684,7 @@ function syncNavControlButtons(f) {
   syncStopButtonLabel(f.inMap);
   setBtnDisabled('btn_pause_resume', !canPause);
   setBtnDisabled('btn_stop_clean', !canStop);
-  setBtnDisabled('btn_dock', f.inMap || f.docking || f.dockedEngaged || f.calibOn || f.floorPending);
+  setBtnDisabled('btn_dock', f.inMap || f.docking || f.dockedEngaged || f.calibOn || f.floorPending || f.bridgeBusy);
 }
 function syncMissionButtons(msState) {
   const flags = missionActionFlags(msState);
@@ -695,7 +699,7 @@ function isCalibActionInFlight() {
 }
 function isCalibJobBlocked() {
   return isMappingStackMode(st.stack_mode) || st.nav_state === 'navigating' ||
-    isMissionBusyForCalib(st.mission?.state) || !!st.docking_active;
+    isMissionBusyForCalib(st.mission?.state) || !!st.docking_active || bridgeOpBusy();
 }
 function isCalibStackAwake() {
   return !!st.nav_state && st.nav_state !== 'standby';
@@ -790,7 +794,7 @@ function syncRobotActionButtons() {
   ['btn_calib', 'btn_tuning', 'btn_onboard_calib', 'btn_robot_add'].forEach((id) => setBtnDisabled(id, floorSwitchInFlight || deleteOpInFlight));
 }
 function syncFloorSelectLock(flags) {
-  const busy = floorSwitchInFlight || deleteOpInFlight || flags.active || flags.stopping || flags.inMap || flags.docking || flags.calibOn || !!st.nav_starting || busyIds.has('btn_engage');
+  const busy = floorSwitchInFlight || deleteOpInFlight || flags.active || flags.stopping || flags.inMap || flags.docking || flags.calibOn || bridgeOpBusy();
   robotActionsBusy = busy;
   setFloorSelectDisabled(busy);
   const rSel = document.getElementById('robot_select');
@@ -805,23 +809,26 @@ function syncDeleteOpLock() {
   ['btn_clean_sel', 'btn_clean_all', 'btn_map_home', 'btn_quiet_remap', 'btn_onboard_map', 'draw_save_btn', 'btn_dock', 'btn_preview', 'btn_sim'].forEach((id) => setBtnDisabled(id, true));
 }
 function sleepBridgeBlocked(inMap, flags) {
-  return inMap || flags.active || flags.stopping || flags.docking || flags.calibOn || floorSwitchInFlight || deleteOpInFlight || floorReloadDirty;
+  return inMap || flags.active || flags.stopping || flags.docking || flags.calibOn || floorSwitchInFlight || deleteOpInFlight || floorReloadDirty || bridgeOpBusy();
 }
 function canSleepIdleBridge(engaged, inMap, flags) {
   if (sleepBridgeBlocked(inMap, flags)) return false;
   return engaged || isCalibStackAwake();
 }
+function syncBridgeButtons(s, engaged, inMap, flags) {
+  const blocked = sleepBridgeBlocked(inMap, flags);
+  setBtnDisabled('btn_undock', !engaged || !isRobotDocked(s) || blocked);
+  setBtnDisabled('btn_disengage', !canSleepIdleBridge(engaged, inMap, flags));
+  setBtnDisabled('btn_engage', engaged || blocked);
+}
 function syncButtonStates() {
   const s = st.status || {}, m = st.mission || {};
   const flags = missionActionFlags(m.state || 'idle');
-  const inMap = flags.inMap;
   const engaged = !!s.engaged;
   syncMissionButtons(m.state || 'idle');
-  syncMapStopButtons(inMap);
+  syncMapStopButtons(flags.inMap);
   syncDeleteOpLock();
-  setBtnDisabled('btn_undock', !engaged || !s.ext_pwr || sleepBridgeBlocked(inMap, flags));
-  setBtnDisabled('btn_disengage', !canSleepIdleBridge(engaged, inMap, flags));
-  setBtnDisabled('btn_engage', engaged || !!st.nav_starting || sleepBridgeBlocked(inMap, flags));
+  syncBridgeButtons(s, engaged, flags.inMap, flags);
   syncFloorSelectLock(flags);
   syncCalibButtons(engaged);
   syncFloorDeleteButton();
@@ -830,7 +837,7 @@ function syncButtonStates() {
 }
 function syncDrawButtons() {
   const minPts = mode === 'draw_divider' ? 2 : 3;
-  setBtnDisabled('draw_save_btn', polyPts.length < minPts || floorSwitchInFlight || floorReloadDirty);
+  setBtnDisabled('draw_save_btn', polyPts.length < minPts || floorSwitchInFlight || deleteOpInFlight || floorReloadDirty);
   setBtnDisabled('draw_undo_btn', polyPts.length === 0);
 }
 
@@ -2005,8 +2012,8 @@ async function saveDrawnDivider(myDrawEp, fromDrawbar) {
   return true;
 }
 function guardDrawFloorReady() {
-  if (!floorSwitchInFlight && !floorReloadDirty) return true;
-  const msg = 'Floor reload in progress; wait before saving.';
+  if (!floorSwitchInFlight && !deleteOpInFlight && !floorReloadDirty) return true;
+  const msg = deleteOpInFlight ? 'Delete operation in progress; wait before saving.' : 'Floor reload in progress; wait before saving.';
   setFoot(msg); showToast(msg);
   return false;
 }
@@ -2622,9 +2629,12 @@ function formatHeaderStatus(s, err) {
   if (isRobotDocked(s)) return ['Docked', 'ok'];
   return s.engaged ? ['Ready', 'ok'] : ['Standby', ''];
 }
+function isExtPwrZero(v) {
+  return v === 0 || v === false;
+}
 function isRobotCharging(s) {
-  if (isLiveStatus(s)) return Boolean(s.charging_active && s.ext_pwr !== 0);
-  return st.last_known_charging === 1 && st.last_known_ext_pwr !== 0;
+  if (isLiveStatus(s)) return Boolean(s.charging_active && !isExtPwrZero(s.ext_pwr));
+  return st.last_known_charging === 1 && !isExtPwrZero(st.last_known_ext_pwr);
 }
 function batteryStatusSuffix(s, hideDocked = false) {
   if (isRobotCharging(s)) return ' (Charging)';

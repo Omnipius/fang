@@ -131,16 +131,14 @@ def _auto_cal_busy(mgr) -> bool:
     return _status_is_auto_cal(getattr(mgr, "latest_status", None))
 
 
+def _dock_or_undock_flag(mgr) -> bool:
+    return bool(getattr(mgr, "docking_active", False)) or (getattr(mgr, "_undock_active", False) is True)
+
+
 def _dock_or_calib_busy(mgr) -> bool:
     from web.routes_control import is_dock_job_running
     cal_active = getattr(getattr(mgr, "calibrator", None), "active", False) is True
-    return bool(
-        getattr(mgr, "docking_active", False)
-        or getattr(mgr, "calib_active", False)
-        or cal_active
-        or _auto_cal_busy(mgr)
-        or is_dock_job_running()
-    )
+    return bool(_dock_or_undock_flag(mgr) or getattr(mgr, "calib_active", False) or cal_active or _auto_cal_busy(mgr) or is_dock_job_running())
 
 
 def _nav_starting_active(mgr) -> bool:
@@ -157,8 +155,17 @@ def _floor_switch_busy(mgr, mission) -> bool:
     )
 
 
+def _mgr_active_or_dirty(mgr) -> bool:
+    running = hasattr(mgr, "is_running") and mgr.is_running()
+    return bool(running or getattr(mgr, "_bridge_switch_dirty", False) is True)
+
+
 def _stop_stack_if_running(mgr) -> None:
-    if hasattr(mgr, "is_running") and mgr.is_running():
+    if not _mgr_active_or_dirty(mgr):
+        return
+    if callable(getattr(mgr, "disengage", None)):
+        mgr.disengage(_lock_held=True)
+    else:
         mgr.stop_stack()
 
 

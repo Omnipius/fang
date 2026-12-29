@@ -84,9 +84,29 @@ def _dock_or_mission_busy(ctx: dict, mgr) -> bool:
     return mission_is_busy(ctx.get("mission")) or is_dock_job_running() or (getattr(mgr, "docking_active", False) is True)
 
 
+def run_undock_guarded(mgr) -> dict:
+    """Invoke /internal/undock while flagging _undock_active for cross-route mutual exclusion."""
+    mgr._undock_active = True
+    try:
+        return mgr.call_driver("POST", "/internal/undock", None, 35.0)
+    finally:
+        mgr._undock_active = False
+
+
+def _bridge_startup_busy_msg(mgr):
+    from web.routes_floors import _nav_starting_active
+    if _nav_starting_active(mgr):
+        return "Wait for bridge startup to finish"
+    if getattr(mgr, "_undock_active", False) is True:
+        return "Wait for undock to finish"
+    return None
+
+
 def nav_busy_msg(ctx: dict):
     """Return a user-facing reason if manual navigation is blocked, else None."""
     mgr = ctx["mgr"]
+    if (b := _bridge_startup_busy_msg(mgr)) is not None:
+        return b
     if _calib_nav_busy(ctx, mgr):
         return "Stop hardware calibration before navigating"
     if getattr(mgr, "stack_mode", "") in ("mapping", "remap"):

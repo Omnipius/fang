@@ -56,6 +56,7 @@ class TestFloorSwitchPoseAndWallSensorsPortability(unittest.TestCase):
                 mgr.is_running.return_value = True
                 mgr._default_status_fn = wcfg._default_status
                 mgr.stop_stack.side_effect = lambda: nmh.apply_idle_mode(mgr, 0)
+                mgr.disengage.side_effect = lambda **_kw: nmh.apply_idle_mode(mgr, 0)
                 mission = MagicMock()
                 mission.get_status.return_value = {"state": "idle"}
                 _body, code = rf.activate_floor_sync(mgr, mission, fl2["id"])

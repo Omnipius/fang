@@ -298,8 +298,9 @@ def _switch_floor_or_rollback(mgr, mission, calibrator, prev_robot: dict, robot:
 
 
 def _stop_stack_if_running(mgr) -> None:
-    if _mgr_is_running(mgr) and hasattr(mgr, "stop_stack"):
-        mgr.stop_stack()
+    if (_mgr_is_running(mgr) or getattr(mgr, "_bridge_switch_dirty", False) is True):
+        if callable(getattr(mgr, "disengage", None)): mgr.disengage(_lock_held=True)
+        elif hasattr(mgr, "stop_stack"): mgr.stop_stack()
 
 
 def _activate_busy_msg(mgr, mission, calibrator) -> str:

@@ -63,7 +63,12 @@ def _resolved_bridge_target(mgr=None) -> tuple:
 def _turn_bridge_switch_off(logger, mgr=None) -> bool:
     """Fail-safe turn off the ESPHome bridge switch if disengage RPC timed out."""
     host, sw = _resolved_bridge_target(mgr)
-    if not sw or not SUPERVISOR_TOKEN:
+    if not sw:
+        if not SUPERVISOR_TOKEN:
+            from kinematics_calibrator_helpers import esphome_http_switch
+            esphome_http_switch(host, "turn_off")
+        return True
+    if not SUPERVISOR_TOKEN:
         from kinematics_calibrator_helpers import esphome_http_switch
         return bool(esphome_http_switch(host, "turn_off"))
     try:

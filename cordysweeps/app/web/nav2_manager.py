@@ -14,7 +14,7 @@ from web.config import (
     ADDON_VERSION, DRIVER_URL, _default_status, _ha_button_for,
     _ha_press_button, _turn_bridge_switch_off, default_suction_preset, load_map_meta,
 )
-from web.mapping_mixin import MappingManagerMixin, finish_disengage_switch
+from web.mapping_mixin import MappingManagerMixin, _stop_target_or_stack, finish_disengage_switch
 from web.nav2_manager_helpers import (
     _reap_stale_proc_locked, apply_idle_if_stopped, apply_idle_mode, build_nav_goal_payload, cached_state_fresh, capture_fault_pose, checkpoint_before_fault,
     clean_outputs_exist, close_quiet, count_enabled_keepouts, current_state_snapshot,
@@ -243,24 +243,33 @@ class Nav2Manager(MappingManagerMixin):
         except Exception as exc:
             return {"success": False, "message": f"Driver error: {exc}"}
 
-    def _handle_engage_fail(self, res: dict, keep_stack_on_fail: bool):
+    def _handle_engage_fail(self, res: dict, keep_stack_on_fail: bool, expected_proc=None):
         if keep_stack_on_fail:
             self.logger.warning(f"[RECOVER_DISCONNECT] Engage attempt failed (keeping ROS2/Nav2 stack warm): {res.get('message')}")
+        elif expected_proc is not None:
+            self._stop_proc_if_current(expected_proc)
         else:
             self.stop_stack()
 
-    def engage(self, keep_stack_on_fail: bool = False, allow_remap: bool = False, _lock_held: bool = False) -> dict:
-        wake = self.ensure_started(timeout_s=45.0, allow_remap=allow_remap, keep_stack_on_fail=keep_stack_on_fail, _lock_held=_lock_held)
-        if not wake.get("success"):
-            return wake
+    def _finish_engage_rpc(self, keep_stack_on_fail: bool, expected_proc) -> dict:
         eng_body = {"last_known_amcl": list(self.last_amcl)} if getattr(self, "has_known_pose", False) else None
         res = self.call_driver("POST", "/internal/engage", body=eng_body, timeout=30.0)
         if not res.get("success"):
-            self._handle_engage_fail(res, keep_stack_on_fail)
+            self._handle_engage_fail(res, keep_stack_on_fail, expected_proc)
             return res
         self.last_activity_ts = time.monotonic()
         self.get_live_state(force=True)
         return res
+
+    def engage(self, keep_stack_on_fail: bool = False, allow_remap: bool = False, _lock_held: bool = False) -> dict:
+        self._adjust_nav_starting(1)
+        try:
+            wake = self.ensure_started(timeout_s=45.0, allow_remap=allow_remap, keep_stack_on_fail=keep_stack_on_fail, _lock_held=_lock_held)
+            if not wake.get("success"):
+                return wake
+            return self._finish_engage_rpc(keep_stack_on_fail, self._current_proc())
+        finally:
+            self._adjust_nav_starting(-1)
 
     def _send_disengage_rpc(self) -> bool:
         try:
@@ -270,12 +279,13 @@ class Nav2Manager(MappingManagerMixin):
             self.logger.warning(f"Disengage RPC before stop returned: {exc}")
             return True
 
-    def disengage(self) -> dict:
+    def disengage(self, _lock_held: bool = False) -> dict:
         was_dirty = bool(getattr(self, "_bridge_switch_dirty", False)) or getattr(self, "stack_mode", "standby") not in ("standby", "error")
+        target_proc = self._current_proc() if hasattr(self, "_current_proc") else getattr(self, "proc", None)
         need_switch_off = self._send_disengage_rpc() if self.is_running() else was_dirty
-        self.stop_stack()
-        finish_disengage_switch(self, need_switch_off, _turn_bridge_switch_off)
-        return {"success": True, "message": "Disengaged & Nav2 in standby"}
+        _stop_target_or_stack(self, target_proc)
+        finish_disengage_switch(self, need_switch_off, _turn_bridge_switch_off, lock_held=_lock_held)
+        return {"success": True, "message": "Bridge asleep & Nav2 in standby"}
 
     def _is_dock_disconnect(self, dr: dict) -> bool:
         live = self.get_live_state(force=True).get("status") or {}

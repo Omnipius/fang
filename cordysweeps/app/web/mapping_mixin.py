@@ -34,12 +34,32 @@ def clear_bridge_dirty_if_stopped(mgr) -> None:
             mgr._bridge_switch_dirty = False
 
 
-def finish_disengage_switch(mgr, need_switch_off: bool, turn_off_fn) -> None:
+def _stop_target_or_stack(mgr, target_proc) -> None:
+    if target_proc is not None and callable(getattr(mgr, "stop_proc_if_same", None)):
+        mgr.stop_proc_if_same(target_proc)
+        return
+    mgr.stop_stack()
+
+
+def _finish_disengage_under_lock(mgr, need_switch_off: bool, turn_off_fn) -> None:
     if not _proc_is_stopped(mgr):
         return
     if need_switch_off and not bool(turn_off_fn(mgr.logger, mgr)):
         return
     clear_bridge_dirty_if_stopped(mgr)
+
+
+def finish_disengage_switch(mgr, need_switch_off: bool, turn_off_fn, lock_held: bool = False) -> None:
+    if lock_held:
+        _finish_disengage_under_lock(mgr, need_switch_off, turn_off_fn)
+        return
+    from web.routes_map import _MAPPING_OP_LOCK
+    if not _MAPPING_OP_LOCK.acquire(timeout=2.0):
+        return
+    try:
+        _finish_disengage_under_lock(mgr, need_switch_off, turn_off_fn)
+    finally:
+        _MAPPING_OP_LOCK.release()
 
 
 def _resolve_expected_proc(mgr, launched: list):

@@ -4235,4 +4235,25 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   sandbox.syncButtonStates();
   assert.equal(getEl('btn_save_map').disabled, true);
   vm.runInContext('busyIds.delete("btn_stop_map");', sandbox);
+  // bridgeOpBusy locks Sleep Bridge, Dock, Mapping, Auto-Cal, and Undock; deleteOpInFlight keeps draw_save_btn disabled
+  vm.runInContext('st = { stack_mode: "nav", nav_state: "idle", nav_starting: true, mission: { state: "idle" }, status: { engaged: false, ext_pwr: 1 } };', sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_disengage').disabled, true);
+  assert.equal(getEl('btn_dock').disabled, true);
+  assert.equal(getEl('btn_map_home').disabled, true);
+  assert.equal(getEl('btn_cal_auto_all').disabled, true);
+  vm.runInContext('st = { stack_mode: "nav", nav_state: "idle", nav_starting: false, undock_active: true, mission: { state: "idle" }, status: { engaged: true, ext_pwr: null, charging_active: true } };', sandbox);
+  assert.equal(sandbox.missionActionFlags('idle').dockedEngaged, true);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_undock').disabled, true);
+  assert.equal(getEl('btn_disengage').disabled, true);
+  vm.runInContext('st.undock_active = false;', sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_undock').disabled, false);
+  assert.equal(sandbox.isRobotCharging({ engaged: true, ext_pwr: false, charging_active: true }), false);
+  vm.runInContext('polyPts = [[0,0],[1,0],[1,1]]; mode = "draw_ko"; deleteOpInFlight = true; floorSwitchInFlight = false; floorReloadDirty = false;', sandbox);
+  sandbox.syncDrawButtons();
+  assert.equal(getEl('draw_save_btn').disabled, true);
+  assert.equal(sandbox.guardDrawFloorReady(), false);
+  vm.runInContext('deleteOpInFlight = false;', sandbox);
 });

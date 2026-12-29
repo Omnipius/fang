@@ -232,7 +232,7 @@ def build_state_payload(mgr, mission, since_path_idx: int = None) -> dict:
     return {
         "version": ADDON_VERSION, "status": live["status"], "scan": live["scan"],
         "nav_state": live["nav_state"], "stack_mode": mgr.stack_mode, "nav_starting": _nav_starting_active(mgr),
-        "docking_active": bool(getattr(mgr, "docking_active", False)),
+        "docking_active": bool(getattr(mgr, "docking_active", False)), "undock_active": getattr(mgr, "_undock_active", False) is True,
         "calib_active": bool(getattr(getattr(mgr, "calibrator", None), "active", False)),
         "zones_version": int(getattr(mgr, "zones_version", 0)),
         "preview_gen": int(getattr(mgr, "preview_gen", 0)),
@@ -409,7 +409,7 @@ def _stop_with_failsafe(mgr, mission, start_dock_fn, dock_after: bool) -> dict:
     res = mgr.call_driver("POST", "/internal/stop", None, 5.0)
     if mgr.is_running() and not (isinstance(res, dict) and res.get("success", False)):
         mgr.disengage()
-        res = {"success": True, "message": "Stop RPC failed; bridge safely disengaged", "disengaged": True}
+        res = {"success": True, "message": "Stop RPC failed; bridge safely put to sleep", "disengaged": True}
     return _maybe_start_stop_dock(start_dock_fn, mgr, mission, res, dock_after)
 
 
@@ -479,9 +479,9 @@ async def h_engage(request):
     if (busy := nav_busy_msg(ctx)) is not None: return web.json_response({"success": False, "message": busy}, status=409)
     return await json_bg(ctx["mgr"].engage)
 async def h_undock(request):
-    from web.routes_control import nav_busy_msg; ctx = _ctx(request)
+    from web.routes_control import nav_busy_msg, run_undock_guarded; ctx = _ctx(request)
     if (busy := nav_busy_msg(ctx)) is not None: return web.json_response({"success": False, "message": busy}, status=409)
-    return await json_bg(ctx["mgr"].call_driver, "POST", "/internal/undock", None, 35.0)
+    return await json_bg(run_undock_guarded, ctx["mgr"])
 
 
 async def h_uart_recover(request): return await json_bg(_ctx(request)["mgr"].call_driver, "POST", "/internal/uart_recover", {}, 35.0)
