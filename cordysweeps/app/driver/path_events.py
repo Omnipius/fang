@@ -99,6 +99,7 @@ class PathEventsMixin:
             return ([], False)
         self.rotate_done_ev.clear()
         self.stalled_ev.clear()
+        self.snag_ev.clear()
         self._send_line(f"#ROTATE_REL {0.1047 * turn_sign:.4f}")
         self._wait_motion_ev(self.rotate_done_ev, 4.0)
         self._wait_fresh_scan(timeout=1.5)

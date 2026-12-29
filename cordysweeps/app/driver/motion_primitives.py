@@ -53,7 +53,6 @@ class MotionPrimitivesMixin:
     def _check_obstacle_interrupt(self, stop_on_obstacle: bool, stop_on_bumper: bool):
         if stop_on_bumper and self.bumper_ev.is_set():
             self.bumper_ev.clear()
-            self._send_line("#STOP_WHEELS")
             return "bumper"
         if stop_on_obstacle and self._obstacle_or_bumper_set():
             self.obstacle_ev.clear()
@@ -65,11 +64,9 @@ class MotionPrimitivesMixin:
     def _check_motion_interrupt(self, stop_on_obstacle: bool, stop_on_bumper: bool):
         if self.stalled_ev.is_set():
             self.stalled_ev.clear()
-            self._send_line("#STOP_WHEELS")
             return "stalled"
         if self.snag_ev.is_set():
             self.snag_ev.clear()
-            self._send_line("#STOP_WHEELS")
             return "snag"
         return self._check_obstacle_interrupt(stop_on_obstacle, stop_on_bumper)
 
@@ -188,6 +185,7 @@ class MotionPrimitivesMixin:
             return self._move_reverse_with_ir_falloff(d_m, spd, zero)
         self.move_done_ev.clear()
         self.stalled_ev.clear()
+        self.snag_ev.clear()
         self.obstacle_ev.clear()
         self.bumper_ev.clear()
         self._send_move_m(d_m, spd, allow_rear_touch=allow_rear_touch)
@@ -276,6 +274,7 @@ class MotionPrimitivesMixin:
         ox0, oy0 = float(self.odom_x), float(self.odom_y)
         self.move_done_ev.clear()
         self.stalled_ev.clear()
+        self.snag_ev.clear()
         self.obstacle_ev.clear()
         self.bumper_ev.clear()
         self._send_move_m(dist_cmd, 0.05)

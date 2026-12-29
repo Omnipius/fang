@@ -425,17 +425,20 @@ class MissionHelpersMixin:
         if seg_kind is not None:
             self.mgr.call_driver("POST", "/internal/diagnostics/segment_start", {"kind": seg_kind, "label": seg_label or ""}, timeout=4.0)
 
+    def _remap_low_batt_res(self, reason: str, mgr) -> tuple:
+        if (blk_msg := recharge_dock_blocked_msg(mgr)):
+            self.mgr.get_logger().error(f"Low battery during quiet remap ({reason}) and dock blocked: {blk_msg}")
+            return ("error", f"{reason} ({blk_msg})", False)
+        self.mgr.get_logger().warning(f"Low battery during quiet remap ({reason}); docking & saving partial 2cm map instead of killing SLAM")
+        return ("remap_stop_save", reason, False)
+
     def _maybe_recharge(self, cur: dict, leg_start_ts: float, dock_after: bool, room_metrics: list, vacuum: bool, brush: bool, seg_kind: str = None, seg_label: str = None, remap_mode: bool = False) -> tuple:
         """If recharge is needed and dock_after is enabled, cleanly close segment, recharge, and resume."""
         from web.standby_helpers import _is_ros2_cmd_vel_backend
         mgr = getattr(self, "mgr", None)
         need, reason = self._check_recharge_needed(cur, leg_start_ts) if (dock_after and not _is_ros2_cmd_vel_backend(mgr)) else (False, "")
-        if not need:
-            return ("ok", leg_start_ts, False)
-        if remap_mode:
-            self.mgr.get_logger().warning(f"Low battery during quiet remap ({reason}); docking & saving partial 2cm map instead of killing SLAM")
-            return ("remap_stop_save", reason, False)
-        return self._exec_recharge_cycle(leg_start_ts, reason, room_metrics, seg_kind, seg_label)
+        if not need: return ("ok", leg_start_ts, False)
+        return self._remap_low_batt_res(reason, mgr) if remap_mode else self._exec_recharge_cycle(leg_start_ts, reason, room_metrics, seg_kind, seg_label)
 
     def _exec_recharge_cycle(self, leg_start_ts: float, reason: str, room_metrics: list, seg_kind, seg_label) -> tuple:
         if (blk_msg := recharge_dock_blocked_msg(getattr(self, "mgr", None))):
@@ -443,10 +446,8 @@ class MissionHelpersMixin:
             return ("error", f"{reason} ({blk_msg})", False)
         self._close_seg_for_recharge(seg_kind, room_metrics)
         ok = self._recharge_and_resume(reason)
-        if self.cancel_ev.is_set():
-            return ("cancelled", leg_start_ts, False)
-        if not ok:
-            return ("error", reason, False)
+        if self.cancel_ev.is_set(): return ("cancelled", leg_start_ts, False)
+        if not ok: return ("error", reason, False)
         self._rearm_after_recharge(seg_kind, seg_label)
         return ("ok", time.monotonic(), True)
 

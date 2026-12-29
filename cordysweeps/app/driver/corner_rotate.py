@@ -56,6 +56,7 @@ class CornerRotateMixin:
     def _send_rotate_and_wait(self, tyaw: float, timeout_s: float) -> str:
         self.rotate_done_ev.clear()
         self.stalled_ev.clear()
+        self.snag_ev.clear()
         self.bumper_ev.clear()
         self._send_line(f"#ROTATE {tyaw:.4f} 0")
         return self._wait_motion_ev(self.rotate_done_ev, timeout_s, stop_on_bumper=True)
@@ -81,6 +82,7 @@ class CornerRotateMixin:
         self.get_logger().info("[TURN_CLEAR] Front corner tight -> backing 65mm before rotation")
         self.move_done_ev.clear()
         self.stalled_ev.clear()
+        self.snag_ev.clear()
         self._send_move_m(-0.065, 0.06)
         self._wait_motion_ev(self.move_done_ev, 3.5)
         self._stationary_pose_fix("pre_turn_clear")
@@ -90,12 +92,13 @@ class CornerRotateMixin:
             return None
         self.move_done_ev.clear()
         self.stalled_ev.clear()
+        self.snag_ev.clear()
         self._send_move_m(-back_m, 0.06)
         st_b = self._wait_motion_ev(self.move_done_ev, wait_s)
         ab = self._abort_status()
         if ab is not None:
             return ab
-        return {"success": False, "status": st_b} if st_b in ("cancelled", "fault") else None
+        return {"success": False, "status": st_b} if st_b in ("cancelled", "fault", "snag") else None
 
     def _record_rotate_bump_if_hit(self, st_r: str, confirmed: bool):
         if st_r == "bumper" and (bmask := self._current_bumper_mask()):

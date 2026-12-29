@@ -201,7 +201,7 @@ class InterlockAndUndockSafetyTests(unittest.TestCase):
         dock_recover_rotate(drv2, 0.5)
         self.assertEqual(len(drv2._sent), 1)
 
-    def test_motion_interrupts_emit_stop_wheels(self):
+    def test_motion_interrupts_preserve_onboard_retract_and_reject_snag(self):
         drv = _make_base_driver()
         drv.bumper_ev.set()
         self.assertEqual(MotionPrimitivesMixin._check_obstacle_interrupt(drv, False, True), "bumper")
@@ -209,7 +209,17 @@ class InterlockAndUndockSafetyTests(unittest.TestCase):
         self.assertEqual(MotionPrimitivesMixin._check_motion_interrupt(drv, False, False), "stalled")
         drv.snag_ev.set()
         self.assertEqual(MotionPrimitivesMixin._check_motion_interrupt(drv, False, False), "snag")
-        self.assertEqual(drv._sent, ["#STOP_WHEELS", "#STOP_WHEELS", "#STOP_WHEELS"])
+        self.assertEqual(drv._sent, [])
+        drv._recovery_aborted = lambda: False
+        drv._escape_ready = lambda: True
+        drv._wait_motion_ev = lambda *_a, **_kw: "snag"
+        drv.snag_ev.set()
+        self.assertFalse(BumperTapActionsMixin._send_back_wait(drv, 0.08))
+        self.assertFalse(drv.snag_ev.is_set())
+        drv.snag_ev.set()
+        self.assertFalse(BumperTapActionsMixin._wait_raw_backup(drv, 0.08))
+        self.assertFalse(drv.snag_ev.is_set())
+        self.assertFalse(BumperSensorsMixin._wait_escape_ev(drv, drv.move_done_ev, 2.0))
 
     def test_wheel_drop_wakes_move_and_rotate_events(self):
         from driver.frame_events import FrameEventsMixin
@@ -225,11 +235,11 @@ class InterlockAndUndockSafetyTests(unittest.TestCase):
         from driver.localization_helpers import wait_spin_ev
         drv = _make_base_driver()
         drv.auto_mode = True
-        drv._wait_motion_ev = lambda *_a: "stalled"
+        drv._wait_motion_ev = lambda *_a, **_kw: "stalled"
         self.assertFalse(wait_spin_ev(drv, drv.rotate_done_ev, 2.0))
-        drv._wait_motion_ev = lambda *_a: "snag"
+        drv._wait_motion_ev = lambda *_a, **_kw: "snag"
         self.assertFalse(wait_spin_ev(drv, drv.rotate_done_ev, 2.0))
-        drv._wait_motion_ev = lambda *_a: "done"
+        drv._wait_motion_ev = lambda *_a, **_kw: "done"
         self.assertTrue(wait_spin_ev(drv, drv.rotate_done_ev, 2.0))
 
     def test_dock_abort_reason_includes_cancel_and_disconnect(self):
@@ -246,6 +256,41 @@ class InterlockAndUndockSafetyTests(unittest.TestCase):
         drv2 = _make_base_driver()
         drv2.engaged = False
         self.assertEqual(DockControllerMixin._dock_abort_reason(drv2), "DISCONNECTED")
+
+    def test_undock_wheel_drop_send_fail_and_spin_bumper_guards(self):
+        from driver.dock_controller_helpers import undock_abort_reason
+        from driver.localization_helpers import clear_spin_ev, wait_spin_ev
+        drv = _make_base_driver()
+        drv.wheel_drops = True
+        self.assertIn("Wheel extended", undock_abort_reason(drv))
+        drv2 = _make_base_driver()
+        drv2._already_off_dock = lambda: None
+        drv2._send_line = lambda _line: False
+        ok, msg = DriverServicesMixin._run_undock_move(drv2)
+        self.assertFalse(ok)
+        self.assertIn("disconnected", msg)
+        seen_kw = {}
+        drv3 = _make_base_driver()
+        drv3.bumper_ev.set()
+        drv3.snag_ev.set()
+        clear_spin_ev(drv3, drv3.rotate_done_ev)
+        self.assertFalse(drv3.bumper_ev.is_set())
+        self.assertFalse(drv3.snag_ev.is_set())
+        drv3._wait_motion_ev = lambda _ev, _t, **kw: (seen_kw.update(kw), "bumper")[1]
+        self.assertFalse(wait_spin_ev(drv3, drv3.rotate_done_ev, 2.0))
+        self.assertTrue(seen_kw.get("stop_on_bumper"))
+
+    def test_dock_eval_checks_abort_before_no_motion_log(self):
+        from unittest.mock import patch
+        drv = _make_base_driver()
+        drv.goal_cancel_ev.set()
+        drv._dock_no_motion_detected = MagicMock(return_value=True)
+        drv._dock_abort_reason = lambda: DockControllerMixin._dock_abort_reason(drv)
+        drv._eval_dock_backup_post_wait = lambda a, h: DockControllerMixin._eval_dock_backup_post_wait(drv, a, h)
+        with patch("driver.dock_controller.time.sleep") as mock_sleep:
+            self.assertEqual(DockControllerMixin._eval_dock_backup_result(drv, 1, True, (0.0, 0.0, 0.0)), "fail")
+        drv._dock_no_motion_detected.assert_not_called()
+        mock_sleep.assert_not_called()
 
 
 if __name__ == "__main__":

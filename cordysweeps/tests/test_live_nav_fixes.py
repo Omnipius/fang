@@ -169,6 +169,7 @@ class _DummyHazardActions(BumperTapActionsMixin):
             self.last_ranges[d] = 0.40
         self.rotate_done_ev = threading.Event()
         self.stalled_ev = threading.Event()
+        self.snag_ev = threading.Event()
         self.motion_profile = "edge"
         self.stamped = None
         self.backed = None

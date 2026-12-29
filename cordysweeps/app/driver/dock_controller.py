@@ -129,7 +129,7 @@ class DockControllerMixin:
         deadline, last_steer_ts, done = time.monotonic() + timeout_s, 0.0, False
         while self._steer_loop_active(done, deadline):
             last_steer_ts, done = steer_loop_step(self, scan_ev, lat_off, use_side_wall, eff_target, last_steer_ts)
-        if not done:
+        if not done or self._dock_aborted():
             self._stop_wheels_if_undocked()
 
     def _dock_aborted(self) -> bool:
@@ -325,11 +325,12 @@ class DockControllerMixin:
         return "docked"
 
     def _eval_dock_backup_result(self, attempt_num: int, has_more: bool, odom_before: tuple) -> str:
+        if self._dock_abort_reason():
+            return self._eval_dock_backup_post_wait(attempt_num, has_more)
         if self._dock_no_motion_detected(odom_before):
             self.get_logger().warning("[DOCK_NO_MOTION] ESP32 unresponsive during dock backup -> aborting for reconnect")
             return "fail"
-        if not self._dock_abort_reason():
-            time.sleep(0.75)
+        time.sleep(0.75)
         return self._eval_dock_backup_post_wait(attempt_num, has_more)
 
     def _recover_dock_rear_bump(self, attempt_num: int, has_more: bool) -> str:

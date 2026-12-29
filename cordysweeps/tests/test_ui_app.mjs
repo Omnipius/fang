@@ -5033,5 +5033,60 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   mfCtx.doc.activeElement = mfCtx.doc.body;
   mfCtx.sandbox.closeCalib();
   assert.equal(obFocused, true);
+  // Concurrent completed load/mutation blocks stale commit and returns false
+  const ccCtx = loadAppSandbox(() => Promise.resolve({ ok: true, json: async () => ({ active_robot: 'bot_b', robots: [{ id: 'bot_b', name: 'Beta', model: 'neato_d3_d7' }], tuning_schema: [] }) }));
+  const staleSeq = vm.runInContext('robotsLoadSeq', ccCtx.sandbox);
+  ccCtx.sandbox.commitRobotsData({ active_robot: 'bot_b', robots: [{ id: 'bot_b', name: 'Renamed', model: 'neato_d3_d7' }], tuning_schema: [] }, false, staleSeq);
+  assert.equal(ccCtx.sandbox.commitRobotsData({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'Old', model: 'neato_d3_d7' }], tuning_schema: [] }, false, staleSeq), false);
+  assert.equal(vm.runInContext('robotsData.robots[0].name', ccCtx.sandbox), 'Renamed');
+  // applyRobotsPayload clears stale lastTuningOpenFailEp after recovery
+  const lfCtx = loadAppSandbox(() => Promise.resolve({ ok: true, json: async () => ({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'Alpha', model: 'neato_d3_d7' }], tuning_schema: [] }) }));
+  vm.runInContext('lastTuningOpenFailEp = 2; tuningModalEpoch = 2;', lfCtx.sandbox);
+  await lfCtx.sandbox.resyncInvalidatedTuning('bot_a', 'Tuning saved.');
+  assert.match(lfCtx.getEl('toast_txt').innerText, /Tuning saved\./);
+  // disableFailedTuningResync keeps friendly title and shows retry message on empty body
+  const fb2 = loadAppSandbox(() => Promise.resolve({ ok: true, json: async () => ({ success: true }) }));
+  fb2.getEl('tuning_title').textContent = 'Tuning: Living Room';
+  fb2.getEl('tuning_body').children = [];
+  fb2.getEl('tuning_body').childNodes = [];
+  fb2.sandbox.disableFailedTuningResync('bot_x');
+  assert.equal(fb2.getEl('tuning_title').textContent, 'Tuning: Living Room');
+  assert.ok(fb2.getEl('tuning_body').children.length > 0);
+  // openCalib double call preserves original opener; tuningErrDetail surfaces HTTP 200 error
+  let ob2Focused = false;
+  const ocCtx = loadAppSandbox(() => Promise.resolve({ ok: true, json: async () => ({ success: true }) }));
+  const ob2 = ocCtx.getEl('btn_onboard_calib');
+  ob2.focus = () => { ob2Focused = true; };
+  ocCtx.doc.activeElement = ob2;
+  ocCtx.sandbox.openCalib();
+  ocCtx.getEl('calib_modal').open = true;
+  ocCtx.doc.activeElement = ocCtx.getEl('btn_calib_close');
+  ocCtx.sandbox.openCalib();
+  ocCtx.doc.activeElement = ocCtx.doc.body;
+  ocCtx.sandbox.closeCalib();
+  assert.equal(ob2Focused, true);
+  assert.equal(ocCtx.sandbox.tuningErrDetail({ success: false, message: 'Bad schema' }), 'Bad schema');
+  // Non-native calib_modal fallback detected for toast reparenting and Escape close
+  const nfCtx = loadAppSandbox(() => Promise.resolve({ ok: true, json: async () => ({ success: true }) }));
+  const calEl = nfCtx.getEl('calib_modal');
+  calEl.showModal = undefined;
+  calEl.close = undefined;
+  calEl.open = undefined;
+  calEl.style = { display: 'block' };
+  assert.equal(nfCtx.sandbox.openDialogModalEl(), calEl);
+  nfCtx.sandbox.handleKeydown({ key: 'Escape' });
+  assert.equal(calEl.style.display, 'none');
+  // Reopened tuning modal reloading same robot or closed mid-load still shows confirmation toast
+  let sameRes;
+  const srCtx = loadAppSandbox((url) => {
+    if (url === 'api/robots') return new Promise((r) => { sameRes = () => r({ ok: true, json: async () => ({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'Alpha', model: 'neato_d3_d7' }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', group: 'driving', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }) }); });
+    if (url.endsWith('/tuning')) return Promise.resolve({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.22 }, model_defaults: { max_linear_vel: 0.2 } }) });
+    return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
+  });
+  const srOpen = srCtx.sandbox.openTuningModal();
+  const srResync = srCtx.sandbox.resyncInvalidatedTuning('bot_a', 'Tuning saved.');
+  sameRes();
+  await Promise.all([srOpen, srResync]);
+  assert.match(srCtx.getEl('toast_txt').innerText, /Tuning saved\./);
   }
 });

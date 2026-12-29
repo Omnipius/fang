@@ -25,7 +25,7 @@ let tuningModalEpoch = 0, tuningBusy = false, robotModalEpoch = 0, defaultFloorR
 let autoCalActive = false, robotsLoadSeq = 0, tuningRobotId = '', tuningBusyEpoch = 0, tuningOpsInFlight = 0, tuningWriteSeq = 0, tuningCommitEpoch = 0, tuningGlobalResetEpoch = 0, tuningFetchSeq = 0, lastTuningCommit = null, tuningLoaded = false, robotActionsBusy = false, calibBlockedHintShown = false, deleteOpInFlight = false, robotModalWasD8 = false;
 const tuningResetEpoch = {};
 const ROBOT_BACKEND_OPTS = [{ id: 'esp32_bridge', label: 'ESP32 Bridge (TCP:9100)' }, { id: 'ros2_cmd_vel', label: 'ROS 2 /cmd_vel' }];
-let robotsLoaded = false, defaultFloorInFlight = false, calibPreserveStatus = false, robotsLoadErr = '', robotsRetryAfter = 0, robotsLoadPromise = null, activeRobotsLoadSeq = 0, lastTuningOpenFailEp = 0, calibReturnFocusEl = null;
+let robotsLoaded = false, defaultFloorInFlight = false, calibPreserveStatus = false, robotsLoadErr = '', robotsRetryAfter = 0, robotsLoadPromise = null, activeRobotsLoadSeq = 0, robotsCommittedSeq = 0, lastTuningOpenFailEp = 0, calibReturnFocusEl = null;
 let calibManualEditSeq = 0, calibModelEditSeq = 0, apiRetryInFlight = false;
 const MANUAL_KIN_LABELS = {
   wheel_base_m: 'Wheelbase (m)', chassis_radius_m: 'Radius (m)', d_front_x: 'Front Extent (m)',
@@ -99,10 +99,13 @@ function clearToastTimer() {
   clearTimeout(toastTimer);
   toastTimer = null;
 }
+function isDialogElOpen(id, el) {
+  return id === 'calib_modal' ? calibModalVisible() : Boolean(el?.open);
+}
 function openDialogModalEl() {
   for (const id of ['ui_dialog', 'tuning_modal', 'robot_modal', 'calib_modal']) {
     const el = document.getElementById(id);
-    if (el?.open) return el;
+    if (isDialogElOpen(id, el)) return el;
   }
   return null;
 }
@@ -3597,10 +3600,10 @@ function clearCalibFlags() {
 }
 function captureCalibOpener() {
   const act = document.activeElement;
-  return (act && act !== document.body && !act.closest?.('#menu_robot')) ? act : null;
+  return (act && act !== document.body && !act.closest?.('#menu_robot') && !act.closest?.('#calib_modal')) ? act : null;
 }
 function openCalib() {
-  calibReturnFocusEl = captureCalibOpener();
+  if (!calibModalVisible()) calibReturnFocusEl = captureCalibOpener();
   closeMenus();
   calibModalEpoch++;
   clearCalibFlags();
@@ -3999,8 +4002,10 @@ function recordRobotsLoadErr(msg) {
   robotsRetryAfter = Date.now() + 15000;
   syncApiBanner();
 }
-function applyRobotsPayload(data) {
+function applyRobotsPayload(data, mySeq = robotsLoadSeq) {
   if (!data || !Array.isArray(data.robots)) { recordRobotsLoadErr('Robot list error: invalid response'); return false; }
+  if (data.robots.length > 0) lastTuningOpenFailEp = 0;
+  robotsCommittedSeq = Math.max(robotsCommittedSeq, mySeq);
   robotsLoaded = true; robotsData = data; clearRobotsLoadErr(); renderRobotControls();
   return true;
 }
@@ -4013,7 +4018,7 @@ async function runRobotsLoad(mySeq) {
   activeRobotsLoadSeq = mySeq;
   try {
     const data = await apiRequest('api/robots', null, 'GET');
-    return mySeq === robotsLoadSeq ? applyRobotsPayload(data) : false;
+    return mySeq === robotsLoadSeq ? applyRobotsPayload(data, mySeq) : false;
   } catch (e) {
     return mySeq === robotsLoadSeq ? handleRobotsLoadErr(e) : false;
   } finally {
@@ -4049,6 +4054,7 @@ async function finishSwitchRobotOk(res, robotId) {
   const hasRobots = Array.isArray(res?.robots);
   if (hasRobots) { robotsData = res; robotsLoaded = true; }
   robotsLoadSeq++;
+  robotsCommittedSeq = robotsLoadSeq;
   robotsLoadPromise = hasRobots ? Promise.resolve(true) : null;
   activeRobotsLoadSeq = 0;
   lastTuningOpenFailEp = 0;
@@ -4108,7 +4114,8 @@ async function switchRobot(robotId) {
   }
 }
 function hasNewerRobotsLoad(startSeq) {
-  return activeRobotsLoadSeq > 0 && activeRobotsLoadSeq > startSeq;
+  if (startSeq < 0) return activeRobotsLoadSeq > 0;
+  return activeRobotsLoadSeq > startSeq || robotsCommittedSeq > startSeq;
 }
 function deferCommitToNewerLoad(startSeq) {
   if (!hasNewerRobotsLoad(startSeq)) return false;
@@ -4121,8 +4128,9 @@ function commitRobotsData(res, checkActive, startSeq = -1) {
     void loadRobots();
     return false;
   }
-  if (deferCommitToNewerLoad(startSeq)) return true;
+  if (deferCommitToNewerLoad(startSeq)) return false;
   robotsLoadSeq++;
+  robotsCommittedSeq = robotsLoadSeq;
   activeRobotsLoadSeq = 0;
   robotsLoadPromise = Promise.resolve(true);
   robotsData = res;
@@ -4133,7 +4141,7 @@ function commitRobotsData(res, checkActive, startSeq = -1) {
 }
 function applyDefaultFloorRes(res, startSeq = -1) {
   if (!res || res.success === false) { renderRobotControls(); return; }
-  if (commitRobotsData(res, true, startSeq)) showToast('Updated default map.');
+  showToast(commitRobotsData(res, true, startSeq) ? 'Updated default map.' : 'Default map saved; refreshing robot list...');
 }
 function finishDefaultFloorUpdate(mySeq, sel, hadFocus) {
   if (mySeq !== defaultFloorReqSeq) return;
@@ -4262,7 +4270,8 @@ function applyRobotSaveRes(res, editId, myEp, clearOverlays = true, startSeq = -
   const committed = commitRobotsData(res, true, startSeq);
   if (myEp === robotModalEpoch) closeRobotModal();
   if (committed) maybeRefreshActiveMeta(res, editId, clearOverlays);
-  showToast(editId ? 'Robot updated.' : 'Robot added.');
+  const base = editId ? 'Robot updated.' : 'Robot added.';
+  showToast(committed ? base : `${base} Refreshing robot list...`);
 }
 function effectiveNextBackend(existing, payload) {
   if (payload.robot_backend) return defaultRobotBackend(payload.robot_backend, payload.model || existing.model);
@@ -4308,12 +4317,16 @@ async function pickOtherRobotId(others) {
 function robotLabelById(others, target) {
   return others.find((r) => r.id === target)?.name || target;
 }
+function applyDeleteRobotRes(res, startSeq) {
+  if (!res || res.success === false) return;
+  const committed = commitRobotsData(res, false, startSeq);
+  showToast(committed ? 'Robot deleted.' : 'Robot deleted; refreshing robot list...');
+}
 async function confirmDeleteRobot(target, label) {
   if (!(await uiConfirm(`Delete robot "${label}"?`)) || deleteActionBlocked()) return;
   await runLockedDelete(async () => {
     const startSeq = robotsLoadSeq;
-    const res = await callApi(`api/robots/${encodeURIComponent(target)}`, null, 'DELETE');
-    if (res && res.success !== false) { commitRobotsData(res, false, startSeq); showToast('Robot deleted.'); }
+    applyDeleteRobotRes(await callApi(`api/robots/${encodeURIComponent(target)}`, null, 'DELETE'), startSeq);
   });
 }
 async function deleteOtherRobot() {
@@ -4416,6 +4429,10 @@ function setTuningModalTitle(active) {
 function isTuningLoadingModal() {
   return tuningModalOpen() && !tuningRobotId;
 }
+function tuningErrDetail(data) {
+  if (data?._err) return data._err;
+  return data?.success === false ? (data.message || data.error || '') : '';
+}
 function applyOpenedTuning(data, active) {
   const d = isValidTuningResp(data) ? data : null;
   applyTuningSchemaIfValid(d);
@@ -4423,7 +4440,7 @@ function applyOpenedTuning(data, active) {
   tuningLoaded = Boolean(d && Array.isArray(robotsData.tuning_schema) && robotsData.tuning_schema.length);
   setTuningModalTitle(active);
   renderTuningModal(d?.tuning || active.tuning || {}, tuningModelDefaults);
-  setModalStatus('tuning_status', tuningStatusText(tuningLoaded, data?._err), !tuningLoaded);
+  setModalStatus('tuning_status', tuningStatusText(tuningLoaded, tuningErrDetail(data)), !tuningLoaded);
   syncTuningButtons(tuningBusy);
   showDialogOnce('tuning_modal');
 }
@@ -4507,15 +4524,33 @@ async function syncClosedTuningToast(rid, okMsg) {
   const ok = await loadRobots();
   if (!tuningOpenJustFailed(ok)) showClosedResyncToast(rid, okMsg, true);
 }
+function showOutsideResyncResult(rid, closedToast, ok) {
+  if (!closedToast || tuningOpenJustFailed(ok)) return;
+  if (!tuningModalOpen() || (tuningRobotId || currentRobotObj()?.id) === rid) showClosedResyncToast(rid, closedToast, ok);
+}
 async function resyncOutsideActiveTuning(rid, closedToast) {
   const loadingModal = isTuningLoadingModal();
   const ok = loadingModal && robotsLoadPromise ? await waitLatestRobotsLoad() : await refreshRobotsForTuning();
-  if (loadingModal || tuningOpenJustFailed(ok)) return;
-  showClosedResyncToast(rid, closedToast, ok);
+  if (loadingModal) { showOutsideResyncResult(rid, closedToast, ok); return; }
+  if (!tuningOpenJustFailed(ok)) showClosedResyncToast(rid, closedToast, ok);
+}
+function ensureFailedTuningTitle(rid) {
+  const known = findRobotById(rid)?.name;
+  const el = document.getElementById('tuning_title');
+  if (known || !String(el?.textContent || '').startsWith('Tuning: ')) setTuningModalTitle({ id: rid, name: robotNameForId(rid) });
+}
+function ensureFailedTuningBody() {
+  const body = document.getElementById('tuning_body');
+  if (!body || body.children?.length || body.childNodes?.length) return;
+  const msg = document.createElement('p');
+  msg.className = 'sub';
+  msg.textContent = 'Unable to load tuning parameters. Close and reopen to retry.';
+  appendChildren(body, [msg]);
 }
 function disableFailedTuningResync(rid) {
   tuningLoaded = false;
-  setTuningModalTitle({ id: rid, name: robotNameForId(rid) });
+  ensureFailedTuningTitle(rid);
+  ensureFailedTuningBody();
   setModalStatus('tuning_status', tuningStatusText(false), true);
   syncTuningButtons(tuningBusy);
   showDialogOnce('tuning_modal');
@@ -5236,8 +5271,21 @@ function handleDrawKey(ev) {
   if (isInteractiveTarget(ev.target)) return;
   handleDrawMapKey(ev, minPts);
 }
+function closeFallbackModalOnEsc() {
+  const cal = document.getElementById('calib_modal');
+  if (calibModalVisible() && typeof cal?.showModal !== 'function') { closeCalib(); return true; }
+  const tun = document.getElementById('tuning_modal');
+  if (tuningModalOpen() && typeof tun?.showModal !== 'function') { closeTuningModal(); return true; }
+  const rob = document.getElementById('robot_modal');
+  if (rob?.open && typeof rob?.showModal !== 'function') { closeRobotModal(); return true; }
+  return false;
+}
+function anyModalVisible() {
+  return Boolean(calibModalVisible() || document.getElementById('ui_dialog')?.open || document.getElementById('tuning_modal')?.open || document.getElementById('robot_modal')?.open);
+}
 function handleKeydown(ev) {
-  if (calibModalVisible() || document.getElementById('ui_dialog')?.open || document.getElementById('tuning_modal')?.open || document.getElementById('robot_modal')?.open) return;
+  if (ev.key === 'Escape' && closeFallbackModalOnEsc()) return;
+  if (anyModalVisible()) return;
   if (ev.key === 'Escape') { handleEscapeKey(); return; }
   if (isDrawMode(mode)) handleDrawKey(ev);
 }

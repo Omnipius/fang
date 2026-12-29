@@ -470,12 +470,12 @@ def spin_alive(drv) -> bool:
 
 def clear_spin_ev(drv, ev) -> None:
     from driver.dock_controller_helpers import clear_named_ev
-    ev.clear(); clear_named_ev(drv, "stalled_ev"); clear_named_ev(drv, "snag_ev")
+    ev.clear(); [clear_named_ev(drv, n) for n in ("stalled_ev", "snag_ev", "bumper_ev")]
 
 
 def wait_spin_ev(drv, ev, timeout_s: float) -> bool:
     if hasattr(drv, "_wait_motion_ev"):
-        return drv._wait_motion_ev(ev, timeout_s) == "done" and spin_alive(drv)
+        return drv._wait_motion_ev(ev, timeout_s, stop_on_bumper=True) == "done" and spin_alive(drv)
     ok = ev.wait(timeout=timeout_s)
     if not ok:
         drv._send_line("#STOP_WHEELS")
@@ -486,7 +486,7 @@ def _one_spin_sweep(drv, ang: float) -> bool:
     if not spin_alive(drv):
         return False
     clear_spin_ev(drv, drv.rotate_done_ev)
-    drv._send_line(f"#ROTATE_REL {ang:.4f}")
+    if drv._send_line(f"#ROTATE_REL {ang:.4f}") is False: return False
     if not wait_spin_ev(drv, drv.rotate_done_ev, 5.0):
         return False
     drv._wait_fresh_scan(timeout=2.5)

@@ -411,13 +411,15 @@ class AutoCalibrator:
         validated = validate_calibrated_kinematics(cand, base)
         sync_round_radius(validated, base)
         validated["calibrated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        saved = save_kinematics(validated)
-        sync_saved_kinematics_to_profiles(saved)
+        from robot_profiles_helpers import restore_kin_files, snapshot_kin_files
+        snaps = snapshot_kin_files()
+        try:
+            saved = save_kinematics(validated); sync_saved_kinematics_to_profiles(saved)
+        except Exception:
+            restore_kin_files(snaps); raise
         driver.kinematics = saved
-        if getattr(driver, "motion_tracker", None) is not None:
-            driver.motion_tracker.wall_sensor_zero_mm = float(saved.get("wall_sensor_zero_mm", 0.0))
-        if hasattr(driver, "_send_geom_config"):
-            driver._send_geom_config()
+        if getattr(driver, "motion_tracker", None) is not None: driver.motion_tracker.wall_sensor_zero_mm = float(saved.get("wall_sensor_zero_mm", 0.0))
+        if hasattr(driver, "_send_geom_config"): driver._send_geom_config()
         with self._lock:
             self.result, self.odom_scale_check, self.error = saved, odom_chk, ""
         self._set_state("done", "Autonomous calibration saved & applied", active=False)

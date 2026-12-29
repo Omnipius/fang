@@ -155,10 +155,14 @@ def update_dock_odom_target(owner, m: dict, wrap_fn) -> None:
     owner._dock_target_odom_th = wrap_fn(float(getattr(owner, "odom_th", 0.0)) - yaw_err)
 
 
+def _undock_ready_err(owner) -> str:
+    return "" if (owner.engaged and owner.auto_mode and owner.sock) else "Engage robot first"
+
+
 def undock_abort_reason(owner) -> str:
     if getattr(getattr(owner, "backend", None), "uses_nav2_controller", False):
         return "Undock not supported on ros2_cmd_vel backend"
-    return "" if (owner.engaged and owner.auto_mode and owner.sock) else "Engage robot first"
+    return "Wheel extended (pickup/drop) active" if getattr(owner, "wheel_drops", False) else _undock_ready_err(owner)
 
 
 def dock_abort_if_unengaged(owner, res) -> bool:
@@ -231,6 +235,16 @@ def prepare_undock_wait(drv) -> None:
         ce.clear()
     drv.dock_result = None
     drv.move_done_ev.clear()
+
+
+def send_and_wait_undock_move(drv) -> str:
+    prepare_undock_wait(drv)
+    if drv._send_line("#MOVE 340 120") is False:
+        return "Undock aborted: robot disconnected"
+    if not drv.move_done_ev.wait(timeout=10.0):
+        drv._send_line("#STOP")
+        return "Undock move timed out"
+    return ""
 
 
 def _on_dock_pwr(drv) -> bool:

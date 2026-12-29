@@ -384,7 +384,7 @@ class BumperSensorsMixin:
 
     def _wait_escape_ev(self, ev, timeout_s: float) -> bool:
         if hasattr(self, "_wait_motion_ev"):
-            return self._wait_motion_ev(ev, timeout_s) not in ("cancelled", "fault") and self._escape_ready()
+            return self._wait_motion_ev(ev, timeout_s) not in ("cancelled", "fault", "snag") and self._escape_ready()
         ev.wait(timeout=timeout_s)
         return self._escape_ready()
 
@@ -396,6 +396,8 @@ class BumperSensorsMixin:
             return
         self.get_logger().info(msg)
         self.move_done_ev.clear()
+        self.stalled_ev.clear()
+        self.snag_ev.clear()
         self._send_line(cmd)
         if self._wait_escape_ev(self.move_done_ev, 4.0):
             self._wait_fresh_scan(timeout=2.0)
@@ -413,6 +415,8 @@ class BumperSensorsMixin:
         if not self._escape_ready():
             return
         self.move_done_ev.clear()
+        self.stalled_ev.clear()
+        self.snag_ev.clear()
         self._send_line(cmd)
         ok = self._wait_escape_ev(self.move_done_ev, timeout_s)
         self.last_bump_event_mask = 0

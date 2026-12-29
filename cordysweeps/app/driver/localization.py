@@ -30,7 +30,8 @@ class LocalizationMixin:
             self.get_logger().info("Skipping spin relocalize: boxed in around D-corners")
             self._clear_costmaps(); return False
         self.get_logger().info("D-corner tight before spin relocalize -> backing 90mm first")
-        clear_spin_ev(self, self.move_done_ev); self._send_line("#MOVE -90 70")
+        clear_spin_ev(self, self.move_done_ev)
+        if self._send_line("#MOVE -90 70") is False: return False
         if not wait_spin_ev(self, self.move_done_ev, 4.0): return False
         self._wait_fresh_scan(timeout=2.0)
         return spin_alive(self)

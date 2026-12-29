@@ -261,6 +261,32 @@ class RobotBackendAndEnvDefaultsTests(unittest.TestCase):
                 res = mh.MissionHelpersMixin._maybe_recharge(dummy, {}, 0.0, True, [], True, True)
                 self.assertEqual(res[0], "error")
                 self.assertIn("corrupt", res[1])
+                dummy._remap_low_batt_res = lambda *a: mh.MissionHelpersMixin._remap_low_batt_res(dummy, *a)
+                remap_res = mh.MissionHelpersMixin._maybe_recharge(dummy, {}, 0.0, True, [], True, True, remap_mode=True)
+                self.assertEqual(remap_res[0], "error")
+                self.assertIn("corrupt", remap_res[1])
+
+    def test_clear_ha_button_blocked_and_autocal_rollback(self):
+        import tempfile
+        from unittest.mock import MagicMock
+        from driver.auto_calibrator import AutoCalibrator
+        from web import nav2_manager as nm
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "robots.json"), "w", encoding="utf-8") as f:
+                f.write("{bad")
+            with patch.dict(os.environ, {"NEATO_DATA_DIR": tmp}, clear=False):
+                with patch("web.nav2_manager._ha_press_button") as mock_press:
+                    self.assertFalse(nm.Nav2Manager._clear_via_ha_button(SimpleNamespace(_robot_target_synced=False), None))
+                    mock_press.assert_not_called()
+            cal = AutoCalibrator()
+            with patch("driver.auto_calibrator.snapshot_kin_files", return_value=[("p", b"old")], create=True), \
+                 patch("driver.auto_calibrator.save_kinematics", return_value={"wheel_base_m": 0.25}), \
+                 patch("driver.auto_calibrator.sync_saved_kinematics_to_profiles", side_effect=RuntimeError("corrupt")), \
+                 patch("robot_profiles_helpers.restore_kin_files") as mock_restore, \
+                 patch("robot_profiles_helpers.snapshot_kin_files", return_value=[("p", b"old")]):
+                with self.assertRaises(RuntimeError):
+                    cal._apply_and_persist_cal(SimpleNamespace(), {}, {"wheel_base_m": 0.25}, {})
+                mock_restore.assert_called_once()
 
 
 if __name__ == "__main__":

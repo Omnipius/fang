@@ -155,8 +155,9 @@ class BumperTapActionsMixin:
     def _wait_raw_backup(self, back_m: float) -> bool:
         self.move_done_ev.clear()
         self.stalled_ev.clear()
+        self.snag_ev.clear()
         self._send_move_m(back_m, 0.06)
-        return self._wait_motion_ev(self.move_done_ev, 3.5) not in ("cancelled", "fault") and not self._recovery_aborted()
+        return self._wait_motion_ev(self.move_done_ev, 3.5) not in ("cancelled", "fault", "snag") and not self._recovery_aborted()
 
     def _back_and_rotate(self, back_m: float, do_backup: bool, dyaw: float, rot_timeout: float = 4.5):
         if self._recovery_aborted():
@@ -165,6 +166,7 @@ class BumperTapActionsMixin:
             return
         self.rotate_done_ev.clear()
         self.stalled_ev.clear()
+        self.snag_ev.clear()
         self._send_line(f"#ROTATE_REL {dyaw:.4f}")
         self._wait_motion_ev(self.rotate_done_ev, rot_timeout)
         self.bumper_ev.clear()
@@ -231,9 +233,10 @@ class BumperTapActionsMixin:
         if dist_m >= 0.010:
             self.move_done_ev.clear()
             self.stalled_ev.clear()
+            self.snag_ev.clear()
             self._send_move_m(-dist_m, 0.06)
             res = self._wait_motion_ev(self.move_done_ev, timeout_s)
-            return res not in ("cancelled", "fault") and not self._recovery_aborted()
+            return res not in ("cancelled", "fault", "snag") and not self._recovery_aborted()
         return True
 
     def _exec_turret_action(self, ctx: dict) -> tuple:
@@ -306,6 +309,7 @@ class BumperTapActionsMixin:
         turn_sign = hazard_turn_sign(self, self.last_ranges)
         self.rotate_done_ev.clear()
         self.stalled_ev.clear()
+        self.snag_ev.clear()
         self._send_line(f"#ROTATE_REL {math.radians(25.0 * turn_sign):.4f}")
         self._wait_motion_ev(self.rotate_done_ev, 4.5)
 
@@ -338,6 +342,7 @@ class BumperTapActionsMixin:
             return
         self.rotate_done_ev.clear()
         self.stalled_ev.clear()
+        self.snag_ev.clear()
         self._send_line(f"#ROTATE_REL {rotate_away_delta(bmask):.4f}")
         self._wait_motion_ev(self.rotate_done_ev, 4.5)
 

@@ -128,7 +128,7 @@ button.primary{background:#0369a1;border-color:#38bdf8;color:#f8fafc}
 button.ok{background:var(--ok);border-color:var(--ok-border);color:#f8fafc}
 button.warn{background:var(--warn);border-color:var(--warn-border);color:#fef3c7}
 button.danger{background:var(--danger);border-color:var(--danger-border);color:#fee2e2}
-button:disabled,button.active:disabled,button.primary:disabled,button.ok:disabled,button.warn:disabled,button.danger:disabled{background:var(--btn-disabled-bg);color:var(--btn-disabled-text);border-color:var(--btn-disabled-border);cursor:not-allowed}
+button:disabled,button.active:disabled,button.primary:disabled,button.ok:disabled,button.warn:disabled,button.danger:disabled,input:disabled,select:disabled{background:var(--btn-disabled-bg);color:var(--btn-disabled-text);border-color:var(--btn-disabled-border);cursor:not-allowed}
 button.busy:disabled{cursor:wait}
 button.sm{padding:4px 8px;font-size:11px}
 button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible,canvas:focus-visible,.item.selectable:focus-visible,.item.selectable>.row-lbl:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
@@ -243,11 +243,7 @@ input[type=text]{background:var(--panel-alt);border:1px solid var(--border);colo
 @media(max-width:760px){
   :root{--map-max-h:58vh}
   body{padding:8px}
-  select,input[type=text],input[type=number],textarea{min-height:44px;font-size:16px}
   .tuning-row input[type="number"],.tuning-row select{width:auto;min-width:116px}
-  .item>label,.item.selectable>.row-lbl{min-height:44px;display:flex;align-items:center}
-  .lchip.ltoggle{min-height:44px;display:inline-flex;align-items:center}
-  .adv-box>summary{min-height:44px;display:flex;align-items:center}
   .calib-grid,.calib-preset-bar,.form-grid{grid-template-columns:1fr}
   .menu-body{left:auto;right:0;max-width:calc(100vw - 24px)}
   .map-wrap{max-height:62vh}

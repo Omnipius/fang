@@ -394,17 +394,17 @@ class Nav2Manager(MappingManagerMixin):
         return bool(host and send_clear_err_via_tcp(host, port))
 
     def _clear_via_ha_button(self, sw) -> bool:
+        from web.standby_helpers import _store_corrupt_or_ros2
+        if _store_corrupt_or_ros2(self): return False
         btn = _ha_button_for("clear_errors") if sw is None else _ha_button_for("clear_errors", bridge_switch=sw)
         if not _ha_press_button(btn): return False
         _ha_press_button(_ha_button_for("update_status") if sw is None else _ha_button_for("update_status", bridge_switch=sw))
         return True
     def _clear_robot_side_error(self) -> tuple:
         if self._clear_via_tcp_bridge(): return True, "tcp_bridge"
-        from robot_profiles_helpers import active_target_override
-        sw = active_target_override(self)[2]
+        from robot_profiles_helpers import active_target_override; sw = active_target_override(self)[2]
         if self._clear_via_tcp_standby(sw): return True, "tcp_standby"
         return (True, "ha_button") if self._clear_via_ha_button(sw) else (False, "none")
-
     def clear_error(self) -> dict:
         self.diag.clear_error(); self.error_state = None
         if isinstance(self.latest_status, dict): self.latest_status["last_error"] = ""
