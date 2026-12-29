@@ -25,7 +25,7 @@ let tuningModalEpoch = 0, tuningBusy = false, robotModalEpoch = 0, defaultFloorR
 let autoCalActive = false, robotsLoadSeq = 0, tuningRobotId = '', tuningBusyEpoch = 0, tuningOpsInFlight = 0, tuningWriteSeq = 0, tuningCommitEpoch = 0, tuningGlobalResetEpoch = 0, tuningFetchSeq = 0, lastTuningCommit = null, tuningLoaded = false, robotActionsBusy = false, calibBlockedHintShown = false, deleteOpInFlight = false, robotModalWasD8 = false;
 const tuningResetEpoch = {};
 const ROBOT_BACKEND_OPTS = [{ id: 'esp32_bridge', label: 'ESP32 Bridge (TCP:9100)' }, { id: 'ros2_cmd_vel', label: 'ROS 2 /cmd_vel' }];
-let robotsLoaded = false, defaultFloorInFlight = false, calibPreserveStatus = false, robotsLoadErr = '', robotsRetryAfter = 0;
+let robotsLoaded = false, defaultFloorInFlight = false, calibPreserveStatus = false, robotsLoadErr = '', robotsRetryAfter = 0, robotsLoadPromise = null;
 let calibManualEditSeq = 0, calibModelEditSeq = 0, apiRetryInFlight = false;
 const MANUAL_KIN_LABELS = {
   wheel_base_m: 'Wheelbase (m)', chassis_radius_m: 'Radius (m)', d_front_x: 'Front Extent (m)',
@@ -3308,7 +3308,7 @@ function drawRobotHull(s) {
   traceRobotOutline(p, botPt, shape);
   ctx.fillStyle = '#f43f5e'; ctx.fill();
   ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5; ctx.stroke();
-  if (shape !== 'round') {
+  if (shape === 'd_shape') {
     tracePathPts(BOT_BRUSH_PTS, botPt, true);
     ctx.fillStyle = '#38bdf8'; ctx.fill();
   }
@@ -3990,14 +3990,18 @@ function handleRobotsLoadErr(e) {
   recordRobotsLoadErr(`Robot list error: ${e.message || e}`);
   return false;
 }
-async function loadRobots() {
-  const mySeq = ++robotsLoadSeq;
+async function runRobotsLoad(mySeq) {
   try {
     const data = await apiRequest('api/robots', null, 'GET');
     return mySeq === robotsLoadSeq ? applyRobotsPayload(data) : false;
   } catch (e) {
     return mySeq === robotsLoadSeq ? handleRobotsLoadErr(e) : false;
   }
+}
+function loadRobots() {
+  const p = runRobotsLoad(++robotsLoadSeq);
+  robotsLoadPromise = p;
+  return p;
 }
 function closeOpenRobotModals() {
   if (calibModalVisible()) closeCalib();
@@ -4023,9 +4027,11 @@ async function finishSwitchRobotOk(res, robotId) {
   const hasRobots = Array.isArray(res?.robots);
   if (hasRobots) { robotsData = res; robotsLoaded = true; }
   robotsLoadSeq++;
+  robotsLoadPromise = hasRobots ? Promise.resolve(true) : null;
   clearRobotsLoadErr();
   defaultFloorReqSeq++;
   defaultFloorInFlight = false;
+  tuningRobotId = '';
   closeOpenRobotModals();
   clearTuningCommitForRobot('');
   tuningModalEpoch++; calibModalEpoch++; robotModalEpoch++;
@@ -4416,9 +4422,20 @@ function applyFreshOpenedTuning(data, active, openWriteSeq) {
   applyOpenedTuning(merged, active);
   if (tuningLoaded) setModalStatus('tuning_status', lastTuningCommit.msg, false);
 }
+async function waitLatestRobotsLoad() {
+  let p = robotsLoadPromise;
+  while (p) {
+    const ok = await p;
+    if (p === robotsLoadPromise) return ok;
+    p = robotsLoadPromise;
+  }
+  return false;
+}
 async function refreshRobotsForTuning() {
-  if (await loadRobots()) return true;
-  return !robotsLoadErr && await loadRobots();
+  const p = loadRobots();
+  const ok = await p;
+  if (ok || p === robotsLoadPromise) return ok;
+  return waitLatestRobotsLoad();
 }
 function isStaleTuningResync(myEp, myFetch, rid) {
   return myEp !== tuningModalEpoch || myFetch !== tuningFetchSeq || tuningRobotId !== rid;
@@ -4455,17 +4472,25 @@ async function fetchAndApplyTuning(active, myEp, allowRetry = true) {
   }
   applyFreshOpenedTuning(data, active, openWriteSeq);
 }
-async function resyncInvalidatedTuning(rid, closedToast = '') {
-  const myEp = tuningModalEpoch, myFetch = ++tuningFetchSeq;
+async function resyncInvalidatedTuning(rid, _myEp = tuningModalEpoch, closedToast = '') {
   clearPlanOverlaysForRobot(rid);
+  if (!tuningModalOpen() || tuningRobotId !== rid) {
+    const ok = await refreshRobotsForTuning();
+    showClosedResyncToast(closedToast, ok);
+    return;
+  }
+  const curEp = tuningModalEpoch, myFetch = ++tuningFetchSeq;
   const ok = await refreshRobotsForTuning();
-  if (!tuningModalOpen()) { showClosedResyncToast(closedToast, ok); return; }
-  if (isStaleTuningResync(myEp, myFetch, rid)) return;
-  await finishResyncTarget(ok, rid, myEp);
+  if (!tuningModalOpen() || isStaleTuningResync(curEp, myFetch, rid)) {
+    showClosedResyncToast(closedToast, ok);
+    return;
+  }
+  await finishResyncTarget(ok, rid, curEp);
 }
 async function openTuningModal() {
   closeMenus();
   const myEp = ++tuningModalEpoch;
+  tuningRobotId = '';
   tuningBusy = tuningOpsInFlight > 0;
   tuningLoaded = false;
   const body = document.getElementById('tuning_body');
@@ -4484,6 +4509,7 @@ async function openTuningModal() {
 function closeTuningModal() {
   tuningModalEpoch++;
   tuningFetchSeq++;
+  tuningRobotId = '';
   tuningBusy = tuningOpsInFlight > 0;
   syncTuningButtons(tuningBusy);
   const dlg = document.getElementById('tuning_modal');
@@ -4559,7 +4585,7 @@ function needsTuningResync(rid, startCommitEpoch, res) {
 async function finishTuningFullRes(res, myEp, okMsg, failMsg, rid, startCommitEpoch = tuningCommitEpoch) {
   const fresh = isTuningFresh(myEp);
   if (!res || res.success === false) { reportTuningFail(res, fresh, failMsg); return; }
-  if (needsTuningResync(rid, startCommitEpoch, res)) { await resyncInvalidatedTuning(rid, okMsg); return; }
+  if (needsTuningResync(rid, startCommitEpoch, res)) { await resyncInvalidatedTuning(rid, myEp, okMsg); return; }
   recordTuningCommit(rid, res.tuning, okMsg);
   clearPlanOverlaysForRobot(rid);
   if (fresh) {
@@ -4585,7 +4611,7 @@ async function saveTuningModal() {
 function applySingleTuningReset(key, tuning) {
   const spec = (robotsData.tuning_schema || []).find((s) => s.key === key);
   if (spec) updateSingleTuningInput(spec, tuning?.[key]);
-  else renderTuningModal(tuning, tuningModelDefaults);
+  else { renderTuningModal(tuning, tuningModelDefaults); syncTuningButtons(tuningBusy); }
   setModalStatus('tuning_status', `Restored default for ${spec?.label || key}.`);
 }
 async function finishSingleTuningRes(res, myEp, key, rid, startCommitEpoch = tuningCommitEpoch) {
@@ -4593,7 +4619,7 @@ async function finishSingleTuningRes(res, myEp, key, rid, startCommitEpoch = tun
   if (!res || res.success === false) { reportTuningFail(res, fresh, 'Failed to reset value.'); return; }
   const spec = (robotsData.tuning_schema || []).find((s) => s.key === key);
   const okMsg = `Restored default for ${spec?.label || key}.`;
-  if (needsTuningResync(rid, startCommitEpoch, res)) { await resyncInvalidatedTuning(rid, okMsg); return; }
+  if (needsTuningResync(rid, startCommitEpoch, res)) { await resyncInvalidatedTuning(rid, myEp, okMsg); return; }
   recordTuningCommit(rid, res.tuning, okMsg);
   clearPlanOverlaysForRobot(rid);
   if (fresh) applySingleTuningReset(key, res.tuning);
@@ -4953,6 +4979,7 @@ function onTuningModalClose() {
   if (tuningModalOpen()) return;
   tuningModalEpoch++;
   tuningFetchSeq++;
+  tuningRobotId = '';
   tuningBusy = tuningOpsInFlight > 0;
   syncTuningButtons(tuningBusy);
 }

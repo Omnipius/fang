@@ -468,7 +468,7 @@ def reset_active_robot_kinematics_to_model(data_dir: str = None) -> tuple[str, d
         mid = _normalize_model_id(_active_robot_entry(data).get("model", "neato_d3_d7"))
         kin = dict(get_model_preset(mid)["kinematics"])
         kin["calibrated_at"] = _utc_now()
-        saved = _save_and_sync_locked(p, data, kin, model=mid, data_dir=data_dir)
+        saved = _save_and_sync_locked(p, data, kin, data_dir=data_dir)
         return mid, saved
 
 

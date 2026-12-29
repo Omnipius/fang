@@ -20,7 +20,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
     if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) stop_wheels_only(uart);
     return;
   }
-  if (analog_refresh_pending && cap_analog && ctrl_mode != MODE_DOCK_BACK) {
+  if (analog_refresh_pending && cap_analog) {
     if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) stop_wheels_only(uart);
     return;
   }

@@ -157,16 +157,20 @@ def sync_backend_on_model_change(r: dict, prev_model: str, new_model: str, paylo
         r["robot_backend"] = "esp32_bridge"
 
 
+def _read_active_backend_from_store(data_dir: str, environ) -> str:
+    try:
+        from robot_profiles import get_active_robot
+        r = get_active_robot(data_dir, environ=environ)
+        return normalize_robot_backend(r.get("robot_backend"), r.get("model", ""), environ=environ)
+    except Exception:
+        return "ros2_cmd_vel"
+
+
 def active_robot_backend(data_dir: str = None, environ=None) -> str:
     """Return the effective transport backend for the active robot profile or env fallback."""
     from robot_profiles_helpers import has_robots_file
     if has_robots_file(data_dir):
-        try:
-            from robot_profiles import get_active_robot
-            r = get_active_robot(data_dir, environ=environ)
-            return normalize_robot_backend(r.get("robot_backend"), r.get("model", ""), environ=environ)
-        except Exception:
-            pass
+        return _read_active_backend_from_store(data_dir, environ)
     return normalize_robot_backend(None, "", environ=environ)
 
 

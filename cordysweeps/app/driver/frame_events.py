@@ -294,11 +294,21 @@ class FrameEventsMixin:
             return self._INTERLOCK_ATTRS.get(ev.split(None, 1)[1].strip().lower())
         return None
 
+    def _wake_motion_interlock(self):
+        for attr in ("goal_cancel_ev", "move_done_ev", "rotate_done_ev", "dock_ev"):
+            ev_obj = getattr(self, attr, None)
+            if ev_obj is not None:
+                ev_obj.set()
+        notify = getattr(self, "_notify_motion", None)
+        if callable(notify):
+            notify()
+
     def _handle_motor_cutoff_ev(self, ev: str) -> bool:
         if ev == "MOTOR_INTERLOCK wheels":
             self._rear_clear_until_ts = 0.0
             self.last_error = f"Motor cutoff ({ev})"
-            self.get_logger().warning(f"[MOTOR_CUTOFF] {ev} -> cleared rear clear window")
+            self._wake_motion_interlock()
+            self.get_logger().warning(f"[MOTOR_CUTOFF] {ev} -> cleared rear clear window and woke motion waiters")
             return True
         attr = self._motor_cutoff_attr(ev)
         if not attr:

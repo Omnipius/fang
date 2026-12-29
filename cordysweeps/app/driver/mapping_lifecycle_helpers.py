@@ -142,6 +142,8 @@ def stop_active_background_tasks(drv) -> None:
 
 
 def auto_cal_start_conflict(ctrl) -> str:
+    if getattr(getattr(ctrl, "backend", None), "uses_nav2_controller", False):
+        return "Auto-calibration is not supported on ros2_cmd_vel backend"
     exp = getattr(ctrl, "_frontier_explorer", None)
     if exp is not None and getattr(exp, "active", False):
         return "Stop frontier exploration before calibrating"

@@ -292,11 +292,24 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         from web import mission_helpers_ops as mho
         with patch.dict(os.environ, {"NEATO_ROBOT_BACKEND": "ros2_cmd_vel"}, clear=False):
             self.assertFalse(mho._should_poll_tcp(SimpleNamespace(mgr=sm_r2), os))
-        # MOTOR_INTERLOCK wheels clears host rear-clear window
+        # MOTOR_INTERLOCK wheels clears host rear-clear window and wakes motion waiters
         from driver.frame_events import FrameEventsMixin
-        fe = SimpleNamespace(_rear_clear_until_ts=99.0, last_error="", get_logger=lambda: MagicMock(), _motor_cutoff_attr=lambda ev: FrameEventsMixin._motor_cutoff_attr(fe, ev))
+        fe = SimpleNamespace(
+            _rear_clear_until_ts=99.0,
+            last_error="",
+            goal_cancel_ev=threading.Event(),
+            move_done_ev=threading.Event(),
+            rotate_done_ev=threading.Event(),
+            dock_ev=threading.Event(),
+            _notify_motion=MagicMock(),
+            get_logger=lambda: MagicMock(),
+            _motor_cutoff_attr=lambda ev: FrameEventsMixin._motor_cutoff_attr(fe, ev),
+            _wake_motion_interlock=lambda: FrameEventsMixin._wake_motion_interlock(fe),
+        )
         self.assertTrue(FrameEventsMixin._handle_motor_cutoff_ev(fe, "MOTOR_INTERLOCK wheels"))
         self.assertEqual(fe._rear_clear_until_ts, 0.0)
+        self.assertTrue(fe.goal_cancel_ev.is_set() and fe.move_done_ev.is_set() and fe.rotate_done_ev.is_set() and fe.dock_ev.is_set())
+        fe._notify_motion.assert_called_once()
         with open(os.path.join(os.path.dirname(__file__), "..", "run.sh"), encoding="utf-8") as rf_h:
             self.assertIn("tr '[:upper:]' '[:lower:]'", rf_h.read())
         # Strict wheel-drop validation requires BOTH left and right keys with strict '0'/'1'
@@ -416,9 +429,15 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         self.assertIn("analog_refresh_until_ms", fw20)
         self.assertIn("analog_refresh_until_ms", fw50)
         self.assertIn("(!analog_refresh_pending || fast_cycles_since_analog >= 1)", fw50)
+        self.assertIn("inline bool reject_if_analog_refresh_pending()", fw10)
+        self.assertGreaterEqual(fw40.count("reject_if_analog_refresh_pending()"), 6)
+        self.assertIn("if (((final_on_mask & RAW_CLEAN_SIDE) != 0) && !cap_side_brush)", fw40)
+        self.assertIn("bool emitted_wheels = drop_queued_wheel_activates();", fw10)
+        self.assertIn("if (wheels_moving) pending_stop_wheels = true;", fw10)
+        self.assertIn("clear_wheels_after_stop();\n    if (!emitted_wheels) emit_frame(\"#E MOTOR_INTERLOCK wheels\\x1A\");", fw10)
         self.assertIn('payload.find("DropSensorRight") != std::string::npos', fw20)
         self.assertIn('payload.find("RightDropInMM") != std::string::npos', fw20)
-        self.assertIn("analog_refresh_pending && cap_analog && ctrl_mode != MODE_DOCK_BACK", open_text := __import__("pathlib").Path(fw_p, "35_motion_control.h").read_text(encoding="utf-8"))
+        self.assertIn("if (analog_refresh_pending && cap_analog) {", open_text := __import__("pathlib").Path(fw_p, "35_motion_control.h").read_text(encoding="utf-8"))
         self.assertEqual(fw40.count("analog_refresh_pending = false;"), 2)
         self.assertEqual(fw40.count("analog_refresh_until_ms = 0;"), 2)
         self.assertIn("note_standalone_injected_stop(1);", fw10)

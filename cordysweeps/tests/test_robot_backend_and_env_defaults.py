@@ -138,6 +138,17 @@ class RobotBackendAndEnvDefaultsTests(unittest.TestCase):
                 aid = rp.get_active_robot(data_dir=tmp)["id"]
                 self.assertEqual(rp.update_robot(aid, {"model": "neato_d3_d7"}, data_dir=tmp)["robot_backend"], "esp32_bridge")
                 self.assertEqual(rp.update_robot(aid, {"model": "generic_round", "robot_backend": "ros2_cmd_vel"}, data_dir=tmp)["robot_backend"], "ros2_cmd_vel")
+            # Calibration reset preserves explicit esp32_bridge override on neato_d8_d10
+            rp.update_robot(aid, {"model": "neato_d8_d10", "robot_backend": "esp32_bridge"}, data_dir=tmp)
+            rp.reset_active_robot_kinematics_to_model(data_dir=tmp)
+            self.assertEqual(rp.get_active_robot(data_dir=tmp)["robot_backend"], "esp32_bridge")
+            # Driver-side auto-calibration rejects ros2_cmd_vel backend directly
+            from driver.mapping_controller import MappingControllerMixin
+            from driver.mapping_lifecycle_helpers import auto_cal_start_conflict
+            ros2_ctrl = SimpleNamespace(backend=SimpleNamespace(uses_nav2_controller=True), _frontier_explorer=None, busy_maneuver=None)
+            self.assertIn("ros2_cmd_vel", auto_cal_start_conflict(ros2_ctrl))
+            self.assertFalse(MappingControllerMixin.start_auto_calibration(ros2_ctrl)["success"])
+            self.assertIn("ros2_cmd_vel", MappingControllerMixin.start_auto_calibration(ros2_ctrl)["message"])
             rpath = os.path.join(tmp, "robots.json")
             with open(rpath, "r", encoding="utf-8") as f:
                 raw = json.load(f)
@@ -146,6 +157,11 @@ class RobotBackendAndEnvDefaultsTests(unittest.TestCase):
                 json.dump(raw, f)
             with patch.dict(os.environ, {"NEATO_ROBOT_BACKEND": "esp32_bridge"}, clear=False):
                 self.assertEqual(rte.active_robot_backend(data_dir=tmp, environ={"NEATO_ROBOT_BACKEND": "ros2_cmd_vel"}), "ros2_cmd_vel")
+            # Corrupt robots.json fails closed to ros2_cmd_vel even when env is esp32_bridge
+            with open(rpath, "w", encoding="utf-8") as f:
+                f.write("{not-valid-json")
+            with patch.dict(os.environ, {"NEATO_ROBOT_BACKEND": "esp32_bridge"}, clear=False):
+                self.assertEqual(rte.active_robot_backend(data_dir=tmp), "ros2_cmd_vel")
         mgr = SimpleNamespace(_robot_target_synced=True, robot_host="h", robot_port=9100, bridge_switch_entity="", robot_backend="esp32_bridge", _standby_gen=0, last_known_fuel_pct=88.0, last_known_raw_fuel_pct=90.0, last_known_ext_pwr=1, last_known_charging=1, _ha_standby_ts=1.0, _tcp_standby_ts=1.0, _dock_snap_ext_pwr=1, standby_fuel_live=True, robot_name="Bot", suction_preset="normal")
         rr._sync_active_mgr_fields(mgr, None, {"name": "Bot", "host": "h", "port": 9100, "bridge_switch_entity": "", "model": "neato_d8_d10", "robot_backend": "ros2_cmd_vel", "tuning": {}})
         self.assertEqual((mgr.robot_backend, mgr.last_known_fuel_pct, mgr.standby_fuel_live), ("ros2_cmd_vel", None, False))

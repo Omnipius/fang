@@ -293,6 +293,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (starts_with(line, "#PATH ")) {
     if (reject_if_cliff_hold()) return;
+    if (reject_if_analog_refresh_pending()) return;
     const char *p = line.c_str() + 6;
     char *endptr = nullptr;
     int hy = (int) strtol(p, &endptr, 10);
@@ -354,6 +355,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     float v = 0.0f, w = 0.0f;
     if (sscanf(line.c_str() + 5, "%f %f", &v, &w) == 2 &&
         std::isfinite(v) && std::isfinite(w)) {
+      if ((fabsf(v) > 0.005f || fabsf(w) > 0.02f) && reject_if_analog_refresh_pending()) return;
       if (v >= 0.0f) last_reverse_ms = 0;
       vel_target_v = v;
       vel_target_w = w;
@@ -373,6 +375,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (starts_with(line, "#MOVE ")) {
     if (reject_if_cliff_hold()) return;
+    if (reject_if_analog_refresh_pending()) return;
     float dist_mm = 0.0f, spd_mms = 140.0f;
     int touch = 0;
     if (sscanf(line.c_str() + 6, "%f %f %d", &dist_mm, &spd_mms, &touch) >= 1 &&
@@ -402,6 +405,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (starts_with(line, "#ROTATE_REL ")) {
     if (reject_if_cliff_hold()) return;
+    if (reject_if_analog_refresh_pending()) return;
     float dyaw = 0.0f;
     if (sscanf(line.c_str() + 12, "%f", &dyaw) == 1 && std::isfinite(dyaw)) {
       uint32_t now = esphome::millis();
@@ -428,6 +432,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (starts_with(line, "#ROTATE ")) {
     if (reject_if_cliff_hold()) return;
+    if (reject_if_analog_refresh_pending()) return;
     float yaw = 0.0f;
     if (sscanf(line.c_str() + 8, "%f", &yaw) == 1 && std::isfinite(yaw)) {
       uint32_t now = esphome::millis();
@@ -454,6 +459,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (starts_with(line, "#DOCK_BACK ")) {
     if (reject_if_cliff_hold()) return;
+    if (reject_if_analog_refresh_pending()) return;
     float max_mm = 650.0f, spd_mms = 25.0f, wig_mm = -1.0f;
     int parsed = sscanf(line.c_str() + 11, "%f %f %f", &max_mm, &spd_mms, &wig_mm);
     if (parsed >= 1 && std::isfinite(max_mm) && std::isfinite(spd_mms) && std::isfinite(wig_mm)) {
@@ -773,7 +779,8 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       }
       return;
     }
-    if (managed_mode && ((final_on_mask & RAW_CLEAN_SIDE) != 0) && !cap_side_brush) {
+    if (((final_on_mask & RAW_CLEAN_SIDE) != 0) && !cap_side_brush) {
+      if (!managed_mode) flush_standalone_rejected_stops(uart, final_off_mask, has_wheel_ctrl && !wheel_nz && !wheel_act && !cliff_retr);
       if (managed_wheel_stop && !cliff_retr) {
         rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear();
         clear_aux_wheel_cmds();

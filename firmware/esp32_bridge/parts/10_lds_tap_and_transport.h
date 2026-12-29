@@ -824,7 +824,15 @@ inline void clear_aux_wheel_cmds() {
   }
 }
 
-inline void drop_queued_wheel_activates() {
+inline bool reject_if_analog_refresh_pending() {
+  if (analog_refresh_pending && cap_analog) {
+    emit_frame("#E MOTOR_INTERLOCK wheels\x1A");
+    return true;
+  }
+  return false;
+}
+
+inline bool drop_queued_wheel_activates() {
   std::string kept[AUX_CAP];
   std::string dropped[AUX_CAP];
   int n = 0, dn = 0;
@@ -839,17 +847,21 @@ inline void drop_queued_wheel_activates() {
   aux_tail = n;
   for (int i = 0; i < n; ++i) aux_queue[i] = kept[i];
   for (int i = 0; i < dn; ++i) clear_interlocked_cmd_state(dropped[i]);
+  return dn > 0;
 }
 
 inline void fail_closed_analog_refresh() {
   analog_refresh_pending = false;
   analog_refresh_until_ms = 0;
-  drop_queued_wheel_activates();
-  if (ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK) {
+  bool emitted_wheels = drop_queued_wheel_activates();
+  bool had_motion = (ctrl_mode != MODE_IDLE) || wheels_moving;
+  if (had_motion) {
+    if (wheels_moving) pending_stop_wheels = true;
     ctrl_mode = MODE_IDLE;
     v_cmd = 0.0f;
     w_cmd = 0.0f;
-    emit_frame("#E MOTOR_INTERLOCK wheels\x1A");
+    clear_wheels_after_stop();
+    if (!emitted_wheels) emit_frame("#E MOTOR_INTERLOCK wheels\x1A");
   }
 }
 
