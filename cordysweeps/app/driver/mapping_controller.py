@@ -23,6 +23,7 @@ from driver.mapping_lifecycle_helpers import (
     has_bumper_overhang, map_yaml_text, maybe_clear_fresh_map_artifacts,
     mirror_checkpoint_ha,
     open_and_ping_mapping,
+    start_manual_mapping_impl,
     posegraph_ok,
     reset_mapping_caches,
     safe_destroy_client,
@@ -90,18 +91,7 @@ class MappingControllerMixin:
         self.dock_calib_ranges = None
 
     def _start_manual_mapping(self) -> dict:
-        self._handshake_cmd("TestMode On", wait_s=3.0)
-        self._handshake_cmd("SetLDSRotation On", wait_s=2.5)
-        self._handshake_cmd("SetMotor LWheelEnable RWheelEnable", wait_s=2.5)
-        time.sleep(2.5)
-        self._send_geom_config()
-        ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
-        if "AUTO_ON" not in ack:
-            raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
-        self.auto_mode = True
-        self.engaged = True
-        capture_dock_calib_if_live(self)
-        return {"success": True, "mode": "manual", "slam_active": self.is_slam_active(), "message": "Manual mapping started (robot engaged)"}
+        return start_manual_mapping_impl(self)
 
     def _finish_passive_handshake(self) -> bool:
         pong = self._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")

@@ -488,6 +488,8 @@ class BumperRecoveryMixin:
             return self._abort_bumper_tap()
         self._wait_fresh_scan(timeout=2.5)
         ctx = self._build_bumper_ctx(x, y, yaw, ls_xy, allow_goal_nudge, consec_collisions, is_snag, has_yaw, loc_fixed_on_tap=self._reloc_or_wall_nudge_on_tap())
+        if abort_check():
+            return self._abort_bumper_tap()
         dyaw, into_wall = self._compute_grazing_trim(ctx)
         if abs(dyaw) > 1e-9: return self._exec_grazing_nudge(ctx, dyaw, into_wall, abort_check)
         if self._bumper_wall_stop_reached(ctx):

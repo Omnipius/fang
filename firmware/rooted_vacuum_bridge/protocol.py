@@ -98,7 +98,7 @@ class BridgeProtocolSession:
             "#ROAM_CHECK": lambda: ["#ACK ROAM_CHECK"],
             "#CAPS": lambda: [format_caps_frame(self.adapter.capabilities())],
             "GetCharger": lambda: [format_charger_reply(self.adapter.read_battery())],
-            "GetDigitalSensors": lambda: [format_digital_sensors_reply(self.adapter.read_sensors())],
+            "GetDigitalSensors": lambda: [format_digital_sensors_reply(self._sensors_with_holds())],
             "TestMode On": self._cmd_test_on,
             "TestMode Off": self._cmd_test_off,
             "SetLDSRotation On": self._cmd_lds_on,
@@ -481,9 +481,15 @@ class BridgeProtocolSession:
             step_fn(dt_s)
         return events if (events or self._motion is None) else self._dispatch_active_motion(self.adapter.read_odometry())
 
+    def _sensors_with_holds(self) -> dict:
+        sensors = dict(self.adapter.read_sensors())
+        if self._wheel_drop_hold:
+            sensors["wheel_drops"] = True
+        return sensors
+
     def build_telem_frame(self) -> str:
         ts_ms = int(time.monotonic() * 1000) & 0xFFFFFFFF
-        return format_telem_frame(self.adapter.read_odometry(), self.adapter.read_sensors(), self.adapter.read_battery(), self.mode, self.wp_idx, ts_ms=ts_ms)
+        return format_telem_frame(self.adapter.read_odometry(), self._sensors_with_holds(), self.adapter.read_battery(), self.mode, self.wp_idx, ts_ms=ts_ms)
 
     def build_scan_frame(self) -> str:
         self._scan_seq += 1

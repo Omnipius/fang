@@ -5323,6 +5323,53 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.equal(inertTarget.inert, false);
   assert.equal(inertAttrs.has('inert'), false);
   assert.equal(inertAttrs.has('aria-hidden'), false);
+  // Shift+Tab from dlg itself wraps to last focusable; overflowing pre.mono-box is included, non-overflowing excluded
+  let dlgWrapToLast = false;
+  tClose.focus = () => { dlgWrapToLast = true; };
+  apCtx.sandbox.document.activeElement = dlg;
+  apCtx.sandbox.trapFallbackModalTab({ key: 'Tab', shiftKey: true, preventDefault: () => {} }, dlg);
+  assert.equal(dlgWrapToLast, true);
+  const preOv = { tagName: 'PRE', isConnected: true, hidden: false, disabled: false, style: {}, scrollWidth: 400, clientWidth: 100 };
+  const preFit = { tagName: 'PRE', isConnected: true, hidden: false, disabled: false, style: {}, scrollWidth: 80, clientWidth: 100 };
+  dlg.querySelectorAll = () => [ccBtn, preOv, preFit, lastBtn];
+  const preEls = apCtx.sandbox.fallbackFocusableEls(dlg);
+  assert.equal(preEls.includes(preOv), true);
+  assert.equal(preEls.includes(preFit), false);
+  // isInsideVisibleToast requires #toast_box parentElement === document.body (matches fallbackToastCloseBtn)
+  tb.parentElement = dlg;
+  assert.equal(apCtx.sandbox.isInsideVisibleToast(tClose), false);
+  tb.parentElement = apCtx.sandbox.document.body;
+  // Fallback tuning_modal & robot_modal set data-fallback-open, role, aria-modal, and keep inert until last closes
+  const rDlg = apCtx.getEl('robot_modal');
+  const tDlg = apCtx.getEl('tuning_modal');
+  const rAttrs = new Map(), tAttrs = new Map();
+  rDlg.showModal = undefined; rDlg.close = undefined; rDlg.open = false;
+  rDlg.setAttribute = (k, v) => rAttrs.set(k, v); rDlg.getAttribute = (k) => rAttrs.get(k); rDlg.removeAttribute = (k) => rAttrs.delete(k);
+  tDlg.showModal = undefined; tDlg.close = undefined; tDlg.open = false;
+  tDlg.setAttribute = (k, v) => tAttrs.set(k, v); tDlg.getAttribute = (k) => tAttrs.get(k); tDlg.removeAttribute = (k) => tAttrs.delete(k);
+  apCtx.sandbox.openRobotModal(false);
+  assert.equal(rAttrs.get('data-fallback-open'), '1');
+  assert.equal(rAttrs.get('role'), 'dialog');
+  assert.equal(rAttrs.get('aria-modal'), 'true');
+  apCtx.sandbox.showDialogOnce('tuning_modal');
+  assert.equal(tAttrs.get('data-fallback-open'), '1');
+  assert.equal(apCtx.sandbox.topFallbackModalEl(), tDlg);
+  apCtx.sandbox.closeTuningModal();
+  assert.equal(tAttrs.has('data-fallback-open'), false);
+  assert.equal(apCtx.sandbox.topFallbackModalEl(), rDlg);
+  apCtx.sandbox.closeRobotModal();
+  assert.equal(rAttrs.has('data-fallback-open'), false);
+  // showUiDialog mode:'select' uses fallback #ui_dialog picker when showModal is absent; missing element refuses >1 options
+  const uDlg = apCtx.getEl('ui_dialog');
+  const uAttrs = new Map();
+  uDlg.showModal = undefined; uDlg.close = undefined; uDlg.open = false;
+  uDlg.setAttribute = (k, v) => uAttrs.set(k, v); uDlg.getAttribute = (k) => uAttrs.get(k); uDlg.removeAttribute = (k) => uAttrs.delete(k);
+  const selP = apCtx.sandbox.showUiDialog('Pick', 'Choose one', { mode: 'select', options: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }] });
+  assert.equal(uAttrs.get('data-fallback-open'), '1');
+  apCtx.getEl('ui_dlg_select').value = 'b';
+  apCtx.getEl('ui_dlg_ok').onclick({ preventDefault: () => {} });
+  assert.equal(await selP, 'b');
+  assert.equal(await apCtx.sandbox.fallbackSelectDialog('Pick', { options: [{ id: 'a' }, { id: 'b' }] }), null);
   // setFallbackModalInert includes #api_banner and #err_banner
   const inertSeen = [];
   const origQsa = apCtx.sandbox.document.querySelectorAll;

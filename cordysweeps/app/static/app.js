@@ -107,7 +107,7 @@ function clearToastTimer() {
   toastTimer = null;
 }
 function isDialogElOpen(id, el) {
-  return id === 'calib_modal' ? calibModalVisible() : Boolean(el?.open);
+  return id === 'calib_modal' ? calibModalVisible() : Boolean(el?.open || isFallbackDlgOpen(el));
 }
 function openDialogModalEl() {
   for (const id of ['ui_dialog', 'tuning_modal', 'robot_modal', 'calib_modal']) {
@@ -1108,10 +1108,15 @@ function dialogSubmitValue(modeName, inp, sel) {
   if (modeName === 'select') return sel ? sel.value : null;
   return true;
 }
+function fallbackSelectDialog(_msg, opts) {
+  const options = opts.options || [];
+  if (options.length > 1) { showToast('Selection dialog unavailable.'); return Promise.resolve(null); }
+  return Promise.resolve(options[0]?.id || null);
+}
 const FALLBACK_DIALOG_HANDLERS = {
   room_edit: fallbackRoomEditDialog,
   prompt: (msg, opts) => Promise.resolve(prompt(msg, opts.value || '')),
-  select: (_msg, opts) => Promise.resolve(opts.options?.[0]?.id || null),
+  select: fallbackSelectDialog,
   confirm: (msg) => Promise.resolve(confirm(msg)),
 };
 function resolveFallbackDialog(msg, opts) {
@@ -1132,13 +1137,25 @@ function clearModalColorHandlers() {
   const swWrap = document.getElementById('ui_dlg_swatches');
   if (swWrap) swWrap.onkeydown = null;
 }
+function openUiDialogEl(dlg, focusEl) {
+  if (typeof dlg.showModal === 'function') { dlg.showModal(); return; }
+  openFallbackDialog(dlg, focusEl, true);
+}
+function closeUiDialogEl(dlg) {
+  if (typeof dlg.close === 'function' && !isFallbackDlgOpen(dlg)) { dlg.close(); return; }
+  closeFallbackDialog(dlg, true);
+}
+function uiDialogFocusTarget(inp, sel, okBtn) {
+  if (inp && !inp.hidden) return inp;
+  return (sel && !sel.hidden) ? sel : okBtn;
+}
 function bindModalHandlers(dlg, opts, inp, sel, okBtn, cancelBtn, form, resolve) {
   const cancelVal = dialogCancelValue(opts.mode);
   const done = (val) => {
     okBtn.onclick = null; cancelBtn.onclick = null; dlg.oncancel = null;
     if (form) form.onsubmit = null;
     clearModalColorHandlers();
-    dlg.close();
+    closeUiDialogEl(dlg);
     activeDialogPromise = null;
     resolve(val);
   };
@@ -1146,7 +1163,7 @@ function bindModalHandlers(dlg, opts, inp, sel, okBtn, cancelBtn, form, resolve)
   okBtn.onclick = submitFn;
   if (form) form.onsubmit = submitFn;
   cancelBtn.onclick = () => done(cancelVal);
-  dlg.oncancel = (ev) => { ev.preventDefault(); done(cancelVal); };
+  dlg.oncancel = (ev) => { ev?.preventDefault?.(); done(cancelVal); };
 }
 function runModalDialog(dlg, title, msg, opts) {
   return new Promise((resolve) => {
@@ -1157,16 +1174,19 @@ function runModalDialog(dlg, title, msg, opts) {
     const form = document.getElementById('ui_dlg_form');
     populateModalDialog(title, msg, opts, inp, sel, cancelBtn);
     bindModalHandlers(dlg, opts, inp, sel, okBtn, cancelBtn, form, resolve);
-    dlg.showModal();
+    const focusEl = uiDialogFocusTarget(inp, sel, okBtn);
+    openUiDialogEl(dlg, focusEl);
     restoreToastHost();
-    if (inp && !inp.hidden) inp.focus?.();
-    else if (sel && !sel.hidden) sel.focus?.();
+    if (typeof dlg.showModal === 'function' && (focusEl === inp || focusEl === sel)) focusEl?.focus?.();
   });
+}
+function useFallbackUiDialog(dlg, opts) {
+  return !dlg || (typeof dlg.showModal !== 'function' && opts.mode !== 'select');
 }
 function showUiDialog(title, msg, opts = {}) {
   const dlg = document.getElementById('ui_dialog');
-  if (!dlg || typeof dlg.showModal !== 'function') return resolveFallbackDialog(msg, opts);
-  if (activeDialogPromise || dlg.open) return Promise.resolve(dialogCancelValue(opts.mode));
+  if (useFallbackUiDialog(dlg, opts)) return resolveFallbackDialog(msg, opts);
+  if (activeDialogPromise || dlg.open || isFallbackDlgOpen(dlg)) return Promise.resolve(dialogCancelValue(opts.mode));
   activeDialogPromise = runModalDialog(dlg, title, msg, opts);
   return activeDialogPromise;
 }
@@ -3681,18 +3701,37 @@ function setFallbackModalInert(active) {
   document.body?.classList?.toggle?.('fallback-modal-open', active);
   for (const el of (document.querySelectorAll?.('header, main, #api_banner, #err_banner') || [])) setElInert(el, active);
 }
+const FALLBACK_MODAL_IDS = ['ui_dialog', 'tuning_modal', 'robot_modal', 'calib_modal'];
+function isFallbackDlgOpen(el) {
+  return el?.getAttribute?.('data-fallback-open') === '1';
+}
+function topFallbackModalEl() {
+  for (const id of FALLBACK_MODAL_IDS) {
+    const el = document.getElementById(id);
+    if (isFallbackDlgOpen(el)) return el;
+  }
+  return null;
+}
 function isFallbackCalibOpen() {
-  return document.getElementById('calib_modal')?.getAttribute?.('data-fallback-open') === '1';
+  return isFallbackDlgOpen(document.getElementById('calib_modal'));
+}
+function visibleBodyToastBox() {
+  const box = document.getElementById('toast_box');
+  return (box && !box.hidden && box.parentElement === document.body) ? box : null;
 }
 function fallbackToastCloseBtn() {
-  const box = document.getElementById('toast_box');
-  if (!box || box.hidden || box.parentElement !== document.body) return null;
+  if (!visibleBodyToastBox()) return null;
   const btn = document.getElementById('btn_toast_close');
   return isFocusableEl(btn) ? btn : null;
 }
+function isFallbackFocusable(el) {
+  if (!isFocusableEl(el)) return false;
+  if (String(el?.tagName || '').toUpperCase() !== 'PRE') return true;
+  return Number(el.scrollWidth || 0) > Number(el.clientWidth || 0);
+}
 function fallbackFocusableEls(dlg) {
-  const els = Array.from(dlg?.querySelectorAll?.('button,input,select,textarea,a[href],summary,[tabindex]:not([tabindex="-1"])') || []);
-  const out = els.filter(isFocusableEl);
+  const els = Array.from(dlg?.querySelectorAll?.('button,input,select,textarea,a[href],summary,[tabindex]:not([tabindex="-1"]),pre.mono-box') || []);
+  const out = els.filter(isFallbackFocusable);
   const tbtn = fallbackToastCloseBtn();
   if (tbtn && !out.includes(tbtn)) out.push(tbtn);
   return out;
@@ -3715,13 +3754,12 @@ function trapFallbackModalTab(ev, dlg) {
   const els = fallbackFocusableEls(dlg);
   if (!els.length) { ev.preventDefault?.(); return; }
   const act = document.activeElement;
-  const tbtn = fallbackToastCloseBtn();
-  const target = fallbackTabTarget(ev, els, els.includes(act) || !!dlg?.contains?.(act), tbtn);
+  const target = fallbackTabTarget(ev, els, els.includes(act), fallbackToastCloseBtn());
   if (target) { ev.preventDefault?.(); target.focus?.(); }
 }
 function isInsideVisibleToast(target) {
-  const box = document.getElementById('toast_box');
-  if (!box || box.hidden) return false;
+  const box = visibleBodyToastBox();
+  if (!box) return false;
   return target === box || !!box.contains?.(target);
 }
 function isInsideFallbackModal(target, dlg) {
@@ -3729,32 +3767,41 @@ function isInsideFallbackModal(target, dlg) {
   return target === dlg || !!dlg.contains?.(target) || isInsideVisibleToast(target);
 }
 function onFallbackModalFocusIn(ev) {
-  if (!isFallbackCalibOpen()) return;
-  const dlg = document.getElementById('calib_modal');
-  if (isInsideFallbackModal(ev?.target, dlg)) return;
+  const dlg = topFallbackModalEl();
+  if (!dlg || isInsideFallbackModal(ev?.target, dlg)) return;
   (fallbackFocusableEls(dlg)[0] || dlg)?.focus?.();
 }
-function showCalibDialog(dlg) {
-  if (!dlg) return;
-  if (typeof dlg.showModal === 'function') { if (!dlg.open) dlg.showModal(); return; }
+function openFallbackDialog(dlg, focusEl = null, setOpenProp = false) {
+  if (setOpenProp) dlg.open = true;
   dlg.style.display = 'block';
   dlg.setAttribute?.('data-fallback-open', '1');
   dlg.setAttribute?.('role', 'dialog');
   dlg.setAttribute?.('aria-modal', 'true');
   setFallbackModalInert(true);
   document.addEventListener?.('focusin', onFallbackModalFocusIn, true);
-  document.getElementById('btn_calib_close')?.focus?.();
+  (focusEl || fallbackFocusableEls(dlg)[0] || dlg)?.focus?.();
 }
-function hideCalibDialog(dlg) {
-  if (!dlg) return;
-  if (typeof dlg.close === 'function' && dlg.getAttribute?.('data-fallback-open') !== '1') { dlg.close(); return; }
+function closeFallbackDialog(dlg, clearOpenProp = false) {
+  if (clearOpenProp) dlg.open = false;
   dlg.style.display = 'none';
   dlg.removeAttribute?.('data-fallback-open');
   dlg.removeAttribute?.('role');
   dlg.removeAttribute?.('aria-modal');
-  setFallbackModalInert(false);
-  document.removeEventListener?.('focusin', onFallbackModalFocusIn, true);
+  if (!topFallbackModalEl()) {
+    setFallbackModalInert(false);
+    document.removeEventListener?.('focusin', onFallbackModalFocusIn, true);
+  }
   restoreToastHost();
+}
+function showCalibDialog(dlg) {
+  if (!dlg) return;
+  if (typeof dlg.showModal === 'function') { if (!dlg.open) dlg.showModal(); return; }
+  openFallbackDialog(dlg, document.getElementById('btn_calib_close'), false);
+}
+function hideCalibDialog(dlg) {
+  if (!dlg) return;
+  if (typeof dlg.close === 'function' && !isFallbackDlgOpen(dlg)) { dlg.close(); return; }
+  closeFallbackDialog(dlg, false);
 }
 function openCalib() {
   if (!calibModalVisible()) calibReturnFocusEl = captureCalibOpener();
@@ -4410,16 +4457,16 @@ function openRobotModal(editMode) {
   fillRobotModalFields(active);
   setModalStatus('robot_dlg_status', '');
   const dlg = document.getElementById('robot_modal');
-  if (dlg?.open) return;
-  if (dlg?.showModal) dlg.showModal();
-  else if (dlg) dlg.open = true;
+  if (!dlg || dlg.open || isFallbackDlgOpen(dlg)) return;
+  if (typeof dlg.showModal === 'function') dlg.showModal();
+  else openFallbackDialog(dlg, document.getElementById('rd_name'), true);
   restoreToastHost();
 }
 function closeRobotModal() {
   robotModalEpoch++;
   const dlg = document.getElementById('robot_modal');
-  if (dlg?.close) dlg.close();
-  else if (dlg) { dlg.open = false; restoreToastHost(); }
+  if (dlg?.close && !isFallbackDlgOpen(dlg)) dlg.close();
+  else if (dlg) closeFallbackDialog(dlg, true);
   restoreMenuModalFocus();
 }
 function elVal(id, fb = '') {
@@ -4617,9 +4664,9 @@ function renderTuningModal(tuning, modelDefaults = tuningModelDefaults) {
 }
 function showDialogOnce(id) {
   const dlg = document.getElementById(id);
-  if (!dlg || dlg.open) return;
-  if (dlg.showModal) dlg.showModal();
-  else dlg.open = true;
+  if (!dlg || dlg.open || isFallbackDlgOpen(dlg)) return;
+  if (typeof dlg.showModal === 'function') dlg.showModal();
+  else openFallbackDialog(dlg, document.getElementById('btn_tuning_close'), true);
 }
 function tuningModalOpen() {
   return !!document.getElementById('tuning_modal')?.open;
@@ -4846,8 +4893,8 @@ function closeTuningModal() {
   tuningBusy = tuningOpsInFlight > 0;
   syncTuningButtons(tuningBusy);
   const dlg = document.getElementById('tuning_modal');
-  if (dlg?.close) dlg.close();
-  else if (dlg) { dlg.open = false; restoreToastHost(); }
+  if (dlg?.close && !isFallbackDlgOpen(dlg)) dlg.close();
+  else if (dlg) closeFallbackDialog(dlg, true);
   restoreMenuModalFocus();
 }
 function readTuningField(spec, payload) {
@@ -5495,7 +5542,9 @@ function handleDrawKey(ev) {
   handleDrawMapKey(ev, minPts);
 }
 function closeFallbackModalOnEsc(ev) {
-  if (document.getElementById('ui_dialog')?.open) return false;
+  const uiDlg = document.getElementById('ui_dialog');
+  if (isFallbackDlgOpen(uiDlg)) { ev?.preventDefault?.(); uiDlg.oncancel?.(ev); return true; }
+  if (uiDlg?.open) return false;
   const pairs = [['tuning_modal', closeTuningModal], ['robot_modal', closeRobotModal], ['calib_modal', closeCalib]];
   for (const [id, closeFn] of pairs) {
     const el = document.getElementById(id);
@@ -5507,8 +5556,9 @@ function anyModalVisible() {
   return Boolean(calibModalVisible() || document.getElementById('ui_dialog')?.open || document.getElementById('tuning_modal')?.open || document.getElementById('robot_modal')?.open);
 }
 function maybeTrapFallbackTab(ev) {
-  if (ev.key !== 'Tab' || !isFallbackCalibOpen()) return false;
-  trapFallbackModalTab(ev, document.getElementById('calib_modal'));
+  const dlg = ev.key === 'Tab' ? topFallbackModalEl() : null;
+  if (!dlg) return false;
+  trapFallbackModalTab(ev, dlg);
   return true;
 }
 function handleKeydown(ev) {

@@ -123,12 +123,20 @@ def hazard_turn_sign(owner, ranges) -> float:
     return 1.0 if left_d >= right_d else -1.0
 
 
+def _stop_ros2_clean_motors(owner, backend) -> None:
+    for fn_name in ("set_vacuum", "set_brush", "set_side_brush"):
+        fn = getattr(backend, fn_name, None)
+        if callable(fn):
+            fn(False)
+    owner.vacuum_on = owner.brush_on = owner.side_brush_on = False
+
+
 def halt_bumper_wheels(owner, wheel_drops: bool = False) -> None:
     backend = getattr(owner, "backend", None)
     if getattr(backend, "uses_nav2_controller", False):
         backend.stop_wheels()
         if wheel_drops:
-            owner.vacuum_on = owner.brush_on = owner.side_brush_on = False
+            _stop_ros2_clean_motors(owner, backend)
         return
     owner._send_line("#STOP" if wheel_drops else "#STOP_WHEELS")
 

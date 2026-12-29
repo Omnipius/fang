@@ -197,12 +197,35 @@ def build_save_response(w: int, h: int, res: float, ox: float, oy: float, cardin
     return out
 
 
+def assert_hazard_clear(ctrl, context: str) -> None:
+    from driver.dock_controller_helpers import dock_hazard_active
+    if dock_hazard_active(ctrl):
+        ctrl.auto_mode = ctrl.engaged = False
+        raise RuntimeError(f"{context} blocked by safety hazard")
+
+
+def start_manual_mapping_impl(ctrl) -> dict:
+    assert_hazard_clear(ctrl, "Mapping")
+    for cmd, ws in (("TestMode On", 3.0), ("SetLDSRotation On", 2.5), ("SetMotor LWheelEnable RWheelEnable", 2.5)):
+        ctrl._handshake_cmd(cmd, wait_s=ws)
+    time.sleep(2.5)
+    ctrl._send_geom_config()
+    ack = ctrl._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
+    if "AUTO_ON" not in ack:
+        raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
+    assert_hazard_clear(ctrl, "Mapping")
+    ctrl.auto_mode = ctrl.engaged = True
+    capture_dock_calib_if_live(ctrl)
+    return {"success": True, "mode": "manual", "slam_active": ctrl.is_slam_active(), "message": "Manual mapping started (robot engaged)"}
+
+
 def open_and_ping_mapping(ctrl, hot_reconnect: bool) -> None:
     if getattr(getattr(ctrl, "backend", None), "uses_nav2_controller", False):
         raise RuntimeError("Mapping not supported on ros2_cmd_vel backend")
     from driver.dock_controller_helpers import dock_hazard_active
     s = ctrl._open_bridge_socket(hot_reconnect)
     ctrl.rx_stop_ev.clear()
+    stop_active_background_tasks(ctrl)
     ctrl.auto_mode = ctrl.passive_mapping = ctrl.engaged = False
     ctrl._frontier_explorer = None
     if not dock_hazard_active(ctrl):

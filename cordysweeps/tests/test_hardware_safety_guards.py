@@ -38,3 +38,17 @@ class HardwareSafetyGuardsTests(unittest.TestCase):
         drv = SimpleNamespace(_wait_fresh_scan=MagicMock(side_effect=AssertionError("must not measure touch")))
         cal._measure_rear_wall_if_touched(drv, {"status": "touch"}, {})
         self.assertFalse(cal.start(SimpleNamespace(busy_maneuver="dock_backup")))
+
+    def test_rooted_bridge_reports_latched_wheel_drop_hold(self):
+        from firmware.rooted_vacuum_bridge.hardware_adapter import LoopbackSimAdapter
+        from firmware.rooted_vacuum_bridge.protocol import BridgeProtocolSession
+        ad = LoopbackSimAdapter(ext_pwr=0, fuel_pct=85.0)
+        sess = BridgeProtocolSession(ad)
+        ad.sensors["wheel_drops"] = True
+        sess.tick_motion(0.05)
+        ad.sensors["wheel_drops"] = False
+        self.assertEqual(sess.build_telem_frame().split()[8], "1")
+        self.assertIn("SNSR_LEFT_WHEEL_EXTENDED,1", sess.handle_line("GetDigitalSensors")[0])
+        sess.handle_line("#CLEAR_ERR")
+        self.assertEqual(sess.build_telem_frame().split()[8], "0")
+        self.assertIn("SNSR_LEFT_WHEEL_EXTENDED,0", sess.handle_line("GetDigitalSensors")[0])

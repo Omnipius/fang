@@ -238,7 +238,7 @@ class MissionHelpersMixin:
         return at_wp_start or (self._motor_zero_since > 0.0 and (now_r - self._motor_zero_since) >= 4.0)
 
     def _rearm_needed(self, cur: dict, vacuum: bool, brush: bool) -> bool:
-        return bool(self._motors_desired_on and (vacuum or brush) and self._motors_reading_low(cur, vacuum, brush))
+        return bool(self._motors_desired_on and (vacuum or brush) and not self._disconnect_blocked() and self._motors_reading_low(cur, vacuum, brush))
 
     def _do_rearm_motors(self, cur: dict, vacuum: bool, brush: bool, at_wp_start: bool, now_r: float) -> None:
         self._ensure_clean_motors(vacuum, brush, force=True, is_rearm=True)
@@ -260,6 +260,8 @@ class MissionHelpersMixin:
             self._motor_zero_since = now_r
 
     def _motors_turn_on(self, vacuum: bool, brush: bool, reason: str, force: bool, now: float):
+        if self._disconnect_blocked():
+            return
         was_on = self._motors_desired_on
         self._ensure_clean_motors(vacuum, brush, force=(force or not was_on))
         reset_stationary_pause_state(self)

@@ -278,6 +278,8 @@ class DriverServicesMixin:
         ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
         if "AUTO_ON" not in ack:
             raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
+        from driver.mapping_lifecycle_helpers import assert_hazard_clear
+        assert_hazard_clear(self, "Engage")
         pre_seq = self._reset_post_auto_scan_state()
         self._engage_handshake_active = False
         self._seed_engage_pose(saved_last_amcl)

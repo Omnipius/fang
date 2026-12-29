@@ -49,7 +49,7 @@ def edge_retry_abort_msg(label: str, st: str, mgr) -> str:
 
 
 def edge_retry_status_needed(st: str, line_s) -> bool:
-    return st not in ("done:4", "brush_snag") and line_s is not None
+    return st not in ("done:4", "brush_snag", "paused") and line_s is not None
 
 
 def zone_needs_replan_msg(runner, zp: dict, cur_env_ver: int, zone_env_ver: int, sig: str, zname: str) -> None:
@@ -125,9 +125,29 @@ def quick_wp_call_status(cancel_ev, res, pause_ev=None) -> str:
         return "cancelled"
     if res_is_hard_fault(res):
         return "fault"
-    if _is_paused(pause_ev):
-        return "paused"
-    return "fault" if res_is_fault(res) else "ok"
+    if not res_is_fault(res):
+        return "ok"
+    return "paused" if _is_paused(pause_ev) else "fault"
+
+
+def _runner_live_status(runner) -> dict:
+    mgr = getattr(runner, "mgr", None)
+    fn = getattr(mgr, "get_live_state", None)
+    st = fn().get("status", {}) if callable(fn) else {}
+    return st if isinstance(st, dict) else {}
+
+
+def _quick_live_hard_fault(runner) -> bool:
+    cur = _runner_live_status(runner)
+    return (not cur.get("engaged", True)) or bool(pre_zone_hazard_reason(cur))
+
+
+def quick_wp_live_status(runner, res) -> str:
+    if runner.cancel_ev.is_set():
+        return "cancelled"
+    if _quick_live_hard_fault(runner):
+        return "fault"
+    return quick_wp_call_status(runner.cancel_ev, res, getattr(runner, "pause_ev", None))
 
 
 def _quick_loop_stop(st: str) -> bool:

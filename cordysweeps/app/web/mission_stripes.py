@@ -16,7 +16,7 @@ from web.mission_phases_helpers import scaled_wp_clr
 from web.mission_stripes_helpers import (
     build_mission_run_record, check_stripe_pre_hazard, classify_mission_fault_code, empty_replan_candidates, ensure_dock_engaged_impl,
     ensure_stripe_engaged_impl, finalize_remap_auto_save, finalize_remap_no_save,
-    finalize_remap_save_impl, furn_drive_dist, handle_stripe_fault_impl,
+    finalize_remap_save_impl, finish_furn_drive_impl, furn_drive_dist, handle_stripe_fault_impl,
     handle_stripe_non_ok_impl, handle_stripe_pause_impl, handle_stripe_rotate_fault_impl, is_brush_snag_retry, is_clean_stripe_done,
     is_lane_stepover, is_remap_stack, live_pose_xy_from_status, prepare_furn_step_impl,
     publish_outcome, q_loop_failed, record_dock_failure, record_dock_success,
@@ -180,16 +180,8 @@ class MissionStripesMixin:
             return t_idx + 1
         return None
 
-    def _finish_furn_drive(self, rs: dict, fl: list, t_idx: int, tw: dict, st: str, ok: bool, zname: str):
-        if not ok:
-            return t_idx + 1, False
-        if self._driver_drift_aborted(st):
-            return t_idx + 1, self._abort(rs, "fault", f"Localization lost during {zname} furniture — stopped safely", capture_snap=True)
-        if st != "done:4":
-            self.mgr.get_logger().warning(f"Skipping {zname} furniture corner ({st})")
-            return self._advance_after_skipped_corner(fl, t_idx), True
-        self._finish_corner_after_drive(fl, t_idx, tw, f"{zname} furniture")
-        return t_idx + 1, True
+    def _finish_furn_drive(self, rs: dict, fl: list, w_idx: int, t_idx: int, tw: dict, st: str, ok: bool, zname: str):
+        return finish_furn_drive_impl(self, rs, fl, w_idx, t_idx, tw, st, ok, zname)
 
     def _exec_furniture_drive(self, rs: dict, fl: list, w_idx: int, c_pose, did_rc: bool, zname: str):
         t_idx, via, end_corner = self._chain_straight_drive_run(fl, w_idx, blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=scaled_wp_clr(self, -0.018, 0.07, 0.15)))
@@ -203,7 +195,7 @@ class MissionStripesMixin:
             return skip_to, True
         fl_line = _line_start_for_wp(fl, w_idx, tw, did_rc)
         st, ok = self._send_edge_goal_with_retry(rs, tw, fl_line, via, furn_drive_dist(tw, fl_line, c_pose), f"{zname} furniture", f"edging {zname} furniture", mid_goal=(not end_corner), chain_wps=fl[w_idx : t_idx + 1])
-        return self._finish_furn_drive(rs, fl, t_idx, tw, st, ok, zname)
+        return self._finish_furn_drive(rs, fl, w_idx, t_idx, tw, st, ok, zname)
 
     def _stripe_iter_after_recharge(self, rs, ctx, stripes, zid, zname, z_idx, zone_poly, cur, did_rc):
         new_st = self._maybe_stripe_replan(rs, ctx, stripes, zid, zname, z_idx, zone_poly, cur)

@@ -88,7 +88,7 @@ def empty_replan_candidates(blocked: bool, rem_st, new_fl) -> bool:
 
 
 def is_clean_stripe_done(st: str) -> bool:
-    return st in ("done:4", "cancelled", "fault", "brush_snag")
+    return st in ("done:4", "cancelled", "fault", "brush_snag", "paused")
 
 
 def is_brush_snag_retry(st: str, ctx: dict) -> bool:
@@ -217,11 +217,32 @@ def finalize_remap_skipped_dock(runner, rs: dict, wheel_drops: bool, cliff_activ
 
 def try_commit_furniture_impl(mgr) -> bool:
     try:
-        mgr.call_driver("POST", "/internal/live_env/commit_furniture", {}, timeout=8.0)
-        return True
+        res = mgr.call_driver("POST", "/internal/live_env/commit_furniture", {}, timeout=8.0)
     except Exception as exc:
         mgr.get_logger().warning(f"Static furniture commit call failed: {exc}")
         return False
+    if isinstance(res, dict) and not res.get("success", True):
+        mgr.get_logger().warning(f"Static furniture commit rejected: {res}")
+        return False
+    return True
+
+
+def _furn_drive_early_outcome(w_idx: int, t_idx: int, st: str, ok: bool):
+    if not ok:
+        return t_idx + 1, False
+    return (w_idx, True) if st == "paused" else None
+
+
+def finish_furn_drive_impl(runner, rs: dict, fl: list, w_idx: int, t_idx: int, tw: dict, st: str, ok: bool, zname: str):
+    if (early := _furn_drive_early_outcome(w_idx, t_idx, st, ok)) is not None:
+        return early
+    if runner._driver_drift_aborted(st):
+        return t_idx + 1, runner._abort(rs, "fault", f"Localization lost during {zname} furniture — stopped safely", capture_snap=True)
+    if st != "done:4":
+        runner.mgr.get_logger().warning(f"Skipping {zname} furniture corner ({st})")
+        return runner._advance_after_skipped_corner(fl, t_idx), True
+    runner._finish_corner_after_drive(fl, t_idx, tw, f"{zname} furniture")
+    return t_idx + 1, True
 
 
 def handle_stripe_pause_impl(runner, rs: dict, zname: str) -> bool:

@@ -20,7 +20,7 @@ from web.mission_phases_helpers import (
     end_segment_record, ensure_edge_engaged_impl, enter_first_candidate, entry_abort_msg, fallback_anchor,
     handle_quick_loop_result, is_edge_drive_skip, maybe_set_replan_sig, non_fault_outcome,
     plain_edge_indices, pre_zone_hazard_reason, pre_zone_replan_apply, prepare_edge_step_impl, prev_wp_allows_replan,
-    quick_edge_precheck_impl, quick_wp_call_status, record_local_edge_patch, restore_clean_profile, resume_fault_msg, reverse_payload, ring_entry_terminal,
+    quick_edge_precheck_impl, quick_wp_live_status, record_local_edge_patch, restore_clean_profile, resume_fault_msg, reverse_payload, ring_entry_terminal,
     run_corner_action_impl, run_quick_edge_loop_body, run_quick_loops_iter, scaled_wp_clr, set_wp_index_msg, spliced_tail_ok,
     stamp_env_ver, stripe_entry_cands, zone_needs_replan_msg,
 )
@@ -43,6 +43,8 @@ class MissionPhasesMixin:
         st = self._quick_drive_once(tw, line_s, via, end_corner, fl[wi : t_idx + 1], tracker, vacuum, brush)
         if st == "brush_snag":
             st = self._quick_drive_once(tw, line_s, via, end_corner, fl[wi : t_idx + 1], tracker, vacuum, brush)
+        if self._driver_drift_aborted(st):
+            return "fault", t_idx + 1
         st = "ok" if st == "blocked" else st
         handle_quick_loop_result(self, fl, t_idx, tw, st, zname)
         return st, t_idx + 1
@@ -86,9 +88,9 @@ class MissionPhasesMixin:
     def _exec_quick_edge_wp(self, wpt: dict, tracker, vacuum: bool, brush: bool) -> str:
         act = wpt.get("action")
         if act == "rotate":
-            return quick_wp_call_status(self.cancel_ev, self.mgr.call_driver("POST", "/internal/rotate", {"yaw": wpt["yaw"], "wait_scan": True}, timeout=28.0), getattr(self, "pause_ev", None))
+            return quick_wp_live_status(self, self.mgr.call_driver("POST", "/internal/rotate", {"yaw": wpt["yaw"], "wait_scan": True}, timeout=28.0))
         if act == "reverse":
-            return quick_wp_call_status(self.cancel_ev, self.mgr.call_driver("POST", "/internal/move", reverse_payload(wpt), timeout=15.0), getattr(self, "pause_ev", None))
+            return quick_wp_live_status(self, self.mgr.call_driver("POST", "/internal/move", reverse_payload(wpt), timeout=15.0))
         return self._exec_quick_edge_drive_wp(wpt, tracker, vacuum, brush)
 
     def _abort(self, rs: dict, state: str, msg: str, capture_snap: bool = False) -> bool:
@@ -245,6 +247,8 @@ class MissionPhasesMixin:
         return self._abort(rs, "fault", f"Stopped during {label} ({edge_fault_reason(self.mgr)})", capture_snap=True)
 
     def _finish_edge_goal_status(self, rs: dict, target_wp: dict, st: str, timeout_s: float, label: str, line_s, mid_goal: bool):
+        if st == "paused":
+            return ("paused", True) if self.resume_from_pause(rs, profile="edge") else ("cancelled", self._abort(rs, "cancelled", f"Cancelled during {label}"))
         return self._retry_edge_goal_live_map(rs, target_wp, st, timeout_s, label, mid_goal=mid_goal) if edge_retry_status_needed(st, line_s) else (st, True)
 
     def _send_edge_goal_once(self, rs: dict, target_wp: dict, line_s, via_pts, timeout_s: float, mid_goal: bool, chain_wps) -> str:

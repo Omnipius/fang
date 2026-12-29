@@ -18,6 +18,15 @@ from ros_stubs import install_ros_stubs  # noqa: E402
 install_ros_stubs()
 
 
+def _trip_cliff_on_auto(target, cmd: str, **_kw) -> str:
+    if cmd == "#PING":
+        return "#PONG"
+    if cmd == "#AUTO ON":
+        target.cliff_active = True
+        return "#ACK AUTO_ON"
+    return "OK"
+
+
 class MissionPauseAndFaultPropagationTests(unittest.TestCase):
     def test_quick_edge_loop_resumes_paused_waypoint_and_marks_paused_failed(self):
         from web.mission_phases_helpers import run_quick_edge_loop_body
@@ -197,14 +206,14 @@ class MissionPauseAndFaultPropagationTests(unittest.TestCase):
         from driver.mapping_lifecycle_helpers import open_and_ping_mapping
         ctrl = SimpleNamespace(
             backend=None, rx_stop_ev=threading.Event(), auto_mode=True, passive_mapping=True, engaged=True,
-            _frontier_explorer=object(), last_error="stale err", wheel_drops=False, cliff_active=False,
+            _frontier_explorer=SimpleNamespace(stop=lambda **_kw: None), last_error="stale err", wheel_drops=False, cliff_active=False,
             _open_bridge_socket=lambda _hot: object(), _handshake_cmd=lambda *_a, **_kw: "#PONG",
         )
         with patch("driver.mapping_lifecycle_helpers.start_rx_thread"):
             open_and_ping_mapping(ctrl, False)
         self.assertIsNone(ctrl._frontier_explorer)
         self.assertEqual(ctrl.last_error, "")
-        ctrl.cliff_active, ctrl.last_error, ctrl._frontier_explorer = True, "Cliff hazard", object()
+        ctrl.cliff_active, ctrl.last_error, ctrl._frontier_explorer = True, "Cliff hazard", SimpleNamespace(stop=lambda **_kw: None)
         with patch("driver.mapping_lifecycle_helpers.start_rx_thread"):
             open_and_ping_mapping(ctrl, False)
         self.assertIsNone(ctrl._frontier_explorer)
@@ -236,3 +245,102 @@ class MissionPauseAndFaultPropagationTests(unittest.TestCase):
             self.assertEqual(br._abort_bumper_tap()[0], 6)
             self.assertEqual(bta._exec_grazing_nudge(ctx, 0.1, 0.0, lambda: True)[0], 6)
             self.assertEqual(bta._exec_non_grazing_recovery(ctx, lambda: True)[0], 6)
+
+    def test_paused_statuses_skip_live_retry_preserve_furn_idx_and_avoid_double_reverse(self):
+        from web.mission_phases import MissionPhasesMixin
+        from web.mission_phases_helpers import edge_retry_status_needed, quick_wp_call_status, quick_wp_live_status
+        from web.mission_replan_helpers import edge_retry_status_ok
+        from web.mission_stripes_helpers import finish_furn_drive_impl, is_clean_stripe_done
+        self.assertTrue(is_clean_stripe_done("paused"))
+        self.assertFalse(edge_retry_status_ok({"x": 0}, "paused"))
+        self.assertFalse(edge_retry_status_needed("paused", (0.0, 0.0)))
+        pause_ev, cancel_ev, resumed = threading.Event(), threading.Event(), []
+        pause_ev.set()
+        self.assertEqual(quick_wp_call_status(cancel_ev, {"success": True}, pause_ev), "ok")
+        r_live = SimpleNamespace(cancel_ev=cancel_ev, pause_ev=pause_ev, mgr=SimpleNamespace(get_live_state=lambda: {"status": {"engaged": False}}))
+        self.assertEqual(quick_wp_live_status(r_live, {"success": False, "status": "cancelled"}), "fault")
+        r_cliff = SimpleNamespace(cancel_ev=cancel_ev, pause_ev=pause_ev, mgr=SimpleNamespace(get_live_state=lambda: {"status": {"engaged": True, "cliff_active": True}}))
+        self.assertEqual(quick_wp_live_status(r_cliff, {"success": False, "status": "cancelled"}), "fault")
+        mp = MissionPhasesMixin.__new__(MissionPhasesMixin)
+        mp.resume_from_pause = lambda _rs, profile="edge": (resumed.append(profile), True)[1]
+        mp._retry_edge_goal_live_map = lambda *_a, **_kw: self.fail("must not retry on pause")
+        self.assertEqual(mp._finish_edge_goal_status({}, {}, "paused", 10.0, "Den", (0, 0), False), ("paused", True))
+        self.assertEqual(resumed, ["edge"])
+        mp._driver_drift_aborted = lambda st: st == "done:6"
+        mp._chain_straight_drive_run = lambda *_a, **_kw: (0, None, True)
+        mp._quick_drive_once = lambda *_a, **_kw: "done:6"
+        self.assertEqual(mp._exec_quick_edge_drive([{"x": 0, "y": 0, "yaw": 0}], 0, "Den", None, True, True), ("fault", 1))
+        self.assertEqual(finish_furn_drive_impl(mp, {}, [{"x": 0}], 2, 4, {"x": 0}, "paused", True, "Den"), (2, True))
+
+    def test_furniture_commit_rejection_and_motor_enable_blocked_when_paused(self):
+        from web.mission_helpers import MissionHelpersMixin
+        from web.mission_stripes_helpers import try_commit_furniture_impl
+        mgr_bad = SimpleNamespace(call_driver=lambda *_a, **_kw: {"success": False, "message": "err"}, get_logger=lambda: MagicMock())
+        self.assertFalse(try_commit_furniture_impl(mgr_bad))
+        calls = []
+        mh = MissionHelpersMixin.__new__(MissionHelpersMixin)
+        mh.cancel_ev, mh.pause_ev = threading.Event(), threading.Event()
+        mh.mgr = SimpleNamespace(latest_status={}, call_driver=lambda *_a, **_kw: calls.append(True))
+        mh._motors_desired_on, mh._motors_last_change_ts, mh._motor_zero_since = False, 0.0, 0.0
+        mh._brush_wanted = lambda _b: True
+        mh.pause_ev.set()
+        mh._set_clean_motors(True, True, True, reason="edge", force=True)
+        mh._motors_desired_on = True
+        self.assertFalse(mh._rearm_needed({"vac_rpm": 0, "brush_rpm": 0}, True, True))
+        mh.pause_ev.clear(); mh.cancel_ev.set()
+        mh._set_clean_motors(True, True, True, reason="edge", force=True)
+        self.assertFalse(mh._rearm_needed({"vac_rpm": 0, "brush_rpm": 0}, True, True))
+        self.assertEqual(calls, [])
+
+    def test_engage_and_manual_mapping_block_hazards_and_stop_explorer(self):
+        from driver.driver_services import DriverServicesMixin
+        from driver.mapping_lifecycle_helpers import open_and_ping_mapping, start_manual_mapping_impl
+        stopped = []
+        exp = SimpleNamespace(stop=lambda stop_rx=False: stopped.append(stop_rx))
+        ctrl = SimpleNamespace(
+            backend=None, rx_stop_ev=threading.Event(), auto_mode=True, passive_mapping=True, engaged=True,
+            _frontier_explorer=exp, last_error="old", wheel_drops=False, cliff_active=False,
+            _open_bridge_socket=lambda _hot: object(), _handshake_cmd=lambda *_a, **_kw: "#PONG",
+        )
+        with patch("driver.mapping_lifecycle_helpers.start_rx_thread"):
+            open_and_ping_mapping(ctrl, False)
+        self.assertEqual(stopped, [False])
+        self.assertIsNone(ctrl._frontier_explorer)
+        ctrl.cliff_active = True
+        with self.assertRaises(RuntimeError):
+            start_manual_mapping_impl(ctrl)
+        ctrl.cliff_active, ctrl.wheel_drops = False, False
+        ctrl._send_geom_config = lambda: None
+        ctrl._handshake_cmd = lambda cmd, **kw: _trip_cliff_on_auto(ctrl, cmd, **kw)
+        with self.assertRaises(RuntimeError):
+            start_manual_mapping_impl(ctrl)
+        self.assertFalse(ctrl.engaged)
+        ds = DriverServicesMixin.__new__(DriverServicesMixin)
+        ds._open_and_spawn_rx = lambda: None
+        ds._read_charger_kv = ds._reset_engage_state = ds._send_geom_config = lambda: None
+        ds._engage_settle_delay = lambda: 0.0
+        ds.cliff_active = ds.wheel_drops = False
+        ds._handshake_cmd = lambda cmd, **kw: _trip_cliff_on_auto(ds, cmd, **kw)
+        with self.assertRaises(RuntimeError):
+            ds._start_engage_handshake(None)
+
+    def test_ros2_halt_bumper_wheels_stops_motors_and_wall_stop_rechecks_abort(self):
+        import driver.bumper_recovery as br_mod
+        from driver.bumper_tap_actions_helpers import halt_bumper_wheels
+        off_calls = []
+        be = SimpleNamespace(
+            uses_nav2_controller=True, stop_wheels=lambda: off_calls.append("wheels"),
+            set_vacuum=lambda v: off_calls.append(("vac", v)), set_brush=lambda v: off_calls.append(("brush", v)),
+            set_side_brush=lambda v: off_calls.append(("side", v)),
+        )
+        owner = SimpleNamespace(backend=be, vacuum_on=True, brush_on=True, side_brush_on=True)
+        halt_bumper_wheels(owner, wheel_drops=True)
+        self.assertEqual(off_calls, ["wheels", ("vac", False), ("brush", False), ("side", False)])
+        self.assertFalse(owner.vacuum_on or owner.brush_on or owner.side_brush_on)
+        br = br_mod.BumperRecoveryMixin.__new__(br_mod.BumperRecoveryMixin)
+        br._wait_fresh_scan = lambda **_kw: None
+        br._reloc_or_wall_nudge_on_tap = lambda: False
+        br._abort_bumper_tap = lambda: (6, None, False)
+        checks = iter([False, True])
+        br._build_bumper_ctx = lambda *_a, **_kw: {}
+        self.assertEqual(br._handle_bumper_tap(0, 0, 0, None, False, 1, False, lambda: next(checks))[0], 6)

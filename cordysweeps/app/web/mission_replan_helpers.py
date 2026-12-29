@@ -71,7 +71,7 @@ def zone_segs_for_merge(old_segs: list, new_segs: list, zid: str, ring_override,
 
 
 def edge_retry_status_ok(target_wp, nav_status: str) -> bool:
-    return bool(target_wp) and nav_status not in ("done:4", "cancelled", "fault", "brush_snag")
+    return bool(target_wp) and nav_status not in ("done:4", "cancelled", "fault", "brush_snag", "paused")
 
 
 def finalize_splice_tail(tail: list, ring_rem: list, open_len: int, rem_frac: float, max_tail: int, closed: bool, valid_fn) -> list:
