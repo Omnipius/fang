@@ -142,7 +142,7 @@ class _FakeMgr:
     def sync_keepout_mask(self):
         return {"nav2_reload_ok": True}
 
-    def dock_with_reconnect(self, context="dock"):
+    def dock_with_reconnect(self, context="dock", cancel_ev=None):
         return {"success": True, "message": f"docked ({context})"}
 
     def capture_snapshot(self):

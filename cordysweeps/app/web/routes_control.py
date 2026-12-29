@@ -65,13 +65,27 @@ def build_mqtt_state(mgr, mission) -> dict:
 
 _DOCK_LOCK = threading.Lock()
 _DOCK_THREAD = [None]
+_DOCK_HOLDER = [None]
+_DOCK_CANCEL_EV = threading.Event()
 _INDEX_HTML_CACHE = [None]
+
+
+def current_dock_job() -> tuple:
+    """Return (thread, result_holder) for the active dock thread, or (None, None)."""
+    with _DOCK_LOCK:
+        cur_t = _DOCK_THREAD[0]
+        return (cur_t, _DOCK_HOLDER[0]) if (cur_t is not None and cur_t.is_alive()) else (None, None)
 
 
 def is_dock_job_running() -> bool:
     """Return True when a background dock thread is currently alive."""
-    cur_t = _DOCK_THREAD[0]
-    return cur_t is not None and cur_t.is_alive()
+    return current_dock_job()[0] is not None
+
+
+def cancel_dock_job() -> bool:
+    """Signal the active dock job to abort and return whether a dock thread was alive."""
+    _DOCK_CANCEL_EV.set()
+    return is_dock_job_running()
 
 
 def _calib_nav_busy(ctx: dict, mgr) -> bool:
@@ -144,12 +158,23 @@ def _thread_joinable(t) -> bool:
     return t is not None and t.is_alive() and t is not threading.current_thread()
 
 
-def _wait_idle_for_stop_dock(mgr, mission, timeout_s: float = 15.0):
+def _dock_ev_set(cancel_ev) -> bool:
+    return cancel_ev is not None and cancel_ev.is_set()
+
+
+def _sleep_dock_wait(cancel_ev) -> None:
+    if cancel_ev is not None:
+        cancel_ev.wait(0.3)
+    else:
+        time.sleep(0.3)
+
+
+def _wait_idle_for_stop_dock(mgr, mission, timeout_s: float = 15.0, cancel_ev=None):
     deadline, t = time.monotonic() + timeout_s, getattr(mission, "thread", None)
     if _thread_joinable(t):
         t.join(timeout=max(0.1, deadline - time.monotonic()))
-    while time.monotonic() < deadline and not check_idle_once(mgr, mission):
-        time.sleep(0.3)
+    while time.monotonic() < deadline and not _dock_ev_set(cancel_ev) and not check_idle_once(mgr, mission):
+        _sleep_dock_wait(cancel_ev)
 
 
 def _finalize_dock_job(mgr, res: dict, result_holder):
@@ -174,21 +199,25 @@ def _log_dock_result(mgr, context: str, res: dict):
         mgr.logger.warning(f"[{context.upper()}] Dock failed: {res}")
 
 
-def _exec_dock_core(mgr, mission, context: str) -> dict:
-    _wait_idle_for_stop_dock(mgr, mission)
+def _exec_dock_core(mgr, mission, context: str, cancel_ev=None) -> dict:
+    _wait_idle_for_stop_dock(mgr, mission, cancel_ev=cancel_ev)
+    if _dock_ev_set(cancel_ev):
+        return {"success": False, "message": "Dock cancelled"}
     eng_err = engaged_dock_err(mgr)
     if eng_err is not None:
         return eng_err
-    dr = mgr.dock_with_reconnect(context=context)
+    if _dock_ev_set(cancel_ev):
+        return {"success": False, "message": "Dock cancelled"}
+    dr = mgr.dock_with_reconnect(context=context, cancel_ev=cancel_ev)
     res = dr if isinstance(dr, dict) else {"success": bool(dr), "message": str(dr)}
     _log_dock_result(mgr, context, res)
     return res
 
 
-def _run_dock_job(mgr, mission, context: str, result_holder: list = None):
+def _run_dock_job(mgr, mission, context: str, result_holder: list = None, cancel_ev=None):
     res = {"success": False, "message": "Dock failed"}
     try:
-        res = _exec_dock_core(mgr, mission, context)
+        res = _exec_dock_core(mgr, mission, context, cancel_ev=cancel_ev)
     except Exception as exc:
         res = {"success": False, "message": f"Dock exception: {exc}"}
         mgr.logger.warning(f"[{context.upper()}] Dock exception: {exc}")
@@ -200,10 +229,11 @@ def _acquire_dock_thread(mgr, mission, context: str):
     with _DOCK_LOCK:
         cur_t = _DOCK_THREAD[0]
         if cur_t is not None and cur_t.is_alive():
-            return cur_t, None, True
+            return cur_t, _DOCK_HOLDER[0], True
+        _DOCK_CANCEL_EV.clear()
         holder = []
-        wait_t = threading.Thread(target=_run_dock_job, args=(mgr, mission, context, holder), daemon=True)
-        _DOCK_THREAD[0] = wait_t
+        wait_t = threading.Thread(target=_run_dock_job, args=(mgr, mission, context, holder, _DOCK_CANCEL_EV), daemon=True)
+        _DOCK_THREAD[0], _DOCK_HOLDER[0] = wait_t, holder
         wait_t.start()
         return wait_t, holder, False
 
@@ -242,16 +272,17 @@ def _await_dock_result(wait_t, holder, existed: bool, blocking: bool) -> dict:
 
 
 def _start_dock_job(mgr, mission, context: str, blocking: bool = False):
-    reserved, existed_pre, err = _reserve_dock_slot(mgr, mission)
+    reserved, existing, err = _reserve_dock_slot(mgr, mission)
     if err is not None:
         return err
-    if existed_pre and not blocking:
-        return _async_dock_msg(True)
+    if existing is not None:
+        return _await_dock_result(existing[0], existing[1], True, blocking)
     wait_t, holder, existed = _cancel_and_acquire_dock(mgr, mission, context, reserved)
     return _await_dock_result(wait_t, holder, existed, blocking)
 
 
 def _do_estop(mgr, mission) -> dict:
+    cancel_dock_job()
     mission.cancel()
     estop_halt_motors(mgr)
     res = mgr.disengage()

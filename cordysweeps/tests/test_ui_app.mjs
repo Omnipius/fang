@@ -1443,12 +1443,15 @@ test('LoadFloors seq/bool guard, reload abort on failed loadFloors, undo focus r
   assert.equal(await flProm, false);
   assert.equal(vm.runInContext('activeFloorId', sandbox), 'cur');
   holdFloors = null;
-  // 2. reloadActiveFloorFromPoll keeps floorReloadDirty=true when loadFloors fails
+  // 2. reloadActiveFloorFromPoll keeps floorReloadDirty=true when loadFloors fails, and skips already-loaded assets on retry
   failFloors = true;
-  vm.runInContext('floorsLoaded = true; floorReloadDirty = true;', sandbox);
+  vm.runInContext('floorsLoaded = false; metaLoaded = false; zonesLoaded = false; floorReloadDirty = true;', sandbox);
   assert.equal(await sandbox.reloadActiveFloorFromPoll(), null);
   assert.equal(vm.runInContext('floorReloadDirty', sandbox), true);
   failFloors = false;
+  vm.runInContext('floorsLoaded = true; metaLoaded = true; zonesLoaded = true; floorReloadDirty = true;', sandbox);
+  assert.equal(await sandbox.reloadActiveFloorFromPoll(), 1);
+  assert.equal(vm.runInContext('floorReloadDirty', sandbox), false);
   // 3. undoDraftPoint moves focus to #draw_cancel_btn when removing last point from focused undo button
   let cancelFocused = false;
   getEl('draw_cancel_btn').focus = () => { cancelFocused = true; };
@@ -4298,4 +4301,16 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.match(getEl('btn_pause_resume').title, /start a cleaning mission/i);
   assert.equal(sandbox.handleStopDockError({ docking: false, dock_error: 'Dock refused', disengaged: true, message: 'Bridge asleep' }, false), true);
   assert.match(getEl('foot').innerText, /Bridge asleep — Dock refused/);
+  assert.equal(sandbox.formatFailMsg('api/stop', { success: false, message: 'Driver error', docking: false, dock_error: 'busy' }), 'Driver error — busy');
+  vm.runInContext('busyIds.add("btn_dock");', sandbox);
+  assert.equal(sandbox.dockBtnTitle({ docking: false, dockedEngaged: false }, true), 'Returning to dock...');
+  vm.runInContext('busyIds.delete("btn_dock");', sandbox);
+  assert.equal(sandbox.floorDeleteTitle(false, 0, 0, false), 'Floor list unavailable');
+  vm.runInContext('floorReloadDirty = true;', sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_calib').disabled, true);
+  assert.match(getEl('btn_calib').title, /floor reload or delete/i);
+  assert.equal(getEl('btn_floor_add').disabled, true);
+  assert.equal(sandbox.deleteActionBlocked(), true);
+  vm.runInContext('floorReloadDirty = false;', sandbox);
 });

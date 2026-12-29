@@ -150,12 +150,14 @@ def _ha_standby_active(sw: str, ov: bool) -> bool:
 
 
 def _tcp_standby_enabled(mgr) -> bool:
-    from web.config import BRIDGE_SWITCH
+    from web.config import SUPERVISOR_TOKEN
     raw = os.environ.get("NEATO_STANDBY_TCP_POLL", "").strip().lower()
     if raw in ("0", "false", "no", "off"):
         return False
     sw, ov = _standby_sw_overridden(mgr)
-    return False if _ha_standby_active(sw, ov) else (raw == "1" or (sw == "" and bool(BRIDGE_SWITCH)))
+    if _ha_standby_active(sw, ov):
+        return False
+    return raw in ("1", "true", "yes", "on") or (bool(SUPERVISOR_TOKEN) and sw == "")
 
 
 def _standby_cal_active(mgr) -> bool:
@@ -190,8 +192,16 @@ def _apply_tcp_flag(mgr, kv: dict, key: str, attr: str) -> None:
         setattr(mgr, attr, 1 if str(kv.get(key)).strip() in ("1", "true", "on") else 0)
 
 
+def _parse_raw_vext(raw):
+    try:
+        val = float(raw)
+        return val if 0.0 <= val <= 100.0 else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _vext_decisive(kv: dict) -> bool:
-    vext = parse_ha_float(kv.get("VExtV"))
+    vext = _parse_raw_vext(kv.get("VExtV"))
     return vext is not None and (vext >= 10.0 or vext < 5.0)
 
 
@@ -207,17 +217,13 @@ def _clear_charging_if_unpowered(mgr, kv: dict) -> None:
         _clear_stale_unpowered_if_charging(mgr, (not has_pwr) and "ChargingActive" in kv and getattr(mgr, "last_known_charging", None) == 1)
 
 
-def _vext_zero_with_ext_pwr(vext: float, kv: dict) -> bool:
-    return abs(vext) < 1e-3 and str(kv.get("ExtPwrPresent", "")).strip() in ("1", "true", "on")
-
-
 def _apply_tcp_vext(mgr, kv: dict) -> None:
-    vext = parse_ha_float(kv.get("VExtV"))
+    vext = _parse_raw_vext(kv.get("VExtV"))
     if vext is None:
         return
     if vext >= 10.0:
         mgr.last_known_ext_pwr = 1
-    elif vext < 5.0 and not _vext_zero_with_ext_pwr(vext, kv):
+    elif vext < 5.0:
         mgr.last_known_ext_pwr = 0
 
 

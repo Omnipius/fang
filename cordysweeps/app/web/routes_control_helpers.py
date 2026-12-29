@@ -94,11 +94,10 @@ def engaged_dock_err(mgr):
 
 
 def mqtt_stop(mgr, mission) -> None:
-    mission.cancel()
-    if mgr.is_running():
-        mgr.call_driver("POST", "/internal/stop", timeout=5.0)
-    if mgr.mqtt_bridge:
-        mgr.mqtt_bridge.publish_state()
+    from web.routes_control import cancel_dock_job
+    cancel_dock_job(); mission.cancel()
+    if mgr.is_running(): mgr.call_driver("POST", "/internal/stop", timeout=5.0)
+    if mgr.mqtt_bridge: mgr.mqtt_bridge.publish_state()
 
 
 def idle_watchdog_loop(tick_fn, mgr, mission) -> None:
@@ -379,7 +378,7 @@ async def h_calib_reset(request):
     return web.json_response({"success": True, "saved": saved, "status": await run_bg(c["calibrator"].get_status)})
 
 
-async def h_disengage(request): c = _ctx(request); c["mission"].cancel(); return await json_bg(c["mgr"].disengage)
+async def h_disengage(request): from web.bridge_op_guards import disengage_stack; c = _ctx(request); return await json_bg(disengage_stack, c["mgr"], c["mission"])
 async def h_estop(request): c = _ctx(request); return await json_bg(c["estop"], c["mgr"], c["mission"])
 async def h_dock(request): c = _ctx(request); return await json_bg(c["start_dock"], c["mgr"], c["mission"], "api dock", False)
 async def h_pause(request): return await json_bg(_ctx(request)["mission"].pause)
@@ -415,12 +414,14 @@ async def h_sleep(request):
 
 
 def _call_stop_driver_safe(mgr) -> dict:
+    from web.bridge_op_guards import stop_disengage_result
     res = mgr.call_driver("POST", "/internal/stop", None, 5.0)
-    if mgr.is_running() and not (isinstance(res, dict) and res.get("success", False)):
-        mgr.disengage(); return {"success": True, "message": "Stop RPC failed; bridge safely put to sleep", "disengaged": True}
-    return res
+    return stop_disengage_result(mgr.disengage()) if (mgr.is_running() and not (isinstance(res, dict) and res.get("success", False))) else res
 def _stop_with_failsafe(mgr, mission, start_dock_fn, dock_after: bool) -> dict:
-    mission.cancel(); was_running = mgr.is_running()
+    from web.bridge_op_guards import standby_stop_result
+    from web.routes_control import cancel_dock_job
+    dock_was_active = cancel_dock_job(); mission.cancel(); was_running = mgr.is_running()
+    if not was_running and not dock_after: return standby_stop_result(dock_was_active)
     if dock_after and not was_running: return _maybe_start_stop_dock(start_dock_fn, mgr, mission, {"success": True, "message": "Returning to dock..."}, True, was_running=False)
     return _maybe_start_stop_dock(start_dock_fn, mgr, mission, _call_stop_driver_safe(mgr), dock_after, was_running=was_running)
 async def h_stop(request):
@@ -454,8 +455,7 @@ def _parse_pose_req(d, req_xy: bool):
 def _nav_goal_locked(ctx: dict, x: float, y: float, yaw: float, has_yaw: bool) -> dict:
     from web.bridge_op_guards import try_begin_nav_goal
     prev, gen, busy = try_begin_nav_goal(ctx)
-    if busy is not None: return {"success": False, "message": busy, "_status": 409}
-    return ctx["mgr"].send_nav_goal(x, y, yaw, has_yaw, _nav_token=(prev, gen))
+    return {"success": False, "message": busy, "_status": 409} if busy is not None else ctx["mgr"].send_nav_goal(x, y, yaw, has_yaw, _nav_token=(prev, gen) if gen else None)
 async def h_nav(request):
     from web.routes_control import nav_busy_msg; ctx = _ctx(request)
     if (busy := nav_busy_msg(ctx)) is not None: return web.json_response({"success": False, "message": busy}, status=409)

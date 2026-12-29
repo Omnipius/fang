@@ -157,11 +157,8 @@ def apply_env_kinematics_defaults(out: dict):
     """Apply optional env overrides for wheelbase, chassis shape/radius, brush, laser offsets, and wall sensor."""
     apply_wheel_base_env(out)
     _apply_env_choice(out, "NEATO_CHASSIS_SHAPE", "chassis_shape", ("d_shape", "round", "rect", "square", "rectangle"))
-    if out.get("chassis_shape") in ("square", "rectangle"):
-        out["chassis_shape"] = "rect"
-    if os.environ.get("NEATO_CHASSIS_SHAPE", "").strip().lower() == "round":
-        out["laser_x_offset"] = 0.0
-        out["laser_y_offset"] = 0.0
+    if out.get("chassis_shape") in ("square", "rectangle"): out["chassis_shape"] = "rect"
+    from robot_profiles_helpers import apply_env_shape_sensor_defaults; apply_env_shape_sensor_defaults(out)
     _apply_env_float(out, "NEATO_CHASSIS_RADIUS_M", "chassis_radius_m", *_KIN_FLOAT_BOUNDS["chassis_radius_m"])
     _apply_env_float(out, "NEATO_LASER_X_OFFSET", "laser_x_offset", *_KIN_FLOAT_BOUNDS["laser_x_offset"])
     _apply_env_float(out, "NEATO_LASER_Y_OFFSET", "laser_y_offset", *_KIN_FLOAT_BOUNDS["laser_y_offset"])
@@ -377,12 +374,14 @@ def sync_derived_turret_dims(out: dict, raw=None) -> dict:
     from chassis_geom import normalize_chassis_shape, normalize_wall_sensor
     out["chassis_shape"] = normalize_chassis_shape(out)
     out["wall_sensor"] = normalize_wall_sensor(out)
+    from robot_profiles_helpers import sync_unset_shape_lat_offset
     if out["chassis_shape"] == "round":
         r = _round_radius_from_raw(out, raw)
         out["d_front_x"] = out["d_half_w"] = out["d_rear_r"] = out["corner_r"] = r
         zero_unset_round_laser_offsets(out, raw)
     else:
         _restore_dshape_laser_offsets(out, raw)
+    sync_unset_shape_lat_offset(out, raw)
     lx = float(out.get("laser_x_offset", 0.0))
     out["turret_to_front_m"] = round(max(0.05, float(out["d_front_x"]) - lx), 4)
     out["turret_to_rear_m"] = round(max(0.05, float(out["d_rear_r"]) + lx), 4)

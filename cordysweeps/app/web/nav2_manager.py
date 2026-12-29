@@ -284,7 +284,7 @@ class Nav2Manager(MappingManagerMixin):
         need_switch_off = self._send_disengage_rpc() if self.is_running() else was_dirty
         _stop_target_or_stack(self, target_proc)
         sw_ok = finish_disengage_switch(self, need_switch_off, _turn_bridge_switch_off, expected_gen=spawn_gen, lock_held=_lock_held)
-        return {"success": True, "bridge_switch_off_ok": sw_ok, "message": "Bridge asleep & Nav2 in standby"}
+        from web.bridge_op_guards import disengage_result; return disengage_result(sw_ok)
 
     def _is_dock_disconnect(self, dr: dict) -> bool:
         live = self.get_live_state(force=True).get("status") or {}
@@ -421,13 +421,14 @@ class Nav2Manager(MappingManagerMixin):
         self._commit_initial_pose(fx, fy, fyaw)
 
     def publish_initial_pose(self, x: float, y: float, yaw: float) -> dict:
-        fx, fy, fyaw = float(x), float(y), float(yaw)
-        if not (math.isfinite(fx) and math.isfinite(fy) and math.isfinite(fyaw)):
-            return {"success": False, "message": "Invalid non-finite pose"}
-        self._apply_initial_pose_sync(fx, fy, fyaw)
-        if not self.is_running():
-            return {"success": True, "message": f"Pose noted for next wake ({fx:.2f}, {fy:.2f}, {fyaw:.2f})"}
-        return self.call_driver("POST", "/internal/initialpose", {"x": fx, "y": fy, "yaw": fyaw}, timeout=5.0)
+        from web.bridge_op_guards import finite_pose_triple
+        pose = finite_pose_triple(x, y, yaw)
+        if pose is None: return {"success": False, "message": "Invalid non-finite pose"}
+        fx, fy, fyaw = pose
+        if not self.is_running(): self._apply_initial_pose_sync(fx, fy, fyaw); return {"success": True, "message": f"Pose noted for next wake ({fx:.2f}, {fy:.2f}, {fyaw:.2f})"}
+        res = self.call_driver("POST", "/internal/initialpose", {"x": fx, "y": fy, "yaw": fyaw}, timeout=5.0)
+        if isinstance(res, dict) and res.get("success"): self._apply_initial_pose_sync(fx, fy, fyaw)
+        return res
 
     def _commit_initial_pose(self, fx: float, fy: float, fyaw: float) -> None:
         self.last_amcl, self.has_known_pose = [fx, fy, fyaw], True
@@ -437,11 +438,12 @@ class Nav2Manager(MappingManagerMixin):
         maybe_persist_pose(self, force=True, expected_floor_id=fid)
 
     def send_nav_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None, line_start: tuple = None, via_points: list = None, mid_goal: bool = False, _nav_token=None) -> dict:
-        from web.bridge_op_guards import begin_nav_goal_direct, revert_nav_goal_if_current
-        if not self.is_running(): return {"success": False, "message": "Connect bridge first"}
+        from web.bridge_op_guards import begin_nav_goal_direct, revert_nav_goal_token
+        if not self.is_running():
+            revert_nav_goal_token(self, _nav_token); return {"success": False, "message": "Connect bridge first"}
         prev, gen = begin_nav_goal_direct(self) if _nav_token is None else _nav_token
         res = self.call_driver("POST", "/internal/navigate", build_nav_goal_payload(x, y, yaw, has_yaw, mid_goal, goal_id, line_start, via_points), timeout=10.0)
-        if not (isinstance(res, dict) and res.get("success")): revert_nav_goal_if_current(self, prev, gen)
+        if not (isinstance(res, dict) and res.get("success")): revert_nav_goal_token(self, (prev, gen))
         return res
 
     def cancel_nav(self):

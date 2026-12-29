@@ -106,11 +106,11 @@ def bridge_op_busy_msg_locked(ctx: dict, action: str = "changing bridge state", 
     return bridge_startup_busy_msg_locked(mgr) or bridge_op_state_busy_msg(ctx, mgr, action=action, block_nav=block_nav)
 
 
-def try_begin_sleep_op(mgr, mission=None):
+def try_begin_sleep_op(mgr, mission=None, action: str = "putting stack to standby"):
     """Atomically check conflicts and reserve _sleep_cnt under BRIDGE_OP_LOCK."""
     ctx = {"mgr": mgr, "mission": mission, "calibrator": getattr(mgr, "calibrator", None)}
     with BRIDGE_OP_LOCK:
-        if (busy := bridge_op_busy_msg_locked(ctx, action="putting stack to standby")) is not None:
+        if (busy := bridge_op_busy_msg_locked(ctx, action=action)) is not None:
             return busy
         bump_bridge_cnt(mgr, "_sleep_cnt", 1)
     return None
@@ -120,6 +120,43 @@ def end_sleep_op(mgr) -> None:
     """Release a sleep reservation acquired via try_begin_sleep_op."""
     with BRIDGE_OP_LOCK:
         bump_bridge_cnt(mgr, "_sleep_cnt", -1)
+
+
+def disengage_stack(mgr, mission=None) -> dict:
+    """Atomically guard and execute a user-initiated disengage request."""
+    if (busy := try_begin_sleep_op(mgr, mission, action="sleeping bridge")) is not None:
+        return {"success": False, "message": busy, "_status": 409}
+    try:
+        return mgr.disengage()
+    finally:
+        end_sleep_op(mgr)
+
+
+def disengage_result(sw_ok: bool) -> dict:
+    msg = "Bridge asleep & Nav2 in standby" if sw_ok else "Nav2 in standby, but failed to turn off bridge switch"
+    return {"success": bool(sw_ok), "bridge_switch_off_ok": sw_ok, "message": msg}
+
+
+def revert_nav_goal_token(mgr, token) -> None:
+    """Restore prior nav_state from a (prev, gen) token when it is still current."""
+    if token is not None:
+        revert_nav_goal_if_current(mgr, *token)
+
+
+def finite_pose_triple(x: float, y: float, yaw: float):
+    import math
+    fx, fy, fyaw = float(x), float(y), float(yaw)
+    return (fx, fy, fyaw) if (math.isfinite(fx) and math.isfinite(fy) and math.isfinite(fyaw)) else None
+
+
+def standby_stop_result(dock_was_active: bool) -> dict:
+    return {"success": True, "message": "Dock cancelled (standby)" if dock_was_active else "Already stopped (standby)"}
+
+
+def stop_disengage_result(dres) -> dict:
+    sw_ok = bool(isinstance(dres, dict) and dres.get("bridge_switch_off_ok", dres.get("success", True)))
+    msg = "Stop RPC failed; bridge safely put to sleep" if sw_ok else "Stop RPC failed and bridge switch off failed"
+    return {"success": sw_ok, "message": msg, "disengaged": True, "bridge_switch_off_ok": sw_ok}
 
 
 def sleep_stack_busy_msg(mgr, mission=None):
@@ -140,9 +177,13 @@ def _mark_nav_goal_locked(mgr) -> tuple:
 def try_begin_nav_goal(ctx: dict) -> tuple:
     """Atomically check nav conflicts and mark nav_state='navigating' with a generation token."""
     with BRIDGE_OP_LOCK:
+        mgr = ctx["mgr"]
+        fn = getattr(mgr, "is_running", None)
+        if callable(fn) and not fn():
+            return None, 0, None
         if (busy := bridge_op_busy_msg_locked(ctx, action="navigating", check_map_lock=True, block_nav=False)) is not None:
             return None, 0, busy
-        prev, gen = _mark_nav_goal_locked(ctx["mgr"])
+        prev, gen = _mark_nav_goal_locked(mgr)
         return prev, gen, None
 
 
@@ -183,16 +224,17 @@ def _dock_map_or_cal_busy(mgr, mission):
 
 def reserve_dock_slot(mgr, mission) -> tuple:
     """Atomically validate dock conflicts and reserve mgr.docking_active under BRIDGE_OP_LOCK."""
-    from web.routes_control import is_dock_job_running
+    from web.routes_control import current_dock_job
     with BRIDGE_OP_LOCK:
         if (busy := _dock_map_or_cal_busy(mgr, mission)) is not None:
-            return False, False, {"success": False, "message": busy, "_status": 409}
+            return False, None, {"success": False, "message": busy, "_status": 409}
         if getattr(mission, "_starting", False) is True:
-            return False, False, {"success": False, "message": "Wait for cleaning mission startup to finish before docking", "_status": 409}
-        if is_dock_job_running():
-            return False, True, None
+            return False, None, {"success": False, "message": "Wait for cleaning mission startup to finish before docking", "_status": 409}
+        existing = current_dock_job()
+        if existing[0] is not None:
+            return False, existing, None
         if getattr(mgr, "docking_active", False) is True:
-            return False, False, {"success": False, "message": "Dock already in progress", "_status": 409}
+            return False, None, {"success": False, "message": "Dock already in progress", "_status": 409}
         bump_bridge_cnt(mgr, "_dock_cnt", 1)
         mgr.docking_active = True
-        return True, False, None
+        return True, None, None

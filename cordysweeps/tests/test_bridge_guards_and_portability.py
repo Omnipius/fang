@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Regression tests for bridge concurrency guards, HTTP switch opt-in, and chassis portability."""
+
+import os
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from ros_stubs import install_ros_stubs
+
+install_ros_stubs()
+
+import robot_profiles_helpers as rph
+from driver import bumper_context as bc
+from driver.esp_transport import EspTransportMixin
+from kinematics_calibrator import KinematicsCalibrator
+from web import bridge_op_guards as bog
+from web import config as wcfg
+from web import nav2_manager as nm
+from web import routes_control as rc
+from web import routes_control_helpers as rch
+from web import standby_helpers as sh
+
+
+class BridgeGuardsAndPortabilityTests(unittest.TestCase):
+    def test_http_switch_opt_in_gating_and_return_value(self):
+        tx = object.__new__(EspTransportMixin)
+        tx.bridge_switch_entity, tx.sup_token, tx._esphome_http_switch = "switch.bot_nav2_bridge", "", MagicMock()
+        with patch.dict(os.environ, {"NEATO_ESPHOME_HTTP_SWITCH": ""}, clear=False):
+            tx.ha_switch(True)
+            tx._esphome_http_switch.assert_not_called()
+            cal = KinematicsCalibrator("10.0.0.9", 9100, "", "")
+            with patch("kinematics_calibrator.esphome_http_switch") as mock_cal:
+                cal._ha_switch("turn_on")
+                mock_cal.assert_not_called()
+            with patch.object(wcfg, "SUPERVISOR_TOKEN", ""), patch.object(wcfg, "BRIDGE_SWITCH", "switch.bot_nav2_bridge"), patch("kinematics_calibrator_helpers.esphome_http_switch") as mock_off:
+                self.assertTrue(wcfg._turn_bridge_switch_off(MagicMock()))
+                mock_off.assert_not_called()
+        with patch.dict(os.environ, {"NEATO_ESPHOME_HTTP_SWITCH": "1"}, clear=False), patch.object(wcfg, "SUPERVISOR_TOKEN", "tok"), patch.object(wcfg, "BRIDGE_SWITCH", ""), patch("kinematics_calibrator_helpers.esphome_http_switch", return_value=False) as mock_off:
+            self.assertFalse(wcfg._turn_bridge_switch_off(MagicMock()))
+            mock_off.assert_called_once()
+
+    def test_standby_nav_disengage_stop_and_pose_commit_guards(self):
+        idle_ms = SimpleNamespace(get_status=lambda: {"state": "idle"})
+        sb_nav = SimpleNamespace(is_running=lambda: False, nav_state="standby", _nav_goal_gen=0, calibrator=None, stack_mode="standby", _nav_starting_cnt=0, _undock_cnt=0, docking_active=False)
+        self.assertEqual(bog.try_begin_nav_goal({"mgr": sb_nav, "mission": idle_ms, "calibrator": None}), (None, 0, None))
+        self.assertEqual(sb_nav.nav_state, "standby")
+        nav_stop_m = SimpleNamespace(is_running=lambda: False, nav_state="navigating", _nav_goal_gen=1, call_driver=MagicMock())
+        self.assertFalse(nm.Nav2Manager.send_nav_goal(nav_stop_m, 1.0, 2.0, _nav_token=("standby", 1))["success"])
+        self.assertEqual(nav_stop_m.nav_state, "standby")
+        dis_mgr = SimpleNamespace(nav_state="idle", stack_mode="nav", _nav_starting_cnt=0, _undock_cnt=0, docking_active=True, calibrator=None, disengage=MagicMock())
+        self.assertEqual(bog.disengage_stack(dis_mgr, idle_ms)["_status"], 409)
+        dis_mgr.disengage.assert_not_called()
+        self.assertFalse(bog.disengage_result(False)["success"])
+        self.assertFalse(bog.stop_disengage_result({"success": False, "bridge_switch_off_ok": False})["success"])
+        self.assertEqual(rch._stop_with_failsafe(SimpleNamespace(is_running=lambda: False), MagicMock(), MagicMock(), False)["message"], "Already stopped (standby)")
+        ip_commits = []
+        ip_mgr = SimpleNamespace(is_running=lambda: True, call_driver=lambda *_a, **_kw: {"success": False, "message": "rejected"}, _apply_initial_pose_sync=lambda *a: ip_commits.append(a))
+        self.assertFalse(nm.Nav2Manager.publish_initial_pose(ip_mgr, 1.0, 2.0, 0.3)["success"])
+        self.assertEqual(ip_commits, [])
+
+    def test_blocking_dock_joins_existing_and_cancel_stops_standby_wait(self):
+        gate = threading.Event()
+        holder = []
+        def _worker():
+            gate.wait(2.0)
+            holder.append({"success": True, "message": "existing done"})
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        with rc._DOCK_LOCK:
+            prev_t, prev_h = rc._DOCK_THREAD[0], rc._DOCK_HOLDER[0]
+            rc._DOCK_THREAD[0], rc._DOCK_HOLDER[0] = t, holder
+        try:
+            mgr = SimpleNamespace(_nav_starting_cnt=0, _undock_cnt=0, docking_active=True, calibrator=None, stack_mode="nav", nav_state="idle")
+            mission = SimpleNamespace(_starting=False, get_status=lambda: {"state": "idle"})
+            timer = threading.Timer(0.05, gate.set)
+            timer.start()
+            res = rc._start_dock_job(mgr, mission, "test", blocking=True)
+            timer.join()
+            self.assertEqual(res["message"], "existing done")
+        finally:
+            gate.set()
+            t.join(timeout=2.0)
+            with rc._DOCK_LOCK:
+                rc._DOCK_THREAD[0], rc._DOCK_HOLDER[0] = prev_t, prev_h
+        ev = threading.Event()
+        ev.set()
+        t0 = time.monotonic()
+        rc._wait_idle_for_stop_dock(SimpleNamespace(), SimpleNamespace(thread=None), timeout_s=5.0, cancel_ev=ev)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(rc._exec_dock_core(SimpleNamespace(), SimpleNamespace(thread=None), "api", cancel_ev=ev)["message"], "Dock cancelled")
+
+    def test_shape_lat_offset_env_defaults_transitions_and_vext_parsing(self):
+        self.assertEqual(bc.kin_lat_offset_m({"chassis_shape": "round"}), 0.0)
+        self.assertEqual(bc.kin_lat_offset_m({"chassis_shape": "rect"}), 0.0)
+        out = {"chassis_shape": "round", "lds_lat_offset_m": 0.0135, "blind_sectors_deg": [[248, 258]], "laser_x_offset": -0.09, "laser_y_offset": -0.01}
+        with patch.dict(os.environ, {"NEATO_CHASSIS_SHAPE": "round"}, clear=False):
+            rph.apply_env_shape_sensor_defaults(out)
+        self.assertEqual((out["lds_lat_offset_m"], out["blind_sectors_deg"], out["laser_x_offset"]), (0.0, [], 0.0))
+        raw_d = {"chassis_shape": "d_shape"}
+        rph.sync_unset_shape_lat_offset(raw_d, raw_d)
+        self.assertEqual(raw_d["lds_lat_offset_m"], 0.0135)
+        tr_out = {"chassis_shape": "round", "corner_r": 0.17, "lds_lat_offset_m": 0.0135, "blind_sectors_deg": [[248, 258]]}
+        rph.prepare_kin_shape_transition(tr_out, "d_shape", {"chassis_shape": "round"})
+        self.assertEqual((tr_out["lds_lat_offset_m"], tr_out["blind_sectors_deg"]), (0.0, []))
+        self.assertAlmostEqual(sh._parse_raw_vext("4.97"), 4.97, places=4)
+        self.assertIsNone(sh._parse_raw_vext("bad"))
+        self.assertIsNone(sh._parse_raw_vext("-1.0"))
+
+
+if __name__ == "__main__":
+    unittest.main()

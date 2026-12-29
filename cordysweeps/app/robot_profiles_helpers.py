@@ -218,13 +218,48 @@ def build_plan_kwargs(tuning: dict, kin: dict, lane_override=None) -> dict:
     }
 
 
+def apply_env_shape_sensor_defaults(out: dict) -> None:
+    """Zero Neato-specific LDS offsets and blind sectors for env-configured round/rect robots."""
+    raw_shape = os.environ.get("NEATO_CHASSIS_SHAPE", "").strip().lower()
+    if raw_shape not in ("round", "rect", "square", "rectangle"):
+        return
+    out["lds_lat_offset_m"] = 0.0
+    out["blind_sectors_deg"] = []
+    if raw_shape == "round":
+        out["laser_x_offset"] = 0.0
+        out["laser_y_offset"] = 0.0
+
+
+def _shape_lat_default(shape: str, raw: dict):
+    if shape in ("round", "rect"):
+        return 0.0
+    return 0.0135 if str(raw.get("chassis_shape") or "").strip() else None
+
+
+def sync_unset_shape_lat_offset(out: dict, raw) -> None:
+    """Default omitted lds_lat_offset_m based on chassis shape instead of retaining Neato offset."""
+    if not isinstance(raw, dict) or raw.get("lds_lat_offset_m") is not None:
+        return
+    val = _shape_lat_default(out.get("chassis_shape"), raw)
+    if val is not None:
+        out["lds_lat_offset_m"] = val
+
+
+def _reset_transition_lat_and_blind(out: dict, prev_shape: str, new_shape: str, updates: dict) -> None:
+    if "lds_lat_offset_m" not in updates:
+        out["lds_lat_offset_m"] = 0.0135 if new_shape == "d_shape" else 0.0
+    if "blind_sectors_deg" not in updates and prev_shape == "d_shape":
+        out["blind_sectors_deg"] = []
+
+
 def prepare_kin_shape_transition(out: dict, prev_shape: str, updates: dict) -> dict:
-    """Clear stale round corner_r when changing shape and choose laser-offset raw dict."""
+    """Clear stale shape-specific dimensions and Neato offsets when changing chassis shape."""
     new_shape = out["chassis_shape"]
     if new_shape == prev_shape:
         return out
     if prev_shape == "round" and "corner_r" not in updates:
         out["corner_r"] = 0.025 if new_shape == "rect" else 0.018
+    _reset_transition_lat_and_blind(out, prev_shape, new_shape, updates)
     return updates
 
 

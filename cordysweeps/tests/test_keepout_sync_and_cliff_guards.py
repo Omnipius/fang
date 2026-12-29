@@ -61,7 +61,8 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         self.assertIn("if (chassis_is_round) {", p20)
         self.assertIn("lds_scan_front_box_sym = 9.9f;", p10)
         self.assertIn("const float fb_x_min = fmaxf(0.05f, t_front - 0.02f);", p20)
-        self.assertIn("float sym_lim = chassis_eff_half_w() - 0.005f;", p20)
+        self.assertIn("const float eff_hw = chassis_eff_half_w();", p20)
+        self.assertIn("if (fabsf(by_body) <= (eff_hw - 0.005f) && eff_fwd && eff_px < lds_scan_front_box_sym)", p20)
         self.assertIn("ascii_lower_str(payload.substr(s, e - s))", p20)
         self.assertNotIn("if (!managed_mode) {\n      standalone_suppress_replies = 0;", p40)
         self.assertNotIn("if (is_standalone_injected_stop_ack(line))", p40)
@@ -359,9 +360,15 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         dm2 = SimpleNamespace(last_known_ext_pwr=1, last_known_charging=1)
         sh._apply_tcp_power_flags(dm2, {"VExtV": "7.5"})
         self.assertEqual((dm2.last_known_ext_pwr, dm2.last_known_charging), (1, 1))
-        dm3 = SimpleNamespace(last_known_ext_pwr=0, last_known_charging=0)
+        dm3 = SimpleNamespace(last_known_ext_pwr=1, last_known_charging=1)
         sh._apply_tcp_power_flags(dm3, {"ExtPwrPresent": "1", "VExtV": "0.0"})
-        self.assertEqual(dm3.last_known_ext_pwr, 1)
+        self.assertEqual((dm3.last_known_ext_pwr, dm3.last_known_charging), (0, 0))
+        dm4 = SimpleNamespace(last_known_ext_pwr=1, last_known_charging=1)
+        sh._apply_tcp_power_flags(dm4, {"VExtV": "4.97"})
+        self.assertEqual(dm4.last_known_ext_pwr, 0)
+        dm5 = SimpleNamespace(last_known_ext_pwr=0, last_known_charging=0)
+        sh._apply_tcp_power_flags(dm5, {"VExtV": "9.97"})
+        self.assertEqual(dm5.last_known_ext_pwr, 0)
 
     def test_bridge_op_lock_order_cancel_safety_and_route_guards(self):
         import asyncio
@@ -419,6 +426,10 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         sm = SimpleNamespace(_robot_target_synced=True, robot_host="10.0.0.9", robot_port=9100, bridge_switch_entity="")
         with patch.dict(os.environ, {"NEATO_STANDBY_TCP_POLL": ""}, clear=False), patch("web.config.SUPERVISOR_TOKEN", "tok"), patch("web.config.BRIDGE_SWITCH", "switch.floor1_nav2_bridge"):
             self.assertTrue(sh._tcp_standby_enabled(sm))
+        with patch.dict(os.environ, {"NEATO_STANDBY_TCP_POLL": "true"}, clear=False), patch("web.config.SUPERVISOR_TOKEN", ""):
+            self.assertTrue(sh._tcp_standby_enabled(sm))
+        with patch.dict(os.environ, {"NEATO_STANDBY_TCP_POLL": ""}, clear=False), patch("web.config.SUPERVISOR_TOKEN", ""), patch("web.config.BRIDGE_SWITCH", "switch.floor1_nav2_bridge"):
+            self.assertFalse(sh._tcp_standby_enabled(sm))
         dmgr = SimpleNamespace(_nav_starting_cnt=0, _undock_cnt=0, calibrator=None, stack_mode="nav", nav_state="idle", docking_active=True)
         self.assertEqual(bog.reserve_dock_slot(dmgr, SimpleNamespace(_starting=False))[2]["_status"], 409)
         self.assertEqual(bog.reserve_dock_slot(SimpleNamespace(_nav_starting_cnt=0, _undock_cnt=0, calibrator=None, stack_mode="nav", nav_state="idle", docking_active=False), SimpleNamespace(_starting=True))[2]["_status"], 409)

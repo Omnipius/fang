@@ -60,21 +60,16 @@ def _resolved_bridge_target(mgr=None) -> tuple:
     return (ov_h or ROBOT_HOST), (BRIDGE_SWITCH if ov_sw is None else ov_sw)
 
 
-def _turn_off_unbound_bridge(host: str) -> bool:
+def _http_switch_off_opt_in(host: str) -> bool:
     from kinematics_calibrator_helpers import esphome_http_switch, esphome_http_switch_enabled
-    if not SUPERVISOR_TOKEN and esphome_http_switch_enabled():
-        esphome_http_switch(host, "turn_off")
-    return True
+    return bool(esphome_http_switch(host, "turn_off")) if esphome_http_switch_enabled() else True
 
 
 def _turn_bridge_switch_off(logger, mgr=None) -> bool:
     """Fail-safe turn off the ESPHome bridge switch if disengage RPC timed out."""
     host, sw = _resolved_bridge_target(mgr)
-    if not sw:
-        return _turn_off_unbound_bridge(host)
-    if not SUPERVISOR_TOKEN:
-        from kinematics_calibrator_helpers import esphome_http_switch
-        return bool(esphome_http_switch(host, "turn_off"))
+    if not sw or not SUPERVISOR_TOKEN:
+        return _http_switch_off_opt_in(host)
     try:
         supervisor_request("POST", "/core/api/services/switch/turn_off", SUPERVISOR_TOKEN, {"entity_id": sw}, timeout=5.0)
         return True

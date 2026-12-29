@@ -2700,8 +2700,9 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
     float ry_w = -side_s * (py_w + laser_y_offset);
     const float x_lo = -(turret_to_rear_m() + 0.09f);
     const float x_hi = turret_to_front_m() + 0.08f;
+    const float eff_hw = chassis_eff_half_w();
     if (px_w >= x_lo && px_w <= x_hi &&
-        ry_w >= (d_half_w - 0.02f) && ry_w <= (d_half_w + 0.28f) &&
+        ry_w >= (eff_hw - 0.02f) && ry_w <= (eff_hw + 0.28f) &&
         n_rw < 64) {
       rw_px[n_rw] = px_w;
       rw_ry[n_rw] = ry_w;
@@ -2776,6 +2777,7 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
   float intr_x_max = t_front + 0.08f;
   int step_hits_fit = 0;
   int step_hits_nofit = 0;
+  const float eff_hw = chassis_eff_half_w();
   const float fb_x_min = fmaxf(0.05f, t_front - 0.02f);
   const float intr_x_min = fmaxf(0.08f, t_front - 0.02f);
   const float step_x_min = fmaxf(0.10f, t_front - 0.01f);
@@ -2790,37 +2792,35 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
     float px = (px_raw + py_raw * u) * inv_s;
     float py = (py_raw - px_raw * u) * inv_s;
     float by_body = py + laser_y_offset;
-    float sym_lim = chassis_eff_half_w() - 0.005f;
-    if (fabsf(by_body) <= sym_lim) {
-      float sym_px = px;
-      bool sym_ok = (px > fb_x_min);
-      if (chassis_is_round) {
-        float bx_body = px + laser_x_offset;
-        float r_b = chassis_eff_half_w();
-        float arc_x = sqrtf(fmaxf(0.0f, r_b * r_b - by_body * by_body));
-        sym_px = t_front + (bx_body - arc_x);
-        sym_ok = (bx_body > 0.0f && sym_px > fb_x_min);
-      }
-      if (sym_ok && sym_px < lds_scan_front_box_sym) lds_scan_front_box_sym = sym_px;
+    float eff_px = px;
+    bool eff_fwd = (px > fb_x_min);
+    if (chassis_is_round) {
+      float bx_body = px + laser_x_offset;
+      float arc_x = sqrtf(fmaxf(0.0f, eff_hw * eff_hw - by_body * by_body));
+      eff_px = t_front + (bx_body - arc_x);
+      eff_fwd = (bx_body > 0.0f && eff_px > fb_x_min);
+    }
+    if (fabsf(by_body) <= (eff_hw - 0.005f) && eff_fwd && eff_px < lds_scan_front_box_sym) {
+      lds_scan_front_box_sym = eff_px;
     }
     float ry_pt = -side_s * (py + laser_y_offset);
-    float fb_wall_max = (px > fmaxf(0.06f, t_front - 0.105f)) ? (d_half_w - 0.022f) : (d_half_w - 0.004f);
-    if (px > fb_x_min && ry_pt <= fb_wall_max && ry_pt >= -(d_half_w + 0.010f)) {
-      if (px < lds_scan_front_box_nofit) lds_scan_front_box_nofit = px;
+    float fb_wall_max = (px > fmaxf(0.06f, t_front - 0.105f)) ? (eff_hw - 0.022f) : (eff_hw - 0.004f);
+    if (eff_fwd && ry_pt <= fb_wall_max && ry_pt >= -(eff_hw + 0.010f)) {
+      if (eff_px < lds_scan_front_box_nofit) lds_scan_front_box_nofit = eff_px;
       bool on_side_wall = (lds_edge_fit_valid && wall_sensor_side != 0 && ry_pt > 0.05f &&
                            (ry_pt >= (lds_edge_fit_ry_zero + lds_edge_fit_slope * px) - 0.025f));
-      if (!on_side_wall && px < lds_scan_front_box_fit) lds_scan_front_box_fit = px;
+      if (!on_side_wall && eff_px < lds_scan_front_box_fit) lds_scan_front_box_fit = eff_px;
     }
     if (wall_sensor_side != 0 && px >= intr_x_min && px <= intr_x_max &&
-        ry_pt >= (d_half_w - 0.045f) && ry_pt <= (d_half_w - 0.002f)) {
-      if (ry_pt <= (d_half_w - 0.004f)) lds_scan_fr_intrude_nofit++;
+        ry_pt >= (eff_hw - 0.045f) && ry_pt <= (eff_hw - 0.002f)) {
+      if (ry_pt <= (eff_hw - 0.004f)) lds_scan_fr_intrude_nofit++;
       if (lds_edge_fit_valid && ry_pt < (lds_edge_fit_ry_zero + lds_edge_fit_slope * px) - 0.022f) {
         lds_scan_fr_intrude_fit++;
       }
     }
     if (wall_sensor_side != 0 && px >= step_x_min && px <= step_x_max &&
-        ry_pt >= (d_half_w - 0.065f) && ry_pt <= (d_half_w + 0.012f)) {
-      if (!lds_scan_fr_step_nofit && px <= close_x_max && ry_pt <= (d_half_w - 0.004f)) {
+        ry_pt >= (eff_hw - 0.065f) && ry_pt <= (eff_hw + 0.012f)) {
+      if (!lds_scan_fr_step_nofit && px <= close_x_max && ry_pt <= (eff_hw - 0.004f)) {
         step_hits_nofit++;
         if (step_hits_nofit >= 2) lds_scan_fr_step_nofit = true;
       }

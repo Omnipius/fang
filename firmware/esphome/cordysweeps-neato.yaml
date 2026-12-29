@@ -23,7 +23,7 @@ substitutions:
 packages:
   board: !include boards/esp32c6.yaml
   # board: !include boards/esp32.yaml
-  # board: !include boards/esp32c3.yaml
+  # board: !include boards/esp32c3.yaml  # Override uart_tx/uart_rx (GPIO16/17 are SPI flash pins on ESP32-C3; e.g. GPIO21/GPIO20)
   # board: !include boards/esp32s3.yaml
 
 esphome:

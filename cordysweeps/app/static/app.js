@@ -497,8 +497,13 @@ function handleCallApiError(url, e, silentToast = false) {
   if (e?.status === 409) void poll();
   return { success: false, error: msg, message: msg, status: e?.status };
 }
+function formatFailMsg(url, r) {
+  const base = r.message || r.error || `Action failed (${url})`;
+  const hasDockErr = r.docking === false && r.dock_error && !base.includes(r.dock_error);
+  return hasDockErr ? `${base} — ${r.dock_error}` : base;
+}
 function handleCallApiFail(url, r, silentToast) {
-  const msg = r.message || r.error || `Action failed (${url})`;
+  const msg = formatFailMsg(url, r);
   setFoot(msg);
   if (!silentToast) showToast(msg);
 }
@@ -689,9 +694,9 @@ function setBtnTitle(id, title) {
   if (el) el.title = title;
 }
 function dockBtnTitle(f, dockDis) {
+  if (f.docking || busyIds.has('btn_dock')) return 'Returning to dock...';
   if (!dockDis) return 'Send the robot back to its charging dock';
   if (f.dockedEngaged) return 'Robot is already on the dock';
-  if (f.docking) return 'Returning to dock...';
   return busyLockMsg('returning to dock');
 }
 function pauseBtnTitle(msState, canPause) {
@@ -753,8 +758,9 @@ function busyLockMsg(action) {
   if (floorSwitchInFlight || floorReloadDirty || deleteOpInFlight) return `Wait for floor reload or delete operation to finish before ${action}`;
   return `Stop active job before ${action}`;
 }
-function floorDeleteTitle(floorLocked, inactiveCount, totalCount = knownFloors.length) {
+function floorDeleteTitle(floorLocked, inactiveCount, totalCount = knownFloors.length, hasActive = true) {
   if (floorLocked) return busyLockMsg('deleting floors');
+  if (!hasActive) return 'Floor list unavailable';
   if (totalCount <= 1) return 'Add another floor before deleting';
   return inactiveCount > 0 ? 'Delete an inactive floor' : 'Switch to another floor before deleting';
 }
@@ -764,7 +770,7 @@ function floorRenameTitle(floorLocked, hasActive) {
 }
 function syncFloorDeleteButton() {
   const btn = document.getElementById('btn_floor_del');
-  const floorLocked = floorSwitchInFlight || robotActionsBusy;
+  const floorLocked = floorSwitchInFlight || floorReloadDirty || robotActionsBusy;
   const hasActive = knownFloors.some((fl) => fl.id === activeFloorId);
   setBtnDisabled('btn_floor_add', floorLocked);
   setBtnTitle('btn_floor_add', floorLocked ? busyLockMsg('adding floors') : 'Add a new floor');
@@ -773,7 +779,7 @@ function syncFloorDeleteButton() {
   if (!btn) return;
   const inactiveCount = hasActive ? knownFloors.filter((fl) => fl.id !== activeFloorId).length : 0;
   setBtnDisabled('btn_floor_del', inactiveCount === 0 || floorLocked);
-  btn.title = floorDeleteTitle(floorLocked, inactiveCount, knownFloors.length);
+  btn.title = floorDeleteTitle(floorLocked, inactiveCount, knownFloors.length, hasActive);
 }
 function isCalibOn() {
   return activeCalibFlag || !!st.calib_active || isAutoCalBusy();
@@ -826,10 +832,18 @@ function robotEditTitle(busy, hasActive) {
   if (busy) return busyLockMsg('editing the active robot');
   return hasActive ? 'Edit active robot' : 'Robot profiles unavailable';
 }
+const ROBOT_ACTION_TITLES = [
+  ['btn_robot_add', 'adding robots', 'Add a new robot profile'],
+  ['btn_calib', 'calibrating robot', 'Open robot calibration'],
+  ['btn_tuning', 'editing robot tuning', 'Open robot tuning settings'],
+  ['btn_onboard_calib', 'calibrating robot', 'Open robot calibration'],
+];
 function syncRobotAddBtn() {
-  const addDis = floorSwitchInFlight || deleteOpInFlight;
-  ['btn_calib', 'btn_tuning', 'btn_onboard_calib', 'btn_robot_add'].forEach((id) => setBtnDisabled(id, addDis));
-  setBtnTitle('btn_robot_add', addDis ? busyLockMsg('adding robots') : 'Add a new robot profile');
+  const addDis = floorSwitchInFlight || floorReloadDirty || deleteOpInFlight;
+  ROBOT_ACTION_TITLES.forEach(([id, action, idleTitle]) => {
+    setBtnDisabled(id, addDis);
+    setBtnTitle(id, addDis ? busyLockMsg(action) : idleTitle);
+  });
 }
 function syncRobotActionButtons() {
   const onlyOne = (Array.isArray(robotsData.robots) ? robotsData.robots : []).length <= 1;
@@ -1286,12 +1300,12 @@ async function switchFloor(floorId) {
   }
 }
 function floorPromptInvalid(name, myEp) {
-  return !name || !name.trim() || floorSwitchInFlight || robotActionsBusy || floorChangedAbort(myEp);
+  return !name || !name.trim() || floorSwitchInFlight || floorReloadDirty || robotActionsBusy || floorChangedAbort(myEp);
 }
 async function createFloor() {
   closeMenus();
   const myEp = pollEpoch;
-  if (floorSwitchInFlight || robotActionsBusy) return;
+  if (floorSwitchInFlight || floorReloadDirty || robotActionsBusy) return;
   const name = await showUiDialog('Add Floor', 'Name for the new floor:', { mode: 'prompt', value: 'Upstairs' });
   if (floorPromptInvalid(name, myEp)) return;
   const res = await callApi('api/floors', { name: name.trim() });
@@ -1299,7 +1313,7 @@ async function createFloor() {
 }
 async function renameFloor() {
   const sel = document.getElementById('floor_select'), fid = sel?.value;
-  if (!fid || floorSwitchInFlight || robotActionsBusy) return;
+  if (!fid || floorSwitchInFlight || floorReloadDirty || robotActionsBusy) return;
   closeMenus();
   const myEp = pollEpoch, curName = sel.options?.[sel.selectedIndex]?.textContent || fid;
   const name = await showUiDialog('Rename Floor', 'New floor name:', { mode: 'prompt', value: curName });
@@ -1316,7 +1330,7 @@ function inactiveFloorsList() {
     ? knownFloors.filter((fl) => fl.id !== activeFloorId) : [];
 }
 function deleteActionBlocked() {
-  return floorSwitchInFlight || robotActionsBusy || deleteOpInFlight;
+  return floorSwitchInFlight || floorReloadDirty || robotActionsBusy || deleteOpInFlight;
 }
 async function runLockedDelete(fn) {
   deleteOpInFlight = true;
@@ -1542,11 +1556,15 @@ async function ensureOptionalStartupLists() {
 function resetRobotsBackoffIfRecovered(hadCoreFail) {
   if (hadCoreFail && metaLoaded && zonesLoaded) robotsRetryAfter = 0;
 }
+async function loadCoreStartupAssets() {
+  if (floorReloadDirty) return;
+  if (!metaLoaded) await loadMeta();
+  if (!zonesLoaded) await refreshZones();
+}
 async function ensureStartupLoaded() {
   const hadCoreFail = !metaLoaded || !zonesLoaded;
   try {
-    if (!metaLoaded) await loadMeta();
-    if (!zonesLoaded && !floorReloadDirty) await refreshZones();
+    await loadCoreStartupAssets();
   } catch (e) {
     startupLoadError = `Startup load error: ${e.message || e}`;
     setApiBanner(startupLoadError);
@@ -1592,14 +1610,22 @@ async function syncZonesVersionFromPoll(ep) {
   const ok = (prevVer >= 0 || zver > 0) ? await refreshZones() : true;
   if (ok) commitSyncedZonesVer(zver, prevVer, ep);
 }
+async function ensureFloorStep(needed, loader, ep) {
+  if (!needed) return true;
+  return (await loader()) && ep === pollEpoch;
+}
+async function loadMissingFloorAssets(switched, newEpoch) {
+  if (!(await ensureFloorStep(switched || !floorsLoaded, loadFloors, newEpoch))) return false;
+  if (!(await ensureFloorStep(!metaLoaded, loadMeta, newEpoch))) return false;
+  return ensureFloorStep(!zonesLoaded, refreshZones, newEpoch);
+}
 async function reloadActiveFloorFromPoll() {
-  resetFloorUiState();
+  const switched = !floorReloadDirty;
+  if (switched) resetFloorUiState();
   const newEpoch = pollEpoch;
   floorReloadDirty = true;
   syncButtonStates();
-  if (!(await loadFloors()) || newEpoch !== pollEpoch) return null;
-  if (!(await loadMeta()) || newEpoch !== pollEpoch) return null;
-  if (!(await refreshZones()) || newEpoch !== pollEpoch) return null;
+  if (!(await loadMissingFloorAssets(switched, newEpoch))) return null;
   floorReloadDirty = false;
   syncButtonStates();
   refreshMapImg(buildMapUrl('t=' + Date.now()));

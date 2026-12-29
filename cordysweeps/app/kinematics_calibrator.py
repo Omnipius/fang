@@ -13,7 +13,7 @@ from ha_supervisor import supervisor_request
 from chassis_geom import chassis_half_w_m, laser_y_offset_m, normalize_wall_sensor, turret_extent_front_m, turret_extent_rear_m
 from kinematics_calibrator_helpers import (
     apply_env_kinematics_defaults, coerce_kin_field, coerce_value, draft_half_w_mm, drain_socket_once,
-    esphome_http_switch, format_geom2_fields, lds_tuple_valid, mirror_json_atomic,
+    esphome_http_switch, esphome_http_switch_enabled, format_geom2_fields, lds_tuple_valid, mirror_json_atomic,
     parse_kv_entry, read_wall_sensor_sample, recv_chunk_into, require_wheel_positions, resolved_kin_paths,
     safe_send_close_cmd, sync_derived_turret_dims, try_connect_once, try_load_json_file,
     wall_lds_mm_window,
@@ -216,7 +216,8 @@ class KinematicsCalibrator:
         if self.bridge_switch_entity and self.sup_token:
             supervisor_request("POST", f"/core/api/services/switch/{action}", self.sup_token, {"entity_id": self.bridge_switch_entity}, timeout=8.0)
             return
-        esphome_http_switch(self.robot_host, action)
+        if esphome_http_switch_enabled():
+            esphome_http_switch(self.robot_host, action)
 
     def _parse_kv_fn(self, text: str) -> dict:
         return _parse_kv(text)
