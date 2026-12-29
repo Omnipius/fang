@@ -4,6 +4,7 @@
 
 import inspect
 import math
+import os
 import threading
 import time
 import types
@@ -161,7 +162,8 @@ class DockingAndBatteryTests(unittest.TestCase):
             mission_helpers.time.monotonic = lambda: _fake_mono_tick(fake_t)
             try:
                 from web import config as web_cfg
-                with patch.object(battery_cal, "BATT_PROFILE", "neato_d3_liion_degraded"), \
+                with patch.dict(os.environ, {"SUPERVISOR_TOKEN": "tok"}), \
+                     patch.object(battery_cal, "BATT_PROFILE", "neato_d3_liion_degraded"), \
                      patch.object(web_cfg, "BRIDGE_SWITCH", "switch.neato_vacuum_nav2_bridge"):
                     self.assertTrue(runner._recharge_and_resume("test_reason"))
             finally:

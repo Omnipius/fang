@@ -377,7 +377,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
           clear_aux();
           uint32_t lds_age_lim = lds_fresh_window_ms();
           bool lds_fresh_fwd = (last_lds_ms > 0 && (now_ms - last_lds_ms) < lds_age_lim);
-          if (lds_fresh_fwd && lds_front_lunge_clear(0.10f)) {
+          if (bmask == 0 && lds_fresh_fwd && lds_front_lunge_clear(0.10f)) {
             rear_clear_until_ms = now_ms + 1400;
             drop_clear_is_fwd = true;
             last_motion_ms = now_ms;
@@ -401,7 +401,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
         clear_aux();
         uint32_t lds_age_lim = lds_fresh_window_ms();
         bool lds_fresh_rot = (last_lds_ms > 0 && (now_ms - last_lds_ms) < lds_age_lim);
-        bool rot_clear = lds_fresh_rot && lds_rotate_unwind_clear(0.04f);
+        bool rot_clear = (bmask == 0) && lds_fresh_rot && lds_rotate_unwind_clear(0.04f);
         if (rot_clear) {
           rear_clear_until_ms = now_ms + 1400;
           drop_clear_is_fwd = true;
@@ -427,7 +427,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
         clear_aux();
         uint32_t lds_age_lim = lds_fresh_window_ms();
         bool lds_fresh = (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_age_lim));
-        if (lds_fresh && lds_rear_retract_clear(0.10f)) {
+        if ((bmask & 48) == 0 && lds_fresh && lds_rear_retract_clear(0.10f)) {
           rear_clear_until_ms = now_ms + 1400;
           drop_clear_is_fwd = false;
           last_motion_ms = now_ms;

@@ -327,6 +327,28 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
             fw50 = f.read()
         self.assertIn("bool is_single_drop_recovery =", fw50)
         self.assertIn("(raw_wheel_drop && !is_single_drop_recovery)", fw50)
+        self.assertIn("bool bump_blocks_recovery =", fw50)
+        self.assertIn("!bump_blocks_recovery", fw50)
+        self.assertIn("if (bmask == 0 && lds_fresh_fwd && lds_front_lunge_clear(0.10f)) {", fw20)
+        self.assertIn("bool rot_clear = (bmask == 0) && lds_fresh_rot && lds_rotate_unwind_clear(0.04f);", fw20)
+        self.assertIn("if ((bmask & 48) == 0 && lds_fresh && lds_rear_retract_clear(0.10f)) {", fw20)
+        # poll_recharge_reading skips HA wait on ros2_cmd_vel or unconfigured HA target
+        hb, hg = MagicMock(), MagicMock()
+        r_ev = SimpleNamespace(mgr=sm_r2, cancel_ev=MagicMock())
+        with patch.dict(os.environ, {"NEATO_ROBOT_BACKEND": "ros2_cmd_vel", "SUPERVISOR_TOKEN": ""}, clear=False):
+            self.assertIsNone(mho.poll_recharge_reading(r_ev, os, float, str, lambda x: x, MagicMock(), hg, hb))
+        with patch.dict(os.environ, {"NEATO_ROBOT_BACKEND": "ros2_cmd_vel", "SUPERVISOR_TOKEN": "tok", "NEATO_ENTITY_FUEL_SENSOR": ""}, clear=False):
+            self.assertIsNone(mho.poll_recharge_reading(r_ev, os, float, str, lambda x: x, MagicMock(), hg, hb))
+        hb.assert_not_called(); hg.assert_not_called(); r_ev.cancel_ev.wait.assert_not_called()
+        with patch.dict(os.environ, {"NEATO_ROBOT_BACKEND": "ros2_cmd_vel", "SUPERVISOR_TOKEN": "tok", "NEATO_ENTITY_FUEL_SENSOR": "sensor.vac_bat"}, clear=False):
+            r_ev.cancel_ev.wait.return_value = False
+            self.assertEqual(mho.poll_recharge_reading(r_ev, os, float, str, lambda x: x, lambda *_a: "sensor.vac_bat", lambda _e: "64", hb), (64.0, 64.0, "64"))
+        # Same-shape normalize_kin_updates clears Neato defaults on round/rect while keeping valid base_kin
+        rnd_same = normalize_kin_updates({"chassis_shape": "round"}, {"d_half_w": 0.18})
+        self.assertEqual((rnd_same["blind_sectors_deg"], rnd_same["lds_lat_offset_m"], rnd_same["laser_x_offset"], rnd_same["laser_y_offset"], rnd_same["chassis_radius_m"]), ([], 0.0, 0.0, 0.0, 0.18))
+        rect_same = normalize_kin_updates({"chassis_shape": "rect"}, {"d_half_w": 0.18})
+        self.assertEqual((rect_same["blind_sectors_deg"], rect_same["lds_lat_offset_m"]), ([], 0.0))
+        self.assertEqual(normalize_kin_updates({"chassis_shape": "round", "blind_sectors_deg": [[170, 190]]}, {"blind_sectors_deg": "bad"})["blind_sectors_deg"], [[170, 190]])
 
 
 if __name__ == "__main__":

@@ -344,8 +344,14 @@ def _should_poll_tcp(runner, os_mod) -> bool:
     return (not _has_sup_token(os_mod)) or (not _has_ha_fuel_target(mgr, os_mod))
 
 
+def _has_ha_recharge_target(runner, os_mod) -> bool:
+    return _has_sup_token(os_mod) and _has_ha_fuel_target(getattr(runner, "mgr", None), os_mod)
+
+
 def poll_recharge_reading(runner, os_mod, parse_float, norm_state, valid_fuel, ha_entity_for, ha_get_state, ha_press_button):
     """Fetch (raw_fuel, charger_ma, chg_s) via HA Supervisor when configured, else direct TCP."""
     if _should_poll_tcp(runner, os_mod):
         return _tcp_recharge_reading(runner, parse_float, valid_fuel)
+    if not _has_ha_recharge_target(runner, os_mod):
+        return None
     return _ha_recharge_reading(runner, parse_float, norm_state, valid_fuel, ha_entity_for, ha_get_state, ha_press_button)

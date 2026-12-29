@@ -162,7 +162,8 @@ class EntityAndBatteryConfigTests(unittest.TestCase):
             "binary_sensor.upstairs_bot_charging_active": "on",
         }
         pressed = []
-        with patch.object(web_cfg, "BRIDGE_SWITCH", "switch.upstairs_bot_nav2_bridge"), \
+        with patch.dict(os.environ, {"SUPERVISOR_TOKEN": "tok"}), \
+             patch.object(web_cfg, "BRIDGE_SWITCH", "switch.upstairs_bot_nav2_bridge"), \
              patch("web.mission_helpers._ha_press_button", side_effect=lambda e: pressed.append(e) or True), \
              patch("web.mission_helpers._ha_get_state", side_effect=lambda e: states.get(e, "")):
             done = runner._poll_recharge_done(80.0, elapsed_s=60.0)
