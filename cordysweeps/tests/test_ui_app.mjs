@@ -5237,5 +5237,12 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   fdFb.focus = () => { fdCtx.sandbox.document.activeElement = fdFb; };
   fdCtx.sandbox.document.activeElement = fdCancel;
   assert.equal(fdCtx.sandbox.fallbackFocusEl(), fdFb);
+  // makeToggleZoneRow includes visible ON/OFF text in aria-label (WCAG 2.5.3)
+  const tzRowOn = fdCtx.sandbox.makeToggleZoneRow({ id: 'k1', name: 'Rug', enabled: true }, 'Keep-Out', 'keepout', () => {}, () => {});
+  assert.equal(tzRowOn.children[2].getAttribute('aria-label'), 'Disable Rug (ON)');
+  const tzRowOff = fdCtx.sandbox.makeToggleZoneRow({ id: 'k2', name: 'Rug', enabled: false }, 'Keep-Out', 'keepout', () => {}, () => {});
+  assert.equal(tzRowOff.children[2].getAttribute('aria-label'), 'Enable Rug (OFF)');
+  // menuModalFocusTarget skips disabled modal fallback button
+  assert.equal(fdCtx.sandbox.menuModalFocusTarget(fdFb), fdFb);
   }
 });

@@ -470,7 +470,8 @@ class EspTransportMixin:
         self.uart_dead_ev.clear()
         self.stalled_ev.clear()
         self.uart_recoveries += 1
-        if not getattr(self, "cliff_active", False): self.set_motion_profile(saved_profile)
+        from driver.dock_controller_helpers import dock_hazard_active
+        if not dock_hazard_active(self): self.set_motion_profile(saved_profile)
         self._restore_tier2_motors(saved_vac, saved_brush, saved_side_brush)
         self._wait_fresh_scan(timeout=4.0)
         self.publish_initial_pose(saved_amcl[0], saved_amcl[1], saved_amcl[2])
@@ -487,13 +488,13 @@ class EspTransportMixin:
                 self.last_error = f"UART link unrecoverable: {exc}"; self.get_logger().error(self.last_error); self._handle_disconnect(); return False
     def _recover_uart_link(self, request_esp: bool = False) -> bool:
         """Gracefully recover mainboard UART sync via Tier-1 ESP resync or Tier-2 bridge reconnect."""
-        if getattr(getattr(self, "backend", None), "uses_nav2_controller", False):
-            self.last_error = "UART recovery is not supported on ros2_cmd_vel backend"; return False
+        from driver.dock_controller_helpers import uart_recover_aborted, uart_recover_blocked_msg
+        if (blk := uart_recover_blocked_msg(self)): self.last_error = blk; self.vacuum_on = self.brush_on = self.side_brush_on = False; return False
         self.get_logger().warning("[UART_RECOVER] Starting Tier-1 in-bridge UART recovery"); self.uart_fault_active = True
         if self._wait_uart_tier1(request_esp):
             self.uart_fault_active = False; self.uart_fault_ev.clear(); self.stalled_ev.clear()
             self._wait_fresh_scan(timeout=4.0); self._auto_relocalize_if_drifted(force_global=False); self._clear_costmaps()
             self.get_logger().info("[UART_RECOVER] Tier-1 recovery succeeded"); return True
-        if self.goal_cancel_ev.is_set():
+        if uart_recover_aborted(self):
             self.uart_fault_active = False; self.vacuum_on = self.brush_on = self.side_brush_on = False; self.uart_fault_ev.clear(); return False
         return self._recover_uart_tier2()

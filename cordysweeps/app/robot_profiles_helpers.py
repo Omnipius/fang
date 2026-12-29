@@ -331,7 +331,8 @@ def prepare_kin_shape_transition(out: dict, prev_shape: str, updates: dict, base
 def _mgr_synced_target(mgr):
     if mgr is None or not getattr(mgr, "_robot_target_synced", False):
         return None
-    sw = "" if getattr(mgr, "robot_backend", "") == "ros2_cmd_vel" else getattr(mgr, "bridge_switch_entity", None)
+    from robot_tuning_env import normalize_robot_backend
+    sw = "" if normalize_robot_backend(getattr(mgr, "robot_backend", "")) == "ros2_cmd_vel" else getattr(mgr, "bridge_switch_entity", None)
     return (getattr(mgr, "robot_host", None), getattr(mgr, "robot_port", None), sw)
 
 

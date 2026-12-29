@@ -14,8 +14,8 @@ from web.mission_phase_helpers import can_final_dock, next_drive_wp
 from web.mission_phases import _line_start_for_wp
 from web.mission_phases_helpers import scaled_wp_clr
 from web.mission_stripes_helpers import (
-    build_mission_run_record, empty_replan_candidates, ensure_dock_engaged_impl,
-    fault_code_from_msg, finalize_remap_auto_save, finalize_remap_no_save,
+    build_mission_run_record, classify_mission_fault_code, empty_replan_candidates, ensure_dock_engaged_impl,
+    finalize_remap_auto_save, finalize_remap_no_save,
     finalize_remap_save_impl, furn_drive_dist, handle_stripe_fault_impl,
     handle_stripe_non_ok_impl, handle_stripe_pause_impl, handle_stripe_rotate_fault_impl, is_brush_snag_retry, is_clean_stripe_done,
     is_lane_stepover, is_remap_stack, live_pose_xy_from_status, prepare_furn_step_impl,
@@ -53,18 +53,8 @@ def _stripe_lookahead_wps(stripes: list, idx: int, max_wps: int = 6) -> list:
     return out
 
 
-def _default_fault_label(final_state: str) -> str:
-    return "MISSION_ERROR" if final_state == "error" else "ROBOT_FAULT"
-
-
-def _classify_fault_code(final_state: str, final_msg: str, wheel_drops: bool):
-    if final_state not in ("fault", "error"):
-        return None
-    low = final_msg.lower()
-    if "wheel_drop" in low or wheel_drops:
-        return "WHEEL_DROP"
-    code = fault_code_from_msg(low)
-    return code if code is not None else _default_fault_label(final_state)
+def _classify_fault_code(final_state: str, final_msg: str, wheel_drops: bool, cliff_active: bool = False):
+    return classify_mission_fault_code(final_state, final_msg, wheel_drops, cliff_active)
 
 
 class MissionStripesMixin:
@@ -461,7 +451,7 @@ class MissionStripesMixin:
             battery_end_pct = float(self.mgr.latest_status.get("fuel_pct") or 0.0)
         overall = summarize_run_motion(rs["room_metrics"])
         self.mgr.last_motion_summary = overall
-        self._save_run_and_publish(rs, battery_end_pct, overall, _classify_fault_code(rs["final_state"], rs["final_msg"], bool(self.mgr.latest_status.get("wheel_drops"))))
+        self._save_run_and_publish(rs, battery_end_pct, overall, _classify_fault_code(rs["final_state"], rs["final_msg"], bool(self.mgr.latest_status.get("wheel_drops")), bool(self.mgr.latest_status.get("cliff_active"))))
 
     def _try_commit_furniture(self) -> bool:
         return try_commit_furniture_impl(self.mgr)
@@ -491,7 +481,7 @@ class MissionStripesMixin:
         from web.config import status_hazard_active; wheel_drops = status_hazard_active(self.mgr.latest_status)
         if not can_final_dock(rs, self.cancel_ev.is_set(), wheel_drops, mgr=self.mgr):
             if rs.get("remap_mode") and rs.get("final_state") in ("done", "partial_low_batt"):
-                from web.mission_stripes_helpers import finalize_remap_skipped_dock; finalize_remap_skipped_dock(self, rs, wheel_drops)
+                from web.mission_stripes_helpers import finalize_remap_skipped_dock; finalize_remap_skipped_dock(self, rs, bool(self.mgr.latest_status.get("wheel_drops")), bool(self.mgr.latest_status.get("cliff_active")))
             return
         if not self._ensure_dock_engaged(rs):
             return

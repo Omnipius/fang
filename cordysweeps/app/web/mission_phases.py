@@ -147,7 +147,7 @@ class MissionPhasesMixin:
         if cur.get("engaged"):
             return True
         pre_snap = self.mgr.capture_snapshot()
-        if cur.get("wheel_drops") or not self._ensure_engaged(max_tries=2):
+        if (cur.get("wheel_drops") or cur.get("cliff_active")) or not self._ensure_engaged(max_tries=2):
             rs["fault_snapshot"] = pre_snap
             return self._abort(rs, "fault", f"Stopped before {zname} (fault)")
         return True

@@ -143,6 +143,8 @@ def _apply_mains_summary(out: dict, saw_supply: bool, any_online: bool) -> None:
 
 
 def _apply_voltage_ps(out: dict, ps_dir: str) -> None:
+    if _read_int_file(os.path.join(ps_dir, "online"), 0) != 1:
+        return
     uv = _read_int_file(os.path.join(ps_dir, "voltage_now"), 0)
     if uv > 0 and out["ext_pwr"] == 1:
         out["vext_v"] = round(uv / 1_000_000.0, 2)
@@ -218,8 +220,8 @@ def _parse_scan_msg(msg: dict):
     pts = msg.get("points")
     if not isinstance(pts, list):
         return _INVALID
-    out = (_parse_scan_pair(p) for p in pts)
-    return [pair for pair in out if pair is not None]
+    pairs = list(filter(None, map(_parse_scan_pair, pts)))
+    return _INVALID if (pts and not pairs) else pairs
 
 
 def _merge_msg_key(dst: dict, k: str, raw, default) -> None:

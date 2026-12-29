@@ -41,7 +41,8 @@ def battery_glitch_hit(last_good: float, fuel: float, streak: int) -> bool:
 
 
 def engage_blocked(runner) -> bool:
-    return bool(runner.cancel_ev.is_set() or runner.mgr.latest_status.get("wheel_drops"))
+    from web.config import status_hazard_active
+    return bool(runner.cancel_ev.is_set() or status_hazard_active(runner.mgr.latest_status))
 
 
 def _resolve_dock_xy(dock_xy) -> tuple:

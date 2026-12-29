@@ -26,7 +26,7 @@ def _err_resp(exc: Exception):
 
 
 def _cal_bridge_switch_for(robot: dict) -> str:
-    return "" if str(robot.get("robot_backend") or "") == "ros2_cmd_vel" else str(robot.get("bridge_switch_entity") or "").strip()
+    from robot_tuning_env import normalize_robot_backend; return "" if normalize_robot_backend(robot.get("robot_backend"), robot.get("model", "")) == "ros2_cmd_vel" else str(robot.get("bridge_switch_entity") or "").strip()
 
 
 def _apply_cal_target_fields(calibrator, robot: dict, clear_draft: bool = False) -> None:

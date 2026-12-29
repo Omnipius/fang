@@ -266,6 +266,16 @@ def tier2_restore_blocked(drv) -> bool:
     return (not getattr(drv, "_tier2_sensors_verified", True)) or dock_hazard_active(drv) or _tier2_power_active(drv)
 
 
+def uart_recover_blocked_msg(drv) -> str:
+    if getattr(getattr(drv, "backend", None), "uses_nav2_controller", False):
+        return "UART recovery is not supported on ros2_cmd_vel backend"
+    return "UART recovery blocked by safety hazard" if dock_hazard_active(drv) else ""
+
+
+def uart_recover_aborted(drv) -> bool:
+    return bool(drv.goal_cancel_ev.is_set() or dock_hazard_active(drv))
+
+
 def _dock_hazard_abort_code(owner) -> str:
     if getattr(owner, "wheel_drops", False):
         return "WHEEL_DROP"

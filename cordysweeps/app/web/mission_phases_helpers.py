@@ -76,7 +76,9 @@ def is_edge_drive_skip(end_corner: bool, c_pose, target_wp: dict, ring: list, ta
 
 
 def edge_fault_reason(mgr) -> str:
-    return "wheel_drop" if mgr.latest_status.get("wheel_drops") else "offline"
+    if mgr.latest_status.get("wheel_drops"):
+        return "wheel_drop"
+    return "cliff" if mgr.latest_status.get("cliff_active") else "offline"
 
 
 def cancel_or_ok(cancel_ev) -> str:

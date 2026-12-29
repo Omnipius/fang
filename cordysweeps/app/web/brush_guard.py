@@ -294,7 +294,8 @@ class BrushGuard:
 
     @staticmethod
     def _sensor_allows_stall_check(s: dict) -> bool:
-        return not bool(s.get("wheel_drops")) and s.get("brush_on") is not False and int(s.get("ext_pwr") or 0) == 0
+        from web.config import status_hazard_active
+        return not status_hazard_active(s) and s.get("brush_on") is not False and int(s.get("ext_pwr") or 0) == 0
 
     def _stall_check_eligible(self, runner, s: dict, brush_enabled: bool, now: float) -> bool:
         if not self._brush_active_and_engaged(runner, s, brush_enabled):

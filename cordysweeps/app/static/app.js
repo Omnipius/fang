@@ -2720,7 +2720,7 @@ function makeToggleZoneRow(item, fallbackName, kind, onToggle, onDel) {
   rbtn.setAttribute('data-focus-key', `${kind}:${item.id}:rename`);
   rbtn.onclick = () => renameToggleZone(kind, item, fallbackName);
   const tbtn = document.createElement('button'); tbtn.className = on ? 'ok sm' : 'sm'; tbtn.textContent = on ? 'ON' : 'OFF';
-  tbtn.setAttribute('aria-label', `${on ? 'Disable' : 'Enable'} ${label}`);
+  tbtn.setAttribute('aria-label', `${on ? 'Disable' : 'Enable'} ${label} (${on ? 'ON' : 'OFF'})`);
   tbtn.setAttribute('data-focus-key', `${kind}:${item.id}:toggle`);
   tbtn.onclick = () => onToggle(item.id);
   const dbtn = document.createElement('button'); dbtn.className = 'danger sm'; dbtn.textContent = 'X';
@@ -3693,7 +3693,7 @@ function openCalib() {
 }
 function menuModalFocusTarget(preferred) {
   const openModal = activeModalFallbackBtn();
-  if (openModal) return openModal;
+  if (isFocusableEl(openModal)) return openModal;
   if (isFocusableEl(preferred)) return preferred;
   return document.querySelector?.('#menu_robot > summary') || document.getElementById('m_select');
 }

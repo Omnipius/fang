@@ -7,8 +7,21 @@ import math
 
 
 def fault_code_from_msg(low: str):
-    pairs = (("uart", "UART_OFFLINE"), ("offline", "ROBOT_OFFLINE"), ("disconnected", "ROBOT_OFFLINE"), ("dock", "DOCK_FAILED"))
+    pairs = (("cliff", "CLIFF"), ("uart", "UART_OFFLINE"), ("offline", "ROBOT_OFFLINE"), ("disconnected", "ROBOT_OFFLINE"), ("dock", "DOCK_FAILED"))
     return next(filter(lambda p: p[0] in low, pairs), (None, None))[1]
+
+
+def _hazard_fault_code(low: str, wheel_drops: bool, cliff_active: bool) -> str:
+    if "wheel_drop" in low or wheel_drops:
+        return "WHEEL_DROP"
+    return "CLIFF" if ("cliff" in low or cliff_active) else ""
+
+
+def classify_mission_fault_code(final_state: str, final_msg: str, wheel_drops: bool, cliff_active: bool = False):
+    if final_state not in ("fault", "error"):
+        return None
+    low = final_msg.lower()
+    return _hazard_fault_code(low, wheel_drops, cliff_active) or fault_code_from_msg(low) or ("MISSION_ERROR" if final_state == "error" else "ROBOT_FAULT")
 
 
 def stripe_lookahead_step(out: list, wp: dict, run_id, max_wps: int, same_fn) -> bool:
@@ -181,10 +194,16 @@ def _disengage_remap_safe(mgr) -> None:
         pass
 
 
-def finalize_remap_skipped_dock(runner, rs: dict, wheel_drops: bool) -> None:
+def _skip_dock_hazard_msg(wheel_drops: bool, cliff_active: bool) -> str:
     if wheel_drops:
+        return "wheel drop prevented docking"
+    return "cliff hazard prevented docking" if cliff_active else ""
+
+
+def finalize_remap_skipped_dock(runner, rs: dict, wheel_drops: bool, cliff_active: bool = False) -> None:
+    if (hmsg := _skip_dock_hazard_msg(wheel_drops, cliff_active)):
         rs["final_state"] = "fault"
-        rs["final_msg"] = f"{rs['final_msg']} — wheel drop prevented docking"
+        rs["final_msg"] = f"{rs['final_msg']} — {hmsg}"
         _checkpoint_remap_safe(runner.mgr)
         return
     if rs.get("remap_auto_save") and rs.get("entered_any_zone") and not runner.cancel_ev.is_set():
@@ -232,9 +251,15 @@ def handle_stripe_rotate_fault_impl(runner, rs: dict, ctx: dict, zname: str) -> 
     return runner._abort(rs, "fault", f"Robot offline / disconnected during {zname}")
 
 
+def _stripe_hazard_reason(status: dict) -> str:
+    if status.get("wheel_drops"):
+        return "wheel_drop"
+    return "cliff" if status.get("cliff_active") else ""
+
+
 def handle_stripe_fault_impl(runner, rs: dict, ctx: dict, zname: str) -> bool:
-    if runner.mgr.latest_status.get("wheel_drops"):
-        return runner._abort(rs, "fault", f"Stopped during {zname} (wheel_drop)", capture_snap=True)
+    if (haz := _stripe_hazard_reason(runner.mgr.latest_status)):
+        return runner._abort(rs, "fault", f"Stopped during {zname} ({haz})", capture_snap=True)
     pre_snap = runner.mgr.capture_snapshot()
     if ctx["rec_tries"] < 2 and runner._recover_disconnect(f"cleaning {zname} stripe {ctx['idx'] + 1}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="clean"):
         ctx["rec_tries"] += 1

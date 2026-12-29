@@ -34,22 +34,22 @@ class PathEventsMixin:
         ce = getattr(self, "goal_cancel_ev", None)
         return bool((ce is not None and ce.is_set()) or not getattr(self, "engaged", True) or dock_hazard_active(self))
 
-    def _send_path_ps(self, pts2: list, ps: dict):
+    def _send_path_ps(self, pts2: list, ps: dict) -> bool:
         if self._path_send_blocked():
-            return
+            return False
         if hasattr(self, "_send_goal_path"):
             self._send_goal_path(pts2, ps["yaw"], ps["has_yaw"], bool(ps.get("mid_goal")))
         elif ps.get("mid_goal"):
             self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"], mid_goal=True)
         else:
             self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"])
+        return True
 
     def _send_or_abort_replan(self, ps: dict, pts2: list, is_ideal: bool, last_was_rejoin: bool, guard_edge_s: float, guard_other_s: float, abort_check=None):
         if self._path_send_blocked() or (abort_check is not None and abort_check()):
             return self._ev_abort_status()
         self._reset_after_replan(ps, pts2, is_ideal, last_was_rejoin, guard_edge_s, guard_other_s)
-        self._send_path_ps(pts2, ps)
-        return None
+        return None if self._send_path_ps(pts2, ps) else self._ev_abort_status()
 
     def _ev_abort_status(self):
         if self.wheel_drops or getattr(self, "cliff_active", False):
@@ -206,21 +206,23 @@ class PathEventsMixin:
         bad = self._validate_bypass_pts(ps, pts2, pts2_ideal)
         if bad is not None:
             return bad
-        self._reset_after_replan(ps, pts2, pts2_ideal, False, 1.0, 8.5)
-        return self._flush_edge_hold_and_send(ps, pts2, abort_check)
+        return self._flush_edge_hold_and_send(ps, pts2, abort_check, is_ideal=pts2_ideal)
 
     def _bypass_halted(self) -> bool:
         ab_fn = getattr(self, "_recovery_aborted", None)
         return bool((callable(ab_fn) and ab_fn()) or getattr(self, "_last_recovery_snag", False))
 
-    def _flush_edge_hold_and_send(self, ps: dict, pts2: list, abort_check):
-        if abort_check():
-            return self._ev_abort_status()
+    def _send_edge_hold_if_due(self):
         if self.motion_profile == "edge" and getattr(self, "_edge_hold_next_m", 0.0) > 0.0:
             self._send_line(f"#EDGE_HOLD {self._edge_hold_next_m:.2f}")
             self._edge_hold_next_m = 0.0
-        self._send_path_ps(pts2, ps)
-        return None
+
+    def _flush_edge_hold_and_send(self, ps: dict, pts2: list, abort_check, is_ideal: bool = False):
+        if PathEventsMixin._path_send_blocked(self) or abort_check():
+            return self._ev_abort_status()
+        self._reset_after_replan(ps, pts2, is_ideal, False, 1.0, 8.5)
+        self._send_edge_hold_if_due()
+        return None if self._send_path_ps(pts2, ps) else self._ev_abort_status()
 
     def _handle_goal_bumper_ev(self, ps: dict, abort_check):
         is_snag = self.snag_ev.is_set()
@@ -346,9 +348,13 @@ class PathEventsMixin:
             return True
         return blk_d <= 0.65 and n_hits >= 5
 
+    @staticmethod
+    def _should_resume_proactive(ps: dict, st, cont: bool, was_moving: bool) -> bool:
+        return st is None and not cont and was_moving and bool(ps.get("pts"))
+
     def _proactive_resume_if_needed(self, ps: dict, st, cont: bool, was_moving: bool):
-        if st is None and not cont and was_moving and ps.get("pts"):
-            self._send_path_ps(ps["pts"], ps)
+        if self._should_resume_proactive(ps, st, cont, was_moving) and not self._send_path_ps(ps["pts"], ps):
+            return self._ev_abort_status(), True
         return st, cont
 
     def _proactive_goal_occupied(self, ps: dict) -> bool:
@@ -412,34 +418,38 @@ class PathEventsMixin:
         return self._send_proactive_pts(ps, pts2, abort_check)
 
     def _send_proactive_pts(self, ps: dict, pts2: list, abort_check):
+        if self._path_send_blocked() or abort_check():
+            return self._ev_abort_status(), True
         old_anchor = ps["progress_anchor"]
         self._reset_after_replan(ps, pts2, False, False, 1.0, 4.5)
         ps["progress_anchor"] = old_anchor
-        if abort_check():
-            return self._ev_abort_status(), True
-        self._send_path_ps(pts2, ps)
-        return None, True
+        return (None, True) if self._send_path_ps(pts2, ps) else (self._ev_abort_status(), True)
 
     def _rejoin_recovery_pts(self, x: float, y: float, yaw: float, ls_xy, allow_nudge: bool):
         pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_nudge)
         return pts2 if self._edge_detour_ok_or_reject(pts2, x, y, ls_xy, "Rejoin detour exceeds ideal corridor for edge wp") else None
 
+    def _apply_rejoin_if_open(self, ps: dict, pts2: list, now: float):
+        if pts2 and not self._path_send_blocked():
+            ps["pts"], ps["last_path_was_rejoin"], ps["last_replan_ts"] = pts2, False, now
+            self._send_path_ps(pts2, ps)
+
     def _rejoin_after_off_path_drift(self, ps: dict, now: float):
+        if self._path_send_blocked():
+            return
         x, y, yaw, ls_xy = ps["x"], ps["y"], ps["yaw"], ps["ls_xy"]
         pts2 = self._build_stripe_line_path(ls_xy, (x, y)) if (ls_xy and ps["pts_is_ideal_line"]) else []
         ps["pts_is_ideal_line"] = bool(pts2)
         if not pts2:
             pts2 = self._rejoin_recovery_pts(x, y, yaw, ls_xy, ps["allow_goal_nudge"])
-        if pts2:
-            ps["pts"], ps["last_path_was_rejoin"], ps["last_replan_ts"] = pts2, False, now
-            self._send_path_ps(pts2, ps)
+        self._apply_rejoin_if_open(ps, pts2, now)
 
     def _ideal_rejoin_kw(self) -> dict:
         return {"live_obs_clearance_m": 0.18} if self.motion_profile == "edge" else {}
 
     def _apply_ideal_line_rejoin(self, ps: dict, now: float):
         pts2 = self._build_stripe_line_path(ps["ls_xy"], (ps["x"], ps["y"]), **self._ideal_rejoin_kw())
-        if not pts2:
+        if not pts2 or self._path_send_blocked():
             ps["last_evt_rejoin_guard"] = now
             return
         self.get_logger().info("Rejoining ideal edge wall line" if self.motion_profile == "edge" else "Rejoining ideal stripe line")

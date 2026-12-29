@@ -163,3 +163,60 @@ class CliffHazardGuardsTests(unittest.TestCase):
         with open(os.path.join(_APP_DIR, "..", "run.sh"), encoding="utf-8") as fh:
             run_sh = fh.read()
         self.assertIn('export NEATO_BRIDGE_SWITCH=""', run_sh)
+
+    def test_web_stall_engage_uart_and_fault_classification_on_cliff(self):
+        from driver.esp_transport import EspTransportMixin
+        from driver.localization import LocalizationMixin
+        from web.brush_guard import BrushGuard
+        import web.config as wcfg
+        from web.mission_ops_helpers import engage_blocked
+        from web.mission_phases import MissionPhasesMixin
+        from web.mission_phases_helpers import edge_fault_reason
+        from web.mission_stripes_helpers import classify_mission_fault_code, finalize_remap_skipped_dock, handle_stripe_fault_impl
+        from web.routes_robots import _cal_bridge_switch_for
+        self.assertFalse(BrushGuard._sensor_allows_stall_check({"cliff_active": True, "brush_on": True, "ext_pwr": 0}))
+        mgr = SimpleNamespace(latest_status={"wheel_drops": False, "cliff_active": True}, capture_snapshot=lambda: {})
+        runner = SimpleNamespace(cancel_ev=threading.Event(), mgr=mgr, _abort=lambda rs, st, msg, **_kw: (st, msg) and False)
+        self.assertTrue(engage_blocked(runner))
+        self.assertEqual(edge_fault_reason(mgr), "cliff")
+        self.assertEqual(classify_mission_fault_code("fault", "stopped", False, True), "CLIFF")
+        rs = {"final_state": "done", "final_msg": "ok"}
+        with patch("web.mission_stripes_helpers._checkpoint_remap_safe"):
+            finalize_remap_skipped_dock(runner, rs, False, True)
+        self.assertIn("cliff hazard prevented docking", rs["final_msg"])
+        aborted = []
+        runner._abort = lambda _rs, st, msg, **_kw: (aborted.append((st, msg)), False)[1]
+        self.assertFalse(handle_stripe_fault_impl(runner, rs, {"rec_tries": 0}, "Kitchen"))
+        self.assertIn("(cliff)", aborted[0][1])
+        mp = MissionPhasesMixin.__new__(MissionPhasesMixin)
+        mp.mgr, mp._abort = mgr, runner._abort
+        mp._ensure_engaged = lambda **_kw: self.fail("should not re-engage on cliff")
+        self.assertFalse(mp._ensure_pre_zone_engaged({}, {"engaged": False, "cliff_active": True}, "Den"))
+        drv = _cliff_driver(wheel_drops=True, cliff_active=False, busy_maneuver=None, lds_stalled_ev=threading.Event())
+        self.assertFalse(EspTransportMixin._recover_uart_link(drv))
+        self.assertIn("safety hazard", drv.last_error)
+        self.assertTrue(LocalizationMixin._guard_blocked(_cliff_driver(busy_maneuver=None, lds_stalled_ev=threading.Event())))
+        self.assertEqual(_cal_bridge_switch_for({"model": "neato_d8_d10", "bridge_switch_entity": "switch.old"}), "")
+        self.assertEqual(_cal_bridge_switch_for({"robot_backend": "ROS2_CMD_VEL", "bridge_switch_entity": "switch.old"}), "")
+        with patch.dict(os.environ, {"NEATO_ROBOT_BACKEND": "ros2_cmd_vel", "NEATO_BRIDGE_SWITCH": "switch.old"}, clear=False):
+            self.assertEqual(wcfg._env_bridge_switch(), "")
+
+    def test_path_events_abort_propagation_when_send_blocked(self):
+        import driver.path_events as pe_mod
+        pe = pe_mod.PathEventsMixin()
+        pe.engaged, pe.wheel_drops, pe.cliff_active = True, False, True
+        pe.goal_cancel_ev = threading.Event()
+        pe.motion_profile, pe._edge_hold_next_m = "edge", 0.25
+        pe._send_path_to_esp = lambda *_a, **_kw: self.fail("must not send path")
+        pe._send_line = lambda *_a: self.fail("must not send EDGE_HOLD")
+        pe._stop_all_motion = lambda: None
+        self.assertFalse(pe._send_path_ps([(1.0, 0.0)], {"yaw": 0.0, "has_yaw": False}))
+        with patch.object(pe_mod, "GoalStatus", SimpleNamespace(STATUS_ABORTED=6, STATUS_CANCELED=5)):
+            self.assertEqual(pe._flush_edge_hold_and_send({}, [(1.0, 0.0)], lambda: False), 6)
+            self.assertEqual(pe._send_proactive_pts({"progress_anchor": (0, 0, 0, 0)}, [(1.0, 0.0)], lambda: False), (6, True))
+            self.assertEqual(pe._proactive_resume_if_needed({"pts": [(1.0, 0.0)]}, None, False, True), (6, True))
+        ps = {"x": 1.0, "y": 0.0, "yaw": 0.0, "ls_xy": (0.0, 0.0), "pts_is_ideal_line": True, "pts": [(0.0, 0.0)]}
+        pe._build_stripe_line_path = lambda *_a, **_kw: [(1.0, 0.0)]
+        pe._rejoin_after_off_path_drift(ps, 1.0)
+        pe._apply_ideal_line_rejoin(ps, 2.0)
+        self.assertEqual(ps["pts"], [(0.0, 0.0)])

@@ -237,6 +237,7 @@ class RootedVacuumBridgeTests(unittest.TestCase):
                 (os.path.join(td, "power_supply", "USB0", "voltage_now"), "16700000"),
                 (os.path.join(td, "power_supply", "USB1", "type"), "USB"),
                 (os.path.join(td, "power_supply", "USB1", "online"), "0"),
+                (os.path.join(td, "power_supply", "USB1", "voltage_now"), "5000000"),
                 (os.path.join(td, "lfront"), "1"),
                 (os.path.join(td, "cliff"), "0"),
             ])
@@ -436,6 +437,10 @@ class RootedVacuumBridgeTests(unittest.TestCase):
             sysfs._handle_hw_line('{"type":"scan","points":[[0,1000]]}')
             sysfs._handle_hw_line('{"type":"scan","points":"bad"}')
             self.assertEqual(sysfs.read_scan(), [(0, 1000)])
+            sysfs._handle_hw_line('{"type":"scan","points":["bad", null]}')
+            self.assertEqual(sysfs.read_scan(), [(0, 1000)])
+            sysfs._handle_hw_line('{"type":"scan","points":[]}')
+            self.assertEqual(sysfs.read_scan(), [])
             reaped = []
             sysfs.stop_all = lambda: (_ for _ in ()).throw(OSError("gone"))
             with patch("firmware.rooted_vacuum_bridge.hardware_adapter._shutdown_subprocess", side_effect=lambda p: reaped.append(True)):

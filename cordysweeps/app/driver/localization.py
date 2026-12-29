@@ -287,7 +287,7 @@ class LocalizationMixin:
 
     def _guard_blocked(self) -> bool:
         stalled = stop_ev_is_set(getattr(self, "lds_stalled_ev", None))
-        return bool(self.busy_maneuver in ("dock_backup", "undock") or self.wheel_drops or stalled)
+        return bool(self.busy_maneuver in ("dock_backup", "undock") or dock_hazard_active(self) or stalled)
 
     def _guard_mode_paused(self) -> bool:
         return bool(getattr(self, "_stationary_fix_active", False) or getattr(self, "_in_corner_maneuver", False) or int(getattr(self, "esp_mode", 0)) in (3, 4))

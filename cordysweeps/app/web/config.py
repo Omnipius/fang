@@ -45,7 +45,14 @@ KEEPOUT_YAML = _ACTIVE_PATHS["keepout_yaml"]
 DRIVER_PORT = _env_port("NEATO_DRIVER_PORT", 8098)
 WEB_PORT = _env_port("NEATO_WEB_PORT", 8099)
 DRIVER_URL = f"http://127.0.0.1:{DRIVER_PORT}"
-BRIDGE_SWITCH = os.environ.get("NEATO_BRIDGE_SWITCH", "").strip()
+def _env_bridge_switch() -> str:
+    from robot_tuning_env import normalize_robot_backend
+    if normalize_robot_backend(os.environ.get("NEATO_ROBOT_BACKEND")) == "ros2_cmd_vel":
+        return ""
+    return os.environ.get("NEATO_BRIDGE_SWITCH", "").strip()
+
+
+BRIDGE_SWITCH = _env_bridge_switch()
 SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "").strip()
 
 
