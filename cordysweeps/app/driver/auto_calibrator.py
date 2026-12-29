@@ -420,13 +420,13 @@ class AutoCalibrator:
             if clear_stop: self._stop_ev.clear()
             return self._stop_ev.is_set()
 
-    def _prepare_run_sync(self, driver, clear_stop: bool):
+    def _prepare_run_sync(self, driver, clear_stop: bool, reset_stop_ev: bool = True):
         ok, msg = driver_ready_for_cal(driver)
         if not ok:
             with self._lock: self.error = msg
             self._set_state("error", msg, active=False)
             return False, msg
-        stopped = self._bind_driver_stop_flag(driver, clear_stop)
+        stopped = self._bind_driver_stop_flag(driver, clear_stop and reset_stop_ev)
         cancel_ev = getattr(driver, "goal_cancel_ev", None)
         if self._cal_cancelled(cancel_ev, clear_stop, stopped):
             self._set_state("cancelled", "Autonomous calibration cancelled", active=False)

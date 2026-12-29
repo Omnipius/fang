@@ -449,6 +449,45 @@ class InterlockAndUndockSafetyTests(unittest.TestCase):
         drv.goal_cancel_ev.clear()
         self.assertTrue(cal._aborted(drv))
 
+    def test_normal_undock_no_deadlock_pending_motor_shutoff_and_cal_stop_ev(self):
+        from unittest.mock import patch
+        from driver.auto_calibrator import AutoCalibrator
+        from driver.auto_calibrator_helpers import cal_under_lock_ready
+        from driver.follow_path_helpers import (
+            begin_maneuver_cancel, end_maneuver_pending, exec_undock_locked, prepare_undock_move_locked,
+        )
+        from driver.robot_backend import StandardRos2Backend
+        drv = _make_base_driver()
+        drv.backend = None; drv.ext_pwr = 1; drv.vext_v = 18.0; drv._stop_cancel_seq = 0
+        drv._already_off_dock = lambda: None
+        drv._run_undock_move = lambda: DriverServicesMixin._run_undock_move(drv)
+        drv.move_done_ev.wait = lambda timeout=10.0: True
+        drv._wait_fresh_scan = lambda timeout=3.0: []
+        drv._measure_dock_walls = lambda _s: {}
+        drv._wait_motion_ev = lambda *_a, **_kw: (setattr(drv, "ext_pwr", 0), setattr(drv, "vext_v", 0.0), "done")[2]
+        res = SimpleNamespace(success=False, message="")
+        exec_undock_locked(drv, res, 0)
+        self.assertTrue(res.success); self.assertIn("#MOVE 340 120", drv._sent)
+        drv._active_maneuver_seq = 0; drv.goal_cancel_ev.clear(); drv._stop_cancel_seq = 0
+        self.assertTrue(prepare_undock_move_locked(drv))
+        drv.vacuum_on = True; drv.brush_on = drv.side_brush_on = False; drv.busy_maneuver = None
+        drv._follow_path_handle = None; drv.nav_state = "navigating"
+        pre = begin_maneuver_cancel(drv, "undock")
+        be = StandardRos2Backend(drv); stopped = []
+        be.stop_wheels = lambda: stopped.append(1)
+        with patch("driver.robot_backend_ros2.publish_ros2_motors_off") as m_off:
+            be._halt_on_dock_power(drv, rising_pwr=True)
+        m_off.assert_called_once()
+        self.assertEqual((drv.vacuum_on, drv._stop_cancel_seq, stopped), (False, pre, []))
+        end_maneuver_pending(drv, "undock")
+        cal = AutoCalibrator(); cal._stop_ev.set(); drv.busy_maneuver = "other"
+        self.assertFalse(cal_under_lock_ready(cal, drv, False, clear_stop=True)[0])
+        self.assertTrue(cal._stop_ev.is_set())
+        drv.busy_maneuver = None
+        with patch("driver.auto_calibrator.driver_ready_for_cal", return_value=(True, "")):
+            self.assertFalse(cal_under_lock_ready(cal, drv, False, clear_stop=True)[0])
+        self.assertTrue(cal._stop_ev.is_set())
+
 
 if __name__ == "__main__":
     unittest.main()

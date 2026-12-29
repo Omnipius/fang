@@ -1482,6 +1482,7 @@ function clearFloorPollLoadErr(includeFloorList = true) {
 }
 async function applyActivatedFloor(floorId, res) {
   resetFloorUiState();
+  if (floorsCrudRefreshDirty) { floorsLoaded = false; floorsCrudRefreshDirty = false; }
   floorReloadDirty = true;
   activeFloorId = trimOrFallbackFloor(res.active_floor, floorId);
   syncButtonStates();
@@ -5224,6 +5225,16 @@ async function fetchAndApplyTuning(active, myEp, allowRetry = true) {
   }
   applyFreshOpenedTuning(data, active, openWriteSeq);
 }
+function crossTabResyncClosed(rid, prevActive, ok) {
+  return ok && prevActive === rid && Boolean(robotsData.active_robot) && robotsData.active_robot !== rid;
+}
+function notifyClosedResync(rid, prevActive, hadCalib, closedToast, ok) {
+  if (crossTabResyncClosed(rid, prevActive, ok)) {
+    if (closedToast) showToast(`${robotNameForId(rid)}: ${closedToast} Active robot changed; reopen ${staleModalCloseLabel(hadCalib, true)} for the current robot.`);
+    return;
+  }
+  if (!tuningOpenJustFailed(ok)) showClosedResyncToast(rid, closedToast, ok);
+}
 async function resyncInvalidatedTuning(rid, closedToast = '') {
   clearPlanOverlaysForRobot(rid);
   if (!tuningModalOpen() || tuningRobotId !== rid) {
@@ -5231,9 +5242,10 @@ async function resyncInvalidatedTuning(rid, closedToast = '') {
     return;
   }
   const curEp = tuningModalEpoch, myFetch = ++tuningFetchSeq;
+  const prevActive = robotsData.active_robot || '', hadCalib = calibModalVisible();
   const ok = await refreshRobotsForTuning();
   if (!tuningModalOpen() || isStaleTuningResync(curEp, myFetch, rid)) {
-    if (!tuningOpenJustFailed(ok)) showClosedResyncToast(rid, closedToast, ok);
+    notifyClosedResync(rid, prevActive, hadCalib, closedToast, ok);
     return;
   }
   await finishResyncTarget(ok, rid, curEp, closedToast);

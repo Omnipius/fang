@@ -315,14 +315,9 @@ class StandardRos2Backend(CommonRobotBackend):
 
     @staticmethod
     def _apply_battery_status(d, status: int) -> None:
-        if status in (1, 4):
-            d.ext_pwr = 1
-            d.charging_active = (status == 1)
-        elif status == 2:
-            d.ext_pwr = 0
-            d.charging_active = False
-        elif status == 3:
-            d.charging_active = False
+        if status in (1, 4): d.ext_pwr, d.charging_active = 1, (status == 1)
+        elif status == 2: d.ext_pwr, d.charging_active = 0, False
+        elif status == 3: d.charging_active = False
 
     @staticmethod
     def _has_active_clean_motors(d) -> bool:
@@ -337,12 +332,16 @@ class StandardRos2Backend(CommonRobotBackend):
         from driver.follow_path_helpers import active_or_pending_maneuver_is
         return "dock_nav" if active_or_pending_maneuver_is(d, "dock_nav") else getattr(d, "busy_maneuver", None)
 
+    def _maybe_shutoff_clean_motors(self, d) -> None:
+        from driver.robot_backend_ros2 import publish_ros2_motors_off
+        if self._has_active_clean_motors(d): publish_ros2_motors_off(d); d.vacuum_on = d.brush_on = d.side_brush_on = False
+
     def _halt_on_dock_power(self, d, rising_pwr: bool = True) -> None:
         from driver.follow_path_helpers import active_or_pending_maneuver_is
-        from driver.robot_backend_ros2 import abort_active_goal_on_dock, has_active_nav_goal, publish_ros2_motors_off
+        from driver.robot_backend_ros2 import abort_active_goal_on_dock, has_active_nav_goal
+        if getattr(d, "busy_maneuver", None) == "undock": return
+        self._maybe_shutoff_clean_motors(d)
         if active_or_pending_maneuver_is(d, "undock"): return
-        if self._has_active_clean_motors(d):
-            publish_ros2_motors_off(d); d.vacuum_on = d.brush_on = d.side_brush_on = False
         if self._can_abort_dock_power(d, self._dock_power_maneuver_name(d)):
             abort_active_goal_on_dock(d, bump_seq=bool(rising_pwr or has_active_nav_goal(d))); self.stop_wheels()
 

@@ -435,10 +435,8 @@ def _cal_owner_conflict(cal, driver, owns_busy: bool) -> str:
 
 
 def cal_under_lock_ready(cal, driver, owns_busy: bool, clear_stop: bool = False) -> tuple:
-    ok, msg = cal._prepare_run_sync(driver, clear_stop)
-    if not ok:
-        return False, msg
     if (err := _cal_owner_conflict(cal, driver, owns_busy)):
         return False, err
-    return True, ""
+    ok, msg = cal._prepare_run_sync(driver, clear_stop, reset_stop_ev=False)
+    return (True, "") if ok else (False, msg)
 

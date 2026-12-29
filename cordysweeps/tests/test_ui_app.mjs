@@ -6096,3 +6096,26 @@ test('in-flight tuning modal close with toast, floor asset recovery, and failed 
   assert.equal(vm.runInContext('floorsCrudRefreshDirty', ctx.sandbox), false);
   ctx.sandbox.loadFloors = origLF;
 });
+
+test('cross-tab resync preserves switch toast and in-tab floor switch clears dirty crud flag', async () => {
+  const ctx = loadAppSandbox((url) => {
+    if (url === 'api/robots') {
+      return Promise.resolve({ ok: true, json: async () => ({ active_robot: 'bot_b', robots: [{ id: 'bot_a', name: 'Alpha' }, { id: 'bot_b', name: 'Beta' }], tuning_schema: [] }) });
+    }
+    if (url === 'api/meta') return Promise.resolve({ ok: true, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [-2, -2, 0] }) });
+    if (url === 'api/zones') return Promise.resolve({ ok: true, json: async () => ({ cleaning_zones: [], keepout_zones: [], brush_off_zones: [], room_dividers: [] }) });
+    return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
+  });
+  const toast = ctx.getEl('toast_txt');
+  toast.innerText = '';
+  vm.runInContext(`robotsData = { active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'Alpha' }, { id: 'bot_b', name: 'Beta' }], tuning_schema: [] }; document.getElementById('calib_modal').open = true; document.getElementById('tuning_modal').open = true; tuningLoaded = true; tuningRobotId = 'bot_a'; tuningModalEpoch = 1;`, ctx.sandbox);
+  await ctx.sandbox.resyncInvalidatedTuning('bot_a', 'Tuning saved.');
+  assert.equal(ctx.getEl('tuning_modal').open, false);
+  assert.equal(ctx.getEl('calib_modal').open, false);
+  assert.match(toast.innerText, /Alpha: Tuning saved\. Active robot changed; reopen calibration\/tuning/);
+  // In-tab applyActivatedFloor clears dirty crud refresh flag so next poll retries api/floors
+  vm.runInContext('floorsLoaded = true; floorsCrudRefreshDirty = true;', ctx.sandbox);
+  await ctx.sandbox.applyActivatedFloor('f2', { active_floor: 'f2' });
+  assert.equal(vm.runInContext('floorsLoaded', ctx.sandbox), false);
+  assert.equal(vm.runInContext('floorsCrudRefreshDirty', ctx.sandbox), false);
+});

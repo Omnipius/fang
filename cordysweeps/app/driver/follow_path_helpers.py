@@ -278,6 +278,12 @@ def _dock_cancel_or_seq(drv, pre_stop_seq) -> bool:
     return bool((ev is not None and ev.is_set()) or seq_cancelled(drv, pre_stop_seq))
 
 
+def _dock_cancel_or_seq_unlocked(drv, pre_stop_seq) -> bool:
+    ev = getattr(drv, "goal_cancel_ev", None)
+    seq_bad = pre_stop_seq is not None and int(getattr(drv, "_stop_cancel_seq", 0)) != pre_stop_seq
+    return bool((ev is not None and ev.is_set()) or seq_bad)
+
+
 def clear_goal_cancel_for_seq(drv, pre_stop_seq) -> bool:
     """Verify cancel sequence matches and cancel event is unset when sequenced; else clear unconditionally."""
     ev = getattr(drv, "goal_cancel_ev", None)
@@ -313,10 +319,11 @@ def undock_already_off_result(drv, d_back: float) -> tuple:
 def prepare_undock_move_locked(drv) -> bool:
     """Atomically guard undock move against cancel/seq/hazard and reset stale dock_result."""
     with _cancel_seq_lock(drv):
-        if undock_pre_move_blocked(drv):
+        active_seq = getattr(drv, "_active_maneuver_seq", None)
+        if _undock_hw_or_link_bad(drv) or _dock_cancel_or_seq_unlocked(drv, active_seq):
             return False
         drv.dock_result = None
-        if getattr(drv, "_active_maneuver_seq", None) is None:
+        if active_seq is None:
             _clear_cancel_ev_if_any(drv)
         return True
 
