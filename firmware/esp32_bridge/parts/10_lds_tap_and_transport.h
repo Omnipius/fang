@@ -1184,6 +1184,7 @@ inline void reset_auto_state() {
   lds_edge_fit_ry_front_proj = 0.0f;
   lds_scan_front_box_fit = 9.9f;
   lds_scan_front_box_nofit = 9.9f;
+  lds_scan_front_box_sym = 9.9f;
   lds_scan_fr_intrude_fit = 0;
   lds_scan_fr_intrude_nofit = 0;
   lds_scan_fr_step_fit = false;

@@ -324,14 +324,14 @@ def _launch_quiet_remap_mission(mgr, mission, opts: dict) -> dict:
 
 def _calibrator_active(mgr) -> bool:
     return getattr(getattr(mgr, "calibrator", None), "active", False) is True
-def _dock_or_undock_busy(mgr) -> bool:
-    from web.routes_control import is_dock_job_running, undock_is_active
-    return (getattr(mgr, "docking_active", False) is True) or undock_is_active(mgr) or is_dock_job_running()
+def _dock_only_busy(mgr) -> bool:
+    from web.routes_control import is_dock_job_running
+    return (getattr(mgr, "docking_active", False) is True) or is_dock_job_running()
 def _map_start_precheck_err(mgr):
-    from web.routes_floors import _nav_starting_active
+    from web.routes_control import _bridge_startup_busy_msg
     if _calibrator_active(mgr): return {"success": False, "message": "Stop hardware calibration before starting mapping", "_status": 409}
-    if _nav_starting_active(mgr): return {"success": False, "message": "Wait for bridge startup to finish before starting mapping", "_status": 409}
-    if _dock_or_undock_busy(mgr): return {"success": False, "message": "Stop active docking before starting mapping", "_status": 409}
+    if (b := _bridge_startup_busy_msg(mgr)) is not None: return {"success": False, "message": f"{b} before starting mapping", "_status": 409}
+    if _dock_only_busy(mgr): return {"success": False, "message": "Stop active docking before starting mapping", "_status": 409}
     return None
 def _start_quiet_remap_locked(mgr, mission, data: dict) -> dict:
     pre = _map_start_precheck_err(mgr)

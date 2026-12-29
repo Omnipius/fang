@@ -130,7 +130,7 @@ def reap_stale_proc_for_launch(mgr) -> None:
         _reap_stale_proc_locked(mgr)
 
 
-def reap_dead_proc(mgr, dead_proc) -> None:
+def _reap_dead_proc_locked(mgr, dead_proc) -> None:
     if hasattr(mgr, "_reset_http_conn"):
         mgr._reset_http_conn()
     if hasattr(mgr, "_terminate_proc_group"):
@@ -138,6 +138,11 @@ def reap_dead_proc(mgr, dead_proc) -> None:
     zm = getattr(mgr, "zones_mgr", None)
     n_ko = count_enabled_keepouts(zm) if zm is not None else 0
     apply_idle_if_stopped(mgr, n_ko)
+
+
+def reap_dead_proc(mgr, dead_proc) -> None:
+    from web.mapping_mixin import stop_proc_with_switch_lock
+    stop_proc_with_switch_lock(mgr, lambda: _reap_dead_proc_locked(mgr, dead_proc))
 
 
 def _is_enabled_keepout(z) -> bool:

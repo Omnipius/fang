@@ -723,10 +723,6 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     return;
   } else if (istarts_with_word(line, "setmotor")) {
     bool managed_mode = (auto_mode || passive_mode);
-    if (!managed_mode) {
-      standalone_suppress_replies = 0;
-      standalone_suppress_until_ms = 0;
-    }
     bool has_wheel_cmd = has_any_wheel_cmd(line);
     bool wheel_nz = is_nonzero_wheel_cmd(line);
     uint8_t final_on_mask = 0, final_off_mask = 0;
@@ -853,6 +849,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     return;
   }
 
+  if (is_standalone_injected_stop_ack(line)) {
+    standalone_suppress_replies = 0;
+    standalone_suppress_until_ms = 0;
+  }
   write_uart_line(uart, line);
 }
 

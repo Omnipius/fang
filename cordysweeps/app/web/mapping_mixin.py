@@ -45,13 +45,32 @@ def _stop_target_or_stack(mgr, target_proc) -> None:
         mgr.stop_stack()
 
 
+def _disengage_dirty_flag(mgr) -> bool:
+    return bool(getattr(mgr, "_bridge_switch_dirty", False)) or getattr(mgr, "stack_mode", "standby") not in ("standby", "error")
+
+
+def _capture_disengage_locked(mgr) -> tuple:
+    slock = getattr(mgr, "_state_lock", None)
+    if slock is None:
+        return getattr(mgr, "proc", None), int(getattr(mgr, "_spawn_gen", 0) or 0), _disengage_dirty_flag(mgr)
+    with slock:
+        return getattr(mgr, "proc", None), int(getattr(mgr, "_spawn_gen", 0) or 0), _disengage_dirty_flag(mgr)
+
+
 def _capture_disengage_target(mgr) -> tuple:
-    was_dirty = bool(getattr(mgr, "_bridge_switch_dirty", False)) or getattr(mgr, "stack_mode", "standby") not in ("standby", "error")
     plock = getattr(mgr, "_proc_lock", None)
     if plock is None:
-        return getattr(mgr, "proc", None), int(getattr(mgr, "_spawn_gen", 0) or 0), was_dirty
+        return _capture_disengage_locked(mgr)
     with plock:
-        return getattr(mgr, "proc", None), int(getattr(mgr, "_spawn_gen", 0) or 0), was_dirty
+        return _capture_disengage_locked(mgr)
+
+
+def stop_proc_with_switch_lock(mgr, fn):
+    bslock = getattr(mgr, "_bridge_switch_lock", None)
+    if bslock is None:
+        return fn()
+    with bslock:
+        return fn()
 
 
 def _disengage_gen_ok(mgr, expected_gen) -> bool:
@@ -102,14 +121,11 @@ class MappingManagerMixin:
             return getattr(self, "proc", None)
 
     def _adjust_nav_starting(self, delta: int) -> None:
-        lock = getattr(self, "_state_lock", None)
-        if lock is None:
-            _bump_nav_starting(self, delta)
-            return
-        with lock:
+        from web.routes_control import _BRIDGE_OP_LOCK
+        with _BRIDGE_OP_LOCK:
             _bump_nav_starting(self, delta)
 
-    def stop_proc_if_same(self, expected_proc) -> bool:
+    def _stop_proc_if_same_locked(self, expected_proc) -> bool:
         with self._proc_lock:
             if expected_proc is None or self.proc is not expected_proc:
                 return False
@@ -119,6 +135,9 @@ class MappingManagerMixin:
         self._terminate_proc_group(proc)
         apply_idle_if_stopped(self, count_enabled_keepouts(self.zones_mgr))
         return True
+
+    def stop_proc_if_same(self, expected_proc) -> bool:
+        return stop_proc_with_switch_lock(self, lambda: self._stop_proc_if_same_locked(expected_proc))
 
     def _stop_proc_if_current(self, expected_proc) -> None:
         if expected_proc is None:

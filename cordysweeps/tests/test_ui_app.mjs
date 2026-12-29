@@ -4269,4 +4269,14 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.equal(getEl('btn_clean_all').disabled, true);
   assert.equal(getEl('floor_select').disabled, true);
   assert.equal(getEl('robot_select').disabled, true);
+  assert.equal(sandbox.isRobotBusyForPlan(), true);
+  vm.runInContext('st = { stack_mode: "nav", nav_state: "idle", nav_starting: false, undock_active: false, mission: { state: "idle" }, status: { engaged: false } }; floorSwitchInFlight = true;', sandbox);
+  assert.match(sandbox.floorDeleteTitle(true, 1), /floor switch or delete/i);
+  assert.match(sandbox.robotDeleteTitle(true, false), /floor switch or delete/i);
+  assert.match(sandbox.robotEditTitle(true, true), /floor switch or delete/i);
+  vm.runInContext('floorSwitchInFlight = false; st.keepout_sync = { ok: false, message: "bad" }; st.nav_starting = true; st.undock_active = true;', sandbox);
+  sandbox.resetRobotTelemetryState();
+  assert.equal(vm.runInContext('st.nav_starting', sandbox), false);
+  assert.equal(vm.runInContext('st.undock_active', sandbox), false);
+  assert.equal(vm.runInContext('st.keepout_sync.ok', sandbox), true);
 });

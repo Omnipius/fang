@@ -53,10 +53,14 @@ class TestFloorSwitchPoseAndWallSensorsPortability(unittest.TestCase):
                     last_amcl=[4.5, 6.7, 0.8], has_known_pose=True, error_state=None,
                     latest_status={"amcl": [4.5, 6.7, 0.8]}, _state_lock=threading.RLock(),
                 )
-                mgr.is_running.return_value = True
+                running = [True]
+                mgr.is_running.side_effect = lambda: running[0]
                 mgr._default_status_fn = wcfg._default_status
-                mgr.stop_stack.side_effect = lambda: nmh.apply_idle_mode(mgr, 0)
-                mgr.disengage.side_effect = lambda **_kw: nmh.apply_idle_mode(mgr, 0)
+                def _stop_fake(**_kw):
+                    running[0] = False
+                    nmh.apply_idle_mode(mgr, 0)
+                mgr.stop_stack.side_effect = _stop_fake
+                mgr.disengage.side_effect = _stop_fake
                 mission = MagicMock()
                 mission.get_status.return_value = {"state": "idle"}
                 _body, code = rf.activate_floor_sync(mgr, mission, fl2["id"])

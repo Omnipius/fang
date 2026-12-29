@@ -57,11 +57,13 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         self.assertLess(p20.index("sniff_standalone_interlocks(uart, payload);", p20.index("on_uart_rx_body")), p20.index("is_standalone_injected_stop_ack(payload)", p20.index("on_uart_rx_body")))
         self.assertIn("standalone_suppress_replies--;", p20)
         p40 = _read_part("40_tcp_protocol.h")
-        self.assertIn("if (!managed_mode) {\n      standalone_suppress_replies = 0;", p40)
+        self.assertIn("lds_scan_front_box_sym = 9.9f;", p10)
+        self.assertNotIn("if (!managed_mode) {\n      standalone_suppress_replies = 0;", p40)
+        self.assertIn("if (is_standalone_injected_stop_ack(line)) {\n    standalone_suppress_replies = 0;", p40)
         self.assertEqual(p40.count("if (!managed_mode) flush_standalone_rejected_stops(uart, final_off_mask, has_wheel_cmd && !wheel_nz && !cliff_retr);"), 2)
         self.assertIn("lds_scan_front_box_sym", _read_part("00_header_and_types.h"))
         self.assertIn("lds_lat_offset_m / r", p20[p20.index("ingest_lds_scan_360"):])
-        self.assertIn("float box_front = (motion_profile == PROFILE_EDGE) ? front_box_x : lds_scan_front_box_sym;", _read_part("35_motion_control.h"))
+        self.assertIn("float box_front = (motion_profile == PROFILE_EDGE && wall_sensor_side != 0) ? front_box_x : lds_scan_front_box_sym;", _read_part("35_motion_control.h"))
         self.assertIn("if (managed_wheel_stop && !cliff_retr)", p40)
         self.assertIn("if (is_wheel_stop && cliff_retr)", p40)
         p50 = _read_part("50_scheduler_and_wifi.h")
@@ -349,6 +351,48 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         dm = SimpleNamespace(last_known_ext_pwr=0, last_known_charging=0)
         sh._apply_tcp_power_flags(dm, {"VExtV": "7.5", "ChargingActive": "1"})
         self.assertEqual((dm.last_known_ext_pwr, dm.last_known_charging), (None, 1))
+
+    def test_bridge_op_lock_order_cancel_safety_and_route_guards(self):
+        import asyncio
+        from web import mapping_mixin as mm, mission_runner as mr, nav2_manager_helpers as nmh, routes_control as rc_mod, routes_control_helpers as rch, routes_floors as rf
+        ctx = {"mgr": SimpleNamespace(_nav_starting_cnt=0, _undock_cnt=0, calibrator=None, stack_mode="nav", nav_state="idle", docking_active=False, get_live_state=MagicMock(side_effect=AssertionError("no HTTP"))), "mission": SimpleNamespace(get_status=lambda: {"state": "idle"}), "calibrator": None}
+        rm._MAPPING_OP_LOCK.acquire()
+        try:
+            self.assertIn("mapping", rc_mod.try_begin_bridge_op(ctx, "engage").lower())
+        finally:
+            rm._MAPPING_OP_LOCK.release()
+        ctx["mgr"].nav_state = "navigating"
+        self.assertIn("navigation", rc_mod.try_begin_bridge_op(ctx, "engage").lower())
+        ctx["mgr"].nav_state = "idle"
+        self.assertIsNone(rc_mod.try_begin_bridge_op(ctx, "engage"))
+        rc_mod._exec_reserved_bridge_op(ctx["mgr"], "engage", lambda: {"success": True}, ())
+        self.assertEqual(ctx["mgr"]._nav_starting_cnt, 0)
+        ctx["mgr"].get_live_state.assert_not_called()
+        ctx["mgr"].nav_state = "navigating"
+        self.assertTrue(rch.calib_busy(SimpleNamespace(is_running=lambda: False, nav_state="navigating", docking_active=False, _nav_starting_cnt=0, _undock_cnt=0), SimpleNamespace(get_status=lambda: {"state": "idle"})))
+        self.assertTrue(rf._floor_switch_busy(SimpleNamespace(stack_mode="nav", nav_state="navigating", docking_active=False, calib_active=False, calibrator=None, _nav_starting_cnt=0, _undock_cnt=0), None))
+        self.assertEqual(asyncio.run(rch.h_initialpose(SimpleNamespace(app={"_rc_ctx": ctx}))).status, 409)
+        refused = rch._maybe_start_stop_dock(lambda *_a, **_kw: {"success": False, "message": "busy"}, ctx["mgr"], ctx["mission"], {"success": True}, True)
+        self.assertEqual((refused["docking"], refused["dock_error"]), (False, "busy"))
+        undock_err = rm._map_start_precheck_err(SimpleNamespace(calibrator=None, _nav_starting_cnt=0, _undock_cnt=1, docking_active=False))
+        self.assertIn("undock", undock_err["message"].lower())
+        dock_err = rm._map_start_precheck_err(SimpleNamespace(calibrator=None, _nav_starting_cnt=0, _undock_cnt=0, docking_active=True))
+        self.assertIn("docking", dock_err["message"].lower())
+        dirty = SimpleNamespace(is_running=lambda: False, _bridge_switch_dirty=True, disengage=MagicMock(), calibrator=None, _nav_starting_cnt=0, _undock_cnt=0, nav_state="idle", stack_mode="standby")
+        self.assertFalse(rf._stop_stack_if_running(dirty))
+        with patch.object(rf, "_resolve_floor_switch_prev", return_value=("main", None)):
+            self.assertEqual(rf._activate_floor_locked(dirty, None, "main")[1], 409)
+        self.assertEqual(rf._activate_floor_locked(SimpleNamespace(stack_mode="nav", nav_state="standby", _nav_starting_cnt=0, _undock_cnt=1, calibrator=None, calib_active=False, docking_active=False), None, "main")[1], 409)
+        mrun = object.__new__(mr.CleanMissionRunner)
+        mrun.mgr, mrun.lock, mrun._starting, mrun.thread = SimpleNamespace(_nav_starting_cnt=0, _undock_cnt=0, docking_active=True), threading.Lock(), False, None
+        self.assertEqual(mrun._reserve_mission_start(False)["_status"], 409)
+        bs_locked = []
+        class _TrackLock:
+            def __enter__(self): bs_locked.append(1)
+            def __exit__(self, *_a): pass
+        nmh.reap_dead_proc(SimpleNamespace(_bridge_switch_lock=_TrackLock(), _proc_lock=threading.RLock(), _state_lock=threading.RLock(), proc=None, last_amcl=[0.0, 0.0, 0.0], error_state=None, _default_status_fn=lambda: {}, _reset_http_conn=lambda: None, _terminate_proc_group=lambda _p: None), SimpleNamespace(poll=lambda: 1))
+        self.assertEqual(bs_locked, [1])
+        self.assertEqual(len(mm._capture_disengage_target(SimpleNamespace(_proc_lock=threading.RLock(), _state_lock=threading.RLock(), proc=None, _spawn_gen=3, _bridge_switch_dirty=False, stack_mode="standby"))), 3)
 
 
 if __name__ == "__main__":

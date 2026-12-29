@@ -14,7 +14,7 @@ from web.config import (
     ADDON_VERSION, DRIVER_URL, _default_status, _ha_button_for,
     _ha_press_button, _turn_bridge_switch_off, default_suction_preset, load_map_meta,
 )
-from web.mapping_mixin import MappingManagerMixin, _bump_spawn_gen, _capture_disengage_target, _stop_target_or_stack, finish_disengage_switch
+from web.mapping_mixin import MappingManagerMixin, _bump_spawn_gen, _capture_disengage_target, _stop_target_or_stack, finish_disengage_switch, stop_proc_with_switch_lock
 from web.nav2_manager_helpers import (
     _reap_stale_proc_locked, apply_idle_if_stopped, apply_idle_mode, build_nav_goal_payload, cached_state_fresh, capture_fault_pose, checkpoint_before_fault,
     clean_outputs_exist, close_quiet, count_enabled_keepouts, current_state_snapshot,
@@ -64,11 +64,8 @@ class Nav2Manager(MappingManagerMixin):
         self.latest_scan = []
         self.nav_state = "error" if self.error_state else "standby"
         self.last_amcl, self.has_known_pose = load_persisted_pose(ap["last_pose_json"], self.error_state)
-        self.latest_status["amcl"] = list(self.last_amcl)
-        self.last_preview = {"waypoints": [], "segments": [], "stats": {}}
-        self.last_activity_ts = time.monotonic()
-        self._state_cache_ts = 0.0
-        self._state_cache_val = None
+        self.latest_status["amcl"] = list(self.last_amcl); self.last_preview = {"waypoints": [], "segments": [], "stats": {}}
+        self.last_activity_ts, self._state_cache_ts, self._state_cache_val = time.monotonic(), 0.0, None
         compiled = self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
         self._apply_standby_keepout_status(compiled)
 
@@ -224,7 +221,7 @@ class Nav2Manager(MappingManagerMixin):
     def _terminate_proc_group(proc):
         terminate_proc_group(proc)
 
-    def stop_stack(self) -> dict:
+    def _stop_stack_locked(self) -> dict:
         with self._proc_lock:
             proc, self.proc = self.proc, None
         self._reset_http_conn()
@@ -233,6 +230,9 @@ class Nav2Manager(MappingManagerMixin):
             self._terminate_proc_group(proc)
         apply_idle_if_stopped(self, count_enabled_keepouts(self.zones_mgr))
         return {"success": True, "message": "Nav2 stack stopped (standby)"}
+
+    def stop_stack(self) -> dict:
+        return stop_proc_with_switch_lock(self, self._stop_stack_locked)
 
     def call_driver(self, method: str, path: str, body: dict = None, timeout: float = 15.0) -> dict:
         if not self.is_running():

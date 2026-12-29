@@ -275,24 +275,38 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         self._publish_mqtt_state()
         return {"success": True, "message": self.message, "stats": plan["stats"], "keepout_sync": sync_info}
 
-    def _start_conflict_err(self, remap_mode: bool):
-        from web.routes_control import _bridge_startup_busy_msg
-        if (busy := _bridge_startup_busy_msg(self.mgr)) is not None:
-            return {"success": False, "message": busy, "_status": 409}
-        if getattr(getattr(self.mgr, "calibrator", None), "active", False) is True:
-            return {"success": False, "message": "Stop hardware calibration before cleaning", "_status": 409}
+    def _start_job_conflict_err(self, remap_mode: bool):
+        from web.routes_control import is_dock_job_running
+        if (getattr(self.mgr, "docking_active", False) is True) or is_dock_job_running():
+            return {"success": False, "message": "Stop active docking before starting a cleaning mission", "_status": 409}
         if not remap_mode and getattr(self.mgr, "stack_mode", "") in ("mapping", "remap"):
             return {"success": False, "message": "Stop active mapping before starting a cleaning mission", "_status": 409}
         return None
 
+    def _start_conflict_err(self, remap_mode: bool):
+        from web.routes_control import _bridge_startup_busy_msg_locked
+        if (busy := _bridge_startup_busy_msg_locked(self.mgr)) is not None:
+            return {"success": False, "message": busy, "_status": 409}
+        if getattr(getattr(self.mgr, "calibrator", None), "active", False) is True:
+            return {"success": False, "message": "Stop hardware calibration before cleaning", "_status": 409}
+        return self._start_job_conflict_err(remap_mode)
+
+    def _reserve_mission_start(self, remap_mode: bool):
+        from web.routes_control import _BRIDGE_OP_LOCK
+        with _BRIDGE_OP_LOCK:
+            conflict = self._start_conflict_err(remap_mode)
+            if conflict is not None:
+                return conflict
+            with self.lock:
+                if self._starting or (self.thread and self.thread.is_alive()):
+                    return {"success": False, "message": "Cleaning mission already running", "_status": 409}
+                self._starting = True
+        return None
+
     def _run_start_with_lock(self, zone_ids, vacuum, brush, dock_after, lane_spacing_m, remap_mode, remap_auto_save, skip_furniture_loops) -> dict:
-        conflict = self._start_conflict_err(bool(remap_mode))
+        conflict = self._reserve_mission_start(bool(remap_mode))
         if conflict is not None:
             return conflict
-        with self.lock:
-            if self._starting or (self.thread and self.thread.is_alive()):
-                return {"success": False, "message": "Cleaning mission already running", "_status": 409}
-            self._starting = True
         try:
             return self._start_locked(zone_ids, vacuum, brush, dock_after, lane_spacing_m=lane_spacing_m, remap_mode=remap_mode, remap_auto_save=remap_auto_save, skip_furniture_loops=skip_furniture_loops)
         finally:

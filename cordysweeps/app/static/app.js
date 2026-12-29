@@ -724,8 +724,13 @@ function syncCalibBlockedHint(engaged) {
   if (hint) { calibBlockedHintShown = true; el.innerText = hint; el.style.color = 'var(--calib-warn)'; return; }
   if (calibBlockedHintShown) { calibBlockedHintShown = false; el.innerText = 'Ready'; el.style.color = 'var(--calib-ok)'; }
 }
+function busyLockMsg(action) {
+  if (bridgeOpBusy()) return `Wait for bridge operation to finish before ${action}`;
+  if (floorSwitchInFlight || deleteOpInFlight) return `Wait for floor switch or delete operation to finish before ${action}`;
+  return `Stop active job before ${action}`;
+}
 function floorDeleteTitle(floorLocked, inactiveCount) {
-  if (floorLocked) return bridgeOpBusy() ? 'Wait for bridge operation to finish before deleting floors' : 'Stop active job before deleting floors';
+  if (floorLocked) return busyLockMsg('deleting floors');
   return inactiveCount > 0 ? 'Delete an inactive floor' : 'Switch to another floor before deleting';
 }
 function syncFloorDeleteButton() {
@@ -783,11 +788,11 @@ function setRobotBtnState(id, disabled, title) {
   btn.title = title;
 }
 function robotDeleteTitle(busy, onlyOne) {
-  if (busy) return bridgeOpBusy() ? 'Wait for bridge operation to finish before deleting robots' : 'Stop active job before deleting robots';
+  if (busy) return busyLockMsg('deleting robots');
   return onlyOne ? 'Add another robot before deleting' : 'Delete an inactive robot';
 }
 function robotEditTitle(busy, hasActive) {
-  if (busy) return bridgeOpBusy() ? 'Wait for bridge operation to finish before editing the active robot' : 'Stop active job before editing the active robot';
+  if (busy) return busyLockMsg('editing the active robot');
   return hasActive ? 'Edit active robot' : 'Robot profiles unavailable';
 }
 function syncRobotActionButtons() {
@@ -2155,7 +2160,7 @@ function applyPreviewResponse(res) {
   draw();
 }
 function isRobotBusyForPlan() {
-  return isMissionBusyForCalib(st.mission?.state) || isMappingStackMode(st.stack_mode) || !!st.docking_active || st.status?.busy === 'auto_cal' || !!st.calib_active || bridgeOpBusy();
+  return isMissionBusyForCalib(st.mission?.state) || isMappingStackMode(st.stack_mode) || !!st.docking_active || st.status?.busy === 'auto_cal' || !!st.calib_active || st.nav_state === 'navigating' || bridgeOpBusy();
 }
 function isPlanOverlayStale(mySeq, myEp) {
   return mySeq !== planOverlaySeq || myEp !== pollEpoch || isRobotBusyForPlan();
@@ -3704,6 +3709,7 @@ function resetRobotTelemetryState() {
     error_state: null, last_motion: null, last_known_fuel_pct: null, last_known_raw_fuel_pct: null,
     last_known_ext_pwr: null, last_known_charging: null, standby_fuel_live: false,
     nav_state: 'standby', stack_mode: 'standby', docking_active: false, calib_active: false,
+    keepout_sync: { ok: true, message: '' }, nav_starting: false, undock_active: false,
     status: {}, mission: { state: 'idle', message: '', actual_path: [] },
   });
   activeCalibFlag = false;

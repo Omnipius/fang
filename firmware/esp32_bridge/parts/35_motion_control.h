@@ -515,7 +515,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             float slow_start = fmaxf(clean_prof ? 0.50f : 0.44f, front_stop + (clean_prof ? 0.25f : 0.20f));
             float half_w = clean_prof ? fmaxf(0.08f, d_half_w - 0.013f) : (d_half_w + 0.007f);
             float look_s = clean_prof ? 0.45f : 0.75f;
-            float box_front = (motion_profile == PROFILE_EDGE) ? front_box_x : lds_scan_front_box_sym;
+            float box_front = (motion_profile == PROFILE_EDGE && wall_sensor_side != 0) ? front_box_x : lds_scan_front_box_sym;
             float eff_front = (box_front < 9.0f) ? fminf(lds_front_m, box_front) : lds_front_m;
 
             if (eff_front < slow_start) {

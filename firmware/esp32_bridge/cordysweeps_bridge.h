@@ -1697,6 +1697,7 @@ inline void reset_auto_state() {
   lds_edge_fit_ry_front_proj = 0.0f;
   lds_scan_front_box_fit = 9.9f;
   lds_scan_front_box_nofit = 9.9f;
+  lds_scan_front_box_sym = 9.9f;
   lds_scan_fr_intrude_fit = 0;
   lds_scan_fr_intrude_nofit = 0;
   lds_scan_fr_step_fit = false;
@@ -4096,7 +4097,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             float slow_start = fmaxf(clean_prof ? 0.50f : 0.44f, front_stop + (clean_prof ? 0.25f : 0.20f));
             float half_w = clean_prof ? fmaxf(0.08f, d_half_w - 0.013f) : (d_half_w + 0.007f);
             float look_s = clean_prof ? 0.45f : 0.75f;
-            float box_front = (motion_profile == PROFILE_EDGE) ? front_box_x : lds_scan_front_box_sym;
+            float box_front = (motion_profile == PROFILE_EDGE && wall_sensor_side != 0) ? front_box_x : lds_scan_front_box_sym;
             float eff_front = (box_front < 9.0f) ? fminf(lds_front_m, box_front) : lds_front_m;
 
             if (eff_front < slow_start) {
@@ -4989,10 +4990,6 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     return;
   } else if (istarts_with_word(line, "setmotor")) {
     bool managed_mode = (auto_mode || passive_mode);
-    if (!managed_mode) {
-      standalone_suppress_replies = 0;
-      standalone_suppress_until_ms = 0;
-    }
     bool has_wheel_cmd = has_any_wheel_cmd(line);
     bool wheel_nz = is_nonzero_wheel_cmd(line);
     uint8_t final_on_mask = 0, final_off_mask = 0;
@@ -5119,6 +5116,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     return;
   }
 
+  if (is_standalone_injected_stop_ack(line)) {
+    standalone_suppress_replies = 0;
+    standalone_suppress_until_ms = 0;
+  }
   write_uart_line(uart, line);
 }
 

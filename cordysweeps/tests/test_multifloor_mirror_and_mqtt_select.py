@@ -83,6 +83,7 @@ class TestMultifloorMirrorAndMqttSelect(unittest.TestCase):
                 wp.activate_floor(fl["id"], data_dir=td)
                 self.assertIsNone(map_polish._default_origin_pose({"width": 200, "height": 200, "resolution": 0.05, "origin": [-5.0, -5.0, 0.0]}))
                 mgr = MagicMock(stack_mode="standby", docking_active=False, calib_active=False, last_preview={"x": 1}, last_amcl=[1, 2, 3], latest_status={"amcl": [1, 2, 3]}, zones_version=0)
+                mgr.is_running.return_value = False
                 mission = MagicMock(active_tracker="old", completed_zones={"r1"})
                 mission.get_status.return_value = {"state": "paused"}
                 body, code = rf.activate_floor_sync(mgr, mission, "main_floor")

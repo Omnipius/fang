@@ -148,10 +148,12 @@ def _nav_starting_active(mgr) -> bool:
 
 
 def _floor_switch_busy(mgr, mission) -> bool:
+    from web.routes_control import _bridge_startup_busy_msg
     return (
         mission_is_busy(mission)
         or _dock_or_calib_busy(mgr)
-        or _nav_starting_active(mgr)
+        or (_bridge_startup_busy_msg(mgr) is not None)
+        or getattr(mgr, "nav_state", "") == "navigating"
         or getattr(mgr, "stack_mode", "") in ("mapping", "remap")
     )
 
@@ -161,13 +163,14 @@ def _mgr_active_or_dirty(mgr) -> bool:
     return bool(running or getattr(mgr, "_bridge_switch_dirty", False) is True)
 
 
-def _stop_stack_if_running(mgr) -> None:
+def _stop_stack_if_running(mgr) -> bool:
     if not _mgr_active_or_dirty(mgr):
-        return
+        return True
     if callable(getattr(mgr, "disengage", None)):
         mgr.disengage(_lock_held=True)
     else:
         mgr.stop_stack()
+    return not _mgr_active_or_dirty(mgr)
 
 
 async def _h_list_floors(_request):
@@ -334,14 +337,20 @@ def _floor_switch_busy_msg(mgr, mission):
     return None
 
 
-def _activate_floor_locked(mgr, mission, floor_id: str) -> tuple:
+def _precheck_floor_switch(mgr, mission, floor_id: str) -> tuple:
     if (busy_msg := _floor_switch_busy_msg(mgr, mission)) is not None:
-        return {"error": busy_msg}, 409
+        return None, ({"error": busy_msg}, 409)
     prev_floor, err_resp = _resolve_floor_switch_prev(floor_id)
+    return (None, err_resp) if err_resp is not None else (prev_floor, None)
+
+
+def _activate_floor_locked(mgr, mission, floor_id: str) -> tuple:
+    prev_floor, err_resp = _precheck_floor_switch(mgr, mission, floor_id)
     if err_resp is not None:
         return err_resp
     snap = _snapshot_mgr_floor(mgr, mission)
-    _stop_stack_if_running(mgr)
+    if not _stop_stack_if_running(mgr):
+        return {"error": "Failed to stop running stack or bridge switch before switching floors"}, 409
     try:
         res = activate_floor(floor_id)
         meta = _reload_mgr_for_floor(mgr, floor_paths(res["active_floor"]), mission=mission, floor_id=res["active_floor"])
