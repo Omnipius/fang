@@ -223,7 +223,7 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         self.assertIn("inline void halt_motion_to_idle(esphome::uart::UARTComponent *uart)", fw40)
         self.assertIn("stop_wheels_only(uart);", fw40)
         self.assertIn("if (active_rec) clear_motion_targets_only();", fw40)
-        self.assertIn("bool side_switched = (side_graze_until_ms > 0", fw20)
+        self.assertIn("side_switched = (side_graze_until_ms > 0", fw20)
         self.assertIn("pending_motor_update = false;", fw40)
         self.assertIn('emit_frame("#E BAD_PATH\\x1A");', fw40)
         self.assertIn("if (was_dock) halt_motion_to_idle(uart);", fw40)
@@ -462,3 +462,29 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         self.assertEqual(sess.handle_line("#PATH 0 0 0.5,0.0"), ["#ACK PATH 1"])
         step_path_follow(sess, (0.0, 0.0, 0.0, 0.0, 0.0))
         self.assertAlmostEqual(ad.vx, 0.09, places=3)
+
+    def test_esp32_halt_and_graze_guards_plus_rooted_deadman_filtering(self):
+        from firmware.rooted_vacuum_bridge import BridgeProtocolSession, LoopbackSimAdapter
+        from firmware.rooted_vacuum_bridge.cordysweeps_linux_bridge import CordySweepsBridgeServer
+        root = pathlib.Path(__file__).resolve().parents[2] / "firmware" / "esp32_bridge" / "parts"
+        proto = (root / "40_tcp_protocol.h").read_text(encoding="utf-8")
+        sensors = (root / "20_uart_and_sensors.h").read_text(encoding="utf-8")
+        self.assertIn("edge_hold_rem_m = 0.0f;", proto)
+        self.assertIn("bool active_rec = !is_docked_power() && !wheel_drops && !raw_wheel_drop &&", proto)
+        self.assertIn("side_graze_until_ms = nonzero_deadline(now_ms, 550u);", sensors)
+        self.assertIn("if (turret_bump || side_switched || bumper_cooldown_ms == 0", sensors)
+        self.assertIn("retract_hold_until_ms = 0;\n    cliff_retract_hold_until_ms = 0;", sensors)
+        ad = LoopbackSimAdapter(ext_pwr=0, fuel_pct=90.0)
+        srv = CordySweepsBridgeServer.__new__(CordySweepsBridgeServer)
+        srv.session = BridgeProtocolSession(ad)
+        for cmd, out in (
+            ("#EDGE_HOLD", ["#ACK EDGE_HOLD"]), ("#EDGE_HOLD 0.1", ["#ACK EDGE_HOLD"]),
+            ("SetMotor VacuumOn", ["#ACK MOTOR"]), ("#PATH", ["#E BAD_PATH"]),
+            ("#VEL 0.1", ["#E BAD_VEL"]), ("#PROFILE nope", ["#E BAD_PROFILE nope"]),
+            ("BOGUS", ["#E UNKNOWN_CMD BOGUS"]), ("#DOCK_STEER 0.1 24 80", []),
+        ):
+            self.assertFalse(srv._is_keepalive_cmd(cmd, out), cmd)
+        self.assertTrue(srv._is_keepalive_cmd("#ROAM_CHECK", ["#ACK ROAM_CHECK"]))
+        self.assertTrue(srv._is_keepalive_cmd("#VEL 0.1 0.0", []))
+        srv.session._motion = {"kind": "dock_back"}
+        self.assertTrue(srv._is_keepalive_cmd("#DOCK_STEER 0.1 24 80", []))

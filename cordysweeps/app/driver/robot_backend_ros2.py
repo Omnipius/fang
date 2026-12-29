@@ -42,28 +42,11 @@ def live_bridge_caps(driver) -> dict:
     return caps
 
 
-def bump_stop_cancel_seq(drv) -> None:
-    drv._stop_cancel_seq = int(getattr(drv, "_stop_cancel_seq", 0)) + 1
-
-
-def snapshot_and_cancel_goal(drv) -> int:
-    seq = int(getattr(drv, "_stop_cancel_seq", 0))
-    if hasattr(drv, "cancel_active_goal"):
-        drv.cancel_active_goal()
-    return seq
-
-
-def activate_locked_maneuver(drv, maneuver: str, pre_stop_seq: int) -> str:
-    if int(getattr(drv, "_stop_cancel_seq", 0)) != pre_stop_seq:
-        return "Cancelled by stop"
-    drv.busy_maneuver = maneuver
-    if (ev := getattr(drv, "goal_cancel_ev", None)) is not None:
-        ev.clear()
-    return ""
+from driver.follow_path_helpers import activate_locked_maneuver, bump_stop_cancel_seq, snapshot_and_cancel_goal
 
 
 def ros2_calibrated_fuel_pct(val: float) -> float:
-    prof = os.environ.get("NEATO_BATT_PROFILE", "").strip().lower()
+    prof = os.environ.get("NEATO_ROS2_BATT_PROFILE", "").strip().lower()
     if prof and prof not in ("raw", "direct"):
         from battery_cal import calibrate_battery_pct
         return float(calibrate_battery_pct(val, profile=prof))
@@ -144,6 +127,7 @@ def _bumpers_to_mask(bumpers: dict) -> int:
 
 
 def _set_hazard_events(driver) -> None:
+    bump_stop_cancel_seq(driver)
     for ev_name in ("obstacle_ev", "goal_cancel_ev", "move_done_ev", "rotate_done_ev", "dock_ev"):
         ev = getattr(driver, ev_name, None)
         if ev is not None:
@@ -204,6 +188,7 @@ def ingest_ros2_imu(driver, msg) -> None:
 
 
 def abort_active_goal_on_dock(driver) -> None:
+    bump_stop_cancel_seq(driver)
     ev = getattr(driver, "goal_cancel_ev", None)
     if ev is not None:
         ev.set()

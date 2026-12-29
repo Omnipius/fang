@@ -11,6 +11,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from std_srvs.srv import Trigger
 
 
+def _cancel_nav_resp(node) -> dict:
+    from driver.follow_path_helpers import bump_stop_cancel_seq
+    bump_stop_cancel_seq(node)
+    node.cancel_active_goal()
+    return {"success": True, "message": "Cancelled"}
+
+
 def _state_payload(node) -> dict:
     return {
         "status": node.get_status_dict(), "scan": node.latest_scan_xy,
@@ -148,7 +155,7 @@ def _handle_post(node, path: str, body: dict):
             line_start=body.get("line_start"), via_points=body.get("via_points"),
             mid_goal=bool(body.get("mid_goal", False)),
         ),
-        "/internal/cancel_nav": lambda: (node.cancel_active_goal(), {"success": True, "message": "Cancelled"})[1],
+        "/internal/cancel_nav": lambda: _cancel_nav_resp(node),
         "/internal/initialpose": lambda: node.publish_initial_pose(float(body.get("x", 0.0)), float(body.get("y", 0.0)), float(body.get("yaw", 0.0))),
         "/internal/relocalize": lambda: node._auto_relocalize_if_drifted(force_global=bool(body.get("force_global", False))),
         "/internal/uart_recover": lambda: _uart_recover_resp(node),

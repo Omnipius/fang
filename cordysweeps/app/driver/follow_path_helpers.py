@@ -3,6 +3,60 @@
 """Flat CC<=5 helpers for FollowPath dispatch, completion callbacks, and cancellation."""
 
 import math
+import threading
+
+
+_CANCEL_SEQ_INIT_LOCK = threading.Lock()
+
+
+def _cancel_seq_lock(drv) -> threading.Lock:
+    with _CANCEL_SEQ_INIT_LOCK:
+        lk = getattr(drv, "_cancel_seq_lock", None)
+        if lk is None:
+            lk = threading.Lock()
+            drv._cancel_seq_lock = lk
+        return lk
+
+
+def bump_stop_cancel_seq(drv) -> int:
+    """Atomically increment cancel sequence and set goal_cancel_ev if present."""
+    with _cancel_seq_lock(drv):
+        seq = int(getattr(drv, "_stop_cancel_seq", 0)) + 1
+        drv._stop_cancel_seq = seq
+        if (ev := getattr(drv, "goal_cancel_ev", None)) is not None:
+            ev.set()
+        return seq
+
+
+def snapshot_and_cancel_goal(drv) -> int:
+    """Snapshot cancel sequence under lock, then cancel any active goal outside lock."""
+    with _cancel_seq_lock(drv):
+        seq = int(getattr(drv, "_stop_cancel_seq", 0))
+    if hasattr(drv, "cancel_active_goal"):
+        drv.cancel_active_goal()
+    return seq
+
+
+def activate_locked_maneuver(drv, maneuver: str, pre_stop_seq: int) -> str:
+    """Atomically verify cancel sequence unchanged, set busy_maneuver, and clear cancel event."""
+    with _cancel_seq_lock(drv):
+        if int(getattr(drv, "_stop_cancel_seq", 0)) != pre_stop_seq:
+            return "Cancelled by stop"
+        drv.busy_maneuver = maneuver
+        if (ev := getattr(drv, "goal_cancel_ev", None)) is not None:
+            ev.clear()
+        return ""
+
+
+def ros2_dock_already_powered(owner, res) -> bool:
+    """Short-circuit ROS 2 dock Trigger calls when already seated on external dock power."""
+    ep = int(getattr(owner, "ext_pwr", 0) or 0)
+    vv = float(getattr(owner, "vext_v", 0.0) or 0.0)
+    if ep != 1 and vv < 10.0:
+        return False
+    owner.dock_result = "DOCKED"
+    res.success, res.message = True, f"Already docked (ext_pwr={ep}, vext={vv:.2f}V)"
+    return True
 
 
 def build_follow_path_msg(pose_cls, pts: list, yaw: float, has_yaw: bool):

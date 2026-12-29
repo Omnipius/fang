@@ -144,11 +144,28 @@ def _clean_lower(rec: dict, key: str) -> str:
     return str(rec.get(key) or "").strip().lower() if isinstance(rec, dict) else ""
 
 
+VALID_BATTERY_PROFILES = frozenset(("raw", "direct", "liion_standard", "neato_d3_liion_degraded", "nimh_gen2", "custom", "linear"))
+
+
+def validate_battery_profile(raw) -> str:
+    """Validate an optional per-robot battery_profile name."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError("battery_profile must be a string")
+    s = raw.strip().lower()
+    if s and s not in VALID_BATTERY_PROFILES:
+        raise ValueError(f"Unsupported battery_profile '{s}'")
+    return s
+
+
 def battery_profile_for_robot(rec: dict, is_ros2: bool = False) -> str:
     """Resolve effective battery calibration profile name for a robot record."""
     if (prof := _clean_lower(rec, "battery_profile")):
         return prof
-    return "raw" if (is_ros2 or _clean_lower(rec, "model") in ("generic_round", "generic_rect")) else ""
+    if is_ros2:
+        return os.environ.get("NEATO_ROS2_BATT_PROFILE", "").strip().lower() or "raw"
+    return "raw" if _clean_lower(rec, "model") in ("generic_round", "generic_rect") else ""
 
 
 def calibrate_battery_pct(

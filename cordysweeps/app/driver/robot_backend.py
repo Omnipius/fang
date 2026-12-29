@@ -199,10 +199,9 @@ class StandardRos2Backend(CommonRobotBackend):
         cancel_follow_path_handle(d)
 
     def disengage(self) -> tuple[bool, str]:
-        d = self.driver
-        self._cancel_driver_goal(d)
-        self._publish_twist(0.0, 0.0)
-        publish_ros2_motors_off(d)
+        from driver.follow_path_helpers import bump_stop_cancel_seq
+        d = self.driver; bump_stop_cancel_seq(d); self._cancel_driver_goal(d)
+        self._publish_twist(0.0, 0.0); publish_ros2_motors_off(d)
         d.engaged = d.auto_mode = d.vacuum_on = d.brush_on = d.side_brush_on = False
         return True, "Disengaged ROS 2 backend"
 

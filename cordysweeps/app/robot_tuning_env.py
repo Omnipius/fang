@@ -138,10 +138,22 @@ def resolve_create_robot_backend(payload: dict, model: str) -> str:
     return normalize_robot_backend(None, model)
 
 
+def _apply_battery_profile_update(r: dict, payload: dict) -> None:
+    if "battery_profile" not in payload:
+        return
+    from battery_cal import validate_battery_profile
+    bp = validate_battery_profile(payload.get("battery_profile"))
+    if bp:
+        r["battery_profile"] = bp
+    else:
+        r.pop("battery_profile", None)
+
+
 def apply_backend_meta_update(r: dict, payload: dict) -> None:
-    """Apply an explicit robot_backend update using the robot's effective model fallback."""
+    """Apply explicit robot_backend and battery_profile updates with model fallback."""
     if "robot_backend" in payload:
         r["robot_backend"] = validate_robot_backend(payload["robot_backend"], r.get("model", ""))
+    _apply_battery_profile_update(r, payload)
 
 
 def _has_explicit_backend(payload: dict) -> bool:

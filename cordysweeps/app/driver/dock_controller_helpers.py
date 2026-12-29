@@ -176,14 +176,13 @@ def maybe_ros2_undock(owner, res) -> bool:
 
 
 def maybe_ros2_dock(owner, res) -> bool:
+    from driver.follow_path_helpers import ros2_dock_already_powered
     from driver.robot_backend_ros2 import publish_ros2_motors_off, ros2_dock_service_configured
     be = getattr(owner, "backend", None)
-    if not (be and getattr(be, "uses_nav2_controller", False) and ros2_dock_service_configured()):
-        return False
-    publish_ros2_motors_off(owner)
-    owner.vacuum_on = owner.brush_on = owner.side_brush_on = False
-    res.success, res.message = be.call_dock()
-    return True
+    if not (be and getattr(be, "uses_nav2_controller", False) and ros2_dock_service_configured()): return False
+    publish_ros2_motors_off(owner); owner.vacuum_on = owner.brush_on = owner.side_brush_on = False
+    if ros2_dock_already_powered(owner, res): return True
+    res.success, res.message = be.call_dock(); return True
 
 
 def _dock_hazard_err(owner) -> str:

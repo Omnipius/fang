@@ -418,7 +418,7 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         self.assertIn("aux_queue_has_wheel_activate()", fw20)
         self.assertEqual(fw40.count("if (wheel_nz) wheels_moving = true;"), 0)
         self.assertIn("else if (wheel_nz) {\n      wheels_moving = true;\n    }", fw40)
-        self.assertIn("if (turret_bump || bumper_cooldown_ms == 0 || (now_ms - bumper_cooldown_ms > 450)) {", fw20)
+        self.assertIn("if (turret_bump || side_switched || bumper_cooldown_ms == 0 || (now_ms - bumper_cooldown_ms > 450)) {", fw20)
         self.assertIn('if (reject_if_cliff_hold()) { emit_frame("#E MOTOR_INTERLOCK vac\\x1A"); return; }', fw40)
         self.assertIn('if (reject_if_cliff_hold()) { emit_frame("#E MOTOR_INTERLOCK brush\\x1A"); return; }', fw40)
         self.assertIn('if (reject_if_cliff_hold()) { emit_frame("#E MOTOR_INTERLOCK side_brush\\x1A"); return; }', fw40)

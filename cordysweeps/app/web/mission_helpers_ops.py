@@ -420,7 +420,7 @@ def poll_recharge_reading(runner, os_mod, parse_float, norm_state, valid_fuel, h
 
 
 def _valid_robot_entry(item) -> bool:
-    return isinstance(item, dict) and bool(item.get("id"))
+    return isinstance(item, dict) and isinstance(item.get("id"), str) and bool(item.get("id").strip())
 
 
 def _robot_matches_id(item, aid: str) -> bool:

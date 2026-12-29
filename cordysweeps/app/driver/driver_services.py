@@ -327,6 +327,7 @@ class DriverServicesMixin:
         return res
 
     def srv_disengage(self, req, res):
+        from driver.follow_path_helpers import bump_stop_cancel_seq; bump_stop_cancel_seq(self)
         if maybe_backend_trigger(self, "disengage", res): return res
         from driver.mapping_lifecycle_helpers import invalidate_passive_reconnect, send_disengage_teardown, stop_active_background_tasks
         self._disengaging, self.engaged = True, False

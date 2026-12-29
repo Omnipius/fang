@@ -27,8 +27,10 @@ inline void halt_motion_to_idle(esphome::uart::UARTComponent *uart) {
   clear_motion_targets_only();
   rotating_in_place = false; side_graze_until_ms = 0;
   move_allow_rear_touch = false; last_reverse_ms = 0;
+  edge_hold_rem_m = 0.0f;
   dock_seat_stage = 0; dock_rock_start_ms = 0;
   rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear();
+  retract_hold_until_ms = 0; cliff_retract_hold_until_ms = 0;
   clear_aux_wheel_cmds();
   stop_wheels_only(uart);
 }
@@ -416,8 +418,9 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       if (nz && is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
       uint32_t vel_now_ms = esphome::millis();
       if (!nz && (is_docked_power() || wheel_drops || raw_wheel_drop || cliff_hold_active(vel_now_ms))) {
-        bool active_rec = (rear_clear_until_ms > 0 && ms_before(vel_now_ms, rear_clear_until_ms)) ||
-                          cliff_retracting_now(vel_now_ms);
+        bool active_rec = !is_docked_power() && !wheel_drops && !raw_wheel_drop &&
+                          ((rear_clear_until_ms > 0 && ms_before(vel_now_ms, rear_clear_until_ms)) ||
+                           cliff_retracting_now(vel_now_ms));
         if (active_rec) clear_motion_targets_only();
         else halt_motion_to_idle(uart);
         return;

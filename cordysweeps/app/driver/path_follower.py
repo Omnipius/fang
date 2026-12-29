@@ -453,7 +453,8 @@ class PathFollowerMixin:
         except json.JSONDecodeError:
             return
         if data.get("cancel"):
-            self.cancel_active_goal()
+            from driver.follow_path_helpers import bump_stop_cancel_seq
+            bump_stop_cancel_seq(self); self.cancel_active_goal()
             return
         self.start_goal(
             float(data["x"]), float(data["y"]), float(data.get("yaw", 0.0)),

@@ -5770,8 +5770,10 @@ test('robot-switch asset recovery, mapping refresh ordering, cleaned abort, and 
   assert.equal(await ctx.sandbox.reloadMetaForSave(oldEp), false);
   assert.equal(foot.innerText, 'New floor ready');
   assert.equal(toast.textContent || toast.innerText, '');
+  const oldRZ = ctx.sandbox.refreshZones;
   ctx.sandbox.refreshZones = async () => { throw new Error('500 old zones'); };
   assert.equal(await ctx.sandbox.refreshZonesSafe(oldEp), false);
+  ctx.sandbox.refreshZones = oldRZ;
   assert.equal(foot.innerText, 'New floor ready');
   assert.equal(toast.textContent || toast.innerText, '');
   ctx.sandbox.refreshMetaWithNotice(oldEp);
@@ -5794,9 +5796,11 @@ test('robot-switch asset recovery, mapping refresh ordering, cleaned abort, and 
   ctx.sandbox.loadMeta = origLoadMeta;
   // zone mutation combines keep-out sync warning with zone refresh error
   toast.innerText = '';
+  const realRZ = ctx.sandbox.refreshZones;
   ctx.sandbox.refreshZones = async () => { throw new Error('zone-500'); };
   await ctx.sandbox.finishZoneMutation(vm.runInContext('pollEpoch', ctx.sandbox), 'KO warn');
   assert.match(toast.innerText, /KO warn · Zone refresh failed: zone-500/);
+  ctx.sandbox.refreshZones = realRZ;
   // showPlanTimeout clears stuck startMsg when raced with planOverlaySeq advance
   foot.innerText = 'Computing route preview...';
   vm.runInContext('planBusyKind = ""; planOverlaySeq = 20;', ctx.sandbox);
@@ -5850,5 +5854,64 @@ test('robot-switch asset recovery, mapping refresh ordering, cleaned abort, and 
   vm.runInContext('planBusyKind = ""; st.mission = { state: "running" };', ctx.sandbox);
   ctx.sandbox.handlePlanAbort({ timedOut: false, startMsg: 'Computing route preview...' }, 99, vm.runInContext('pollEpoch', ctx.sandbox));
   assert.equal(foot.innerText, 'Path planning cancelled.');
+  // showPlanTimeout does not clobber live mission preview_stats or toast while running; syncRunningPreviewState bumps planOverlaySeq
+  pStats.innerText = 'Live mission stats';
+  toast.innerText = '';
+  vm.runInContext('activeMissionStatsShown = true; planOverlaySeq = 30; activePlanReq = { ctrl: { abort() {} } };', ctx.sandbox);
+  ctx.sandbox.syncRunningPreviewState({ state: 'running' }, false);
+  assert.equal(vm.runInContext('planOverlaySeq', ctx.sandbox), 31);
+  ctx.sandbox.showPlanTimeout({ startMsg: 'Computing route preview...' }, 31, vm.runInContext('pollEpoch', ctx.sandbox));
+  assert.equal(pStats.innerText, 'Live mission stats');
+  assert.equal(toast.innerText, '');
+  vm.runInContext('activeMissionStatsShown = false; st.mission = { state: "idle" };', ctx.sandbox);
+  // reloadRobotSwitchAssets preserves floor HTTP error detail and combines non-throwing loadMeta false
+  toast.innerText = '';
+  const origLF = ctx.sandbox.loadFloors;
+  ctx.sandbox.loadFloors = async (o) => { if (o?.rethrow) throw new Error('floors-503'); return false; };
+  ctx.sandbox.loadMeta = async () => false;
+  const swAssets = await ctx.sandbox.reloadRobotSwitchAssets();
+  assert.equal(swAssets.ok, false);
+  assert.match(swAssets.toastMsg, /floors-503/);
+  assert.match(swAssets.toastMsg, /failed to reload map\/zones/);
+  ctx.sandbox.loadFloors = origLF;
+  ctx.sandbox.loadMeta = origLoadMeta;
+  // finishCalibSaveRes toasts partial robot-list failure when modal closed and success when reopened on same pollEpoch
+  const origLR = ctx.sandbox.loadRobots;
+  ctx.sandbox.loadRobots = async () => false;
+  toast.innerText = '';
+  vm.runInContext('document.getElementById("calib_modal").open = false;', ctx.sandbox);
+  await ctx.sandbox.finishCalibSaveRes({ success: true }, 'Preset loaded.', 'fail', 0, 0, true, null, vm.runInContext('pollEpoch', ctx.sandbox), 'bot_a');
+  assert.match(toast.innerText, /Failed to refresh robot list/);
+  toast.innerText = '';
+  vm.runInContext('document.getElementById("calib_modal").open = true; calibModalEpoch = 5;', ctx.sandbox);
+  await ctx.sandbox.finishCalibSaveRes({ success: true }, 'Manual saved.', 'fail', 4, 0, false, null, vm.runInContext('pollEpoch', ctx.sandbox), '');
+  assert.equal(toast.innerText, 'Manual saved.');
+  const tgeBefore = vm.runInContext('tuningGlobalResetEpoch', ctx.sandbox);
+  ctx.sandbox.clearCalibRobotTuningIfReload(true, '', vm.runInContext('pollEpoch', ctx.sandbox) - 1);
+  assert.equal(vm.runInContext('tuningGlobalResetEpoch', ctx.sandbox), tgeBefore);
+  ctx.sandbox.clearCalibRobotTuningIfReload(true, '', vm.runInContext('pollEpoch', ctx.sandbox));
+  assert.ok(vm.runInContext('tuningGlobalResetEpoch', ctx.sandbox) > tgeBefore);
+  ctx.sandbox.loadRobots = origLR;
+  // refreshZones and loadMeta clear stale same-floor refresh errors on recovery
+  const origApi = ctx.sandbox.apiRequest;
+  vm.runInContext('floorReloadDirty = false;', ctx.sandbox);
+  foot.innerText = 'Zone refresh failed: 500';
+  ctx.sandbox.apiRequest = async (url) => url === 'api/zones'
+    ? { cleaning_zones: [], keepout_zones: [], brush_off_zones: [], room_dividers: [], zones_version: 1 }
+    : { width: 100, height: 100, resolution: 0.05, origin: [0, 0] };
+  assert.equal(await ctx.sandbox.refreshZones(), true);
+  assert.doesNotMatch(foot.innerText, /Zone refresh failed:/);
+  foot.innerText = 'Map metadata refresh failed: 500';
+  assert.equal(await ctx.sandbox.loadMeta(), true);
+  assert.doesNotMatch(foot.innerText, /Map metadata refresh failed:/);
+  // floor CRUD passes epoch so stale-epoch responses never overwrite #foot
+  const seenCallOpts = [];
+  const origCallApi = ctx.sandbox.callApi;
+  ctx.sandbox.callApi = async (u, b, m, o) => { seenCallOpts.push([u, m, o?.epoch]); return { success: false }; };
+  const epCur = vm.runInContext('pollEpoch', ctx.sandbox);
+  await ctx.sandbox.execDeleteFloorReq('f2', epCur);
+  assert.deepEqual(seenCallOpts[0], ['api/floors/f2', 'DELETE', epCur]);
+  ctx.sandbox.callApi = origCallApi;
+  ctx.sandbox.apiRequest = origApi;
   assert.ok(metaCalls >= 0);
 });

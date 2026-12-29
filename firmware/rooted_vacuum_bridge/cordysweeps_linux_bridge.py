@@ -155,8 +155,17 @@ class CordySweepsBridgeServer:
         return ok
 
     @staticmethod
-    def _is_known_reply(out: list) -> bool:
-        return not (len(out) == 1 and str(out[0]).startswith("#E UNKNOWN_CMD"))
+    def _is_err_or_stub(line: str, out: list) -> bool:
+        if line == "#EDGE_HOLD" or line.startswith(("#EDGE_HOLD ", "SetMotor ")):
+            return True
+        return len(out) == 1 and str(out[0]).startswith(("#E UNKNOWN_CMD", "#E BAD_"))
+
+    def _is_keepalive_cmd(self, line: str, out: list) -> bool:
+        if self._is_err_or_stub(line, out):
+            return False
+        if line.startswith("#DOCK_STEER ") and not out and not self.session._in_dock_back_mode():
+            return False
+        return True
 
     def _process_rx_chunk(self, chunk: bytes, buf: str) -> tuple:
         if len(buf) + len(chunk) > _MAX_RX_BUF_BYTES:
@@ -165,7 +174,7 @@ class CordySweepsBridgeServer:
         replies, any_known = [], False
         for line in lines:
             out = self.session.handle_line(line)
-            any_known = any_known or self._is_known_reply(out)
+            any_known = any_known or self._is_keepalive_cmd(line, out)
             replies.extend(out)
         if any_known:
             self._last_rx_ts = time.monotonic()

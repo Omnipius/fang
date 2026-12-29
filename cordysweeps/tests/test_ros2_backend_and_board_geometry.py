@@ -244,7 +244,7 @@ class TestRos2BackendAndBoardGeometry(unittest.TestCase):
         pre2 = snapshot_and_cancel_goal(md)
         self.assertEqual(activate_locked_maneuver(md, "undock", pre2), "")
         self.assertEqual((md.busy_maneuver, ev.is_set()), ("undock", False))
-        with patch.dict(os.environ, {"NEATO_BATT_PROFILE": "neato_d3_liion_degraded"}):
+        with patch.dict(os.environ, {"NEATO_BATT_PROFILE": "neato_d3_liion_degraded", "NEATO_ROS2_BATT_PROFILE": "neato_d3_liion_degraded"}):
             self.assertLess(ros2_calibrated_fuel_pct(80.0), 70.0)
         self.assertEqual(_pick_active_robot_entry({"active_robot": "missing", "robots": [{"id": "first"}]}), {"id": "first"})
         self.assertFalse(_valid_robots_payload({"robots": []}))
@@ -257,6 +257,62 @@ class TestRos2BackendAndBoardGeometry(unittest.TestCase):
         with patch("driver.robot_backend_ros2._rclpy_ctx_down", return_value=False), patch("driver.robot_backend_ros2.time.sleep") as m_sl:
             self.assertEqual(_service_ready_step(cli_imm, _t.monotonic() + 2.0, None), "")
             m_sl.assert_called_once()
+
+    def test_ros2_battery_profile_env_isolation_and_robot_entry_validation(self):
+        from battery_cal import validate_battery_profile
+        from driver.robot_backend_ros2 import ros2_calibrated_fuel_pct
+        from robot_profiles_helpers import build_robot_env
+        from robot_tuning_env import apply_backend_meta_update
+        from web.mission_helpers_ops import _valid_robot_entry
+        with patch.dict(os.environ, {"NEATO_BATT_PROFILE": "liion_standard"}, clear=False):
+            os.environ.pop("NEATO_ROS2_BATT_PROFILE", None)
+            self.assertEqual(ros2_calibrated_fuel_pct(50.0), 50.0)
+        env_raw = build_robot_env({"model": "neato_d8_d10", "robot_backend": "ros2_cmd_vel", "host": "h", "port": 9100})
+        env_exp = build_robot_env({"model": "neato_d8_d10", "robot_backend": "ros2_cmd_vel", "battery_profile": "neato_d3_liion_degraded", "host": "h", "port": 9100})
+        self.assertEqual((env_raw["NEATO_ROS2_BATT_PROFILE"], env_exp["NEATO_ROS2_BATT_PROFILE"]), ("raw", "neato_d3_liion_degraded"))
+        self.assertEqual(validate_battery_profile(" Raw "), "raw")
+        self.assertEqual(validate_battery_profile(None), "")
+        with self.assertRaises(ValueError): validate_battery_profile("bad_curve")
+        with self.assertRaises(ValueError): validate_battery_profile(123)
+        rec = {"model": "neato_d8_d10"}
+        apply_backend_meta_update(rec, {"battery_profile": "neato_d3_liion_degraded"})
+        self.assertEqual(rec["battery_profile"], "neato_d3_liion_degraded")
+        apply_backend_meta_update(rec, {"battery_profile": ""})
+        self.assertNotIn("battery_profile", rec)
+        self.assertFalse(_valid_robot_entry({"id": "   "}))
+        self.assertFalse(_valid_robot_entry({"id": 123}))
+        self.assertTrue(_valid_robot_entry({"id": "bot_1"}))
+
+    def test_cancel_sequence_guards_cover_all_abort_paths_and_ros2_dock_power(self):
+        import threading
+        from driver.dock_controller_helpers import maybe_ros2_dock
+        from driver.driver_services import DriverServicesMixin
+        from driver.internal_http import _cancel_nav_resp
+        from driver.path_follower import PathFollowerMixin
+        from driver.robot_backend import StandardRos2Backend
+        from driver.robot_backend_ros2 import abort_active_goal_on_dock, activate_locked_maneuver, bump_stop_cancel_seq, snapshot_and_cancel_goal
+        ev = threading.Event()
+        d = type("D", (), {
+            "goal_cancel_ev": ev, "engaged": True, "auto_mode": False, "vacuum_on": False, "brush_on": False, "side_brush_on": False,
+            "ctrl_lock": threading.Lock(), "busy_maneuver": None, "sock": None, "ext_pwr": 1, "vext_v": 19.0,
+            "pub_ros2_cmd_vel": None, "pub_ros2_vacuum": None, "pub_ros2_brush": None, "pub_ros2_side_brush": None,
+            "cancel_active_goal": lambda self: self.goal_cancel_ev.set(), "_notify_motion": lambda self: None,
+        })()
+        pre = snapshot_and_cancel_goal(d); seq1 = bump_stop_cancel_seq(d)
+        self.assertTrue(ev.is_set()); self.assertEqual(activate_locked_maneuver(d, "dock_nav", pre), "Cancelled by stop")
+        StandardRos2Backend(d).disengage(); self.assertGreater(d._stop_cancel_seq, seq1)
+        seq2 = d._stop_cancel_seq; abort_active_goal_on_dock(d); self.assertGreater(d._stop_cancel_seq, seq2)
+        seq3 = d._stop_cancel_seq; self.assertTrue(_cancel_nav_resp(d)["success"]); self.assertGreater(d._stop_cancel_seq, seq3)
+        seq4 = d._stop_cancel_seq; PathFollowerMixin.on_goal_cmd(d, type("M", (), {"data": '{"cancel": true}'})()); self.assertGreater(d._stop_cancel_seq, seq4)
+        seq5 = d._stop_cancel_seq; res = type("R", (), {"success": False, "message": ""})()
+        with patch("driver.driver_services.maybe_backend_trigger", return_value=True):
+            DriverServicesMixin.srv_disengage(d, None, res)
+        self.assertGreater(d._stop_cancel_seq, seq5)
+        called = []
+        d.backend = type("B", (), {"uses_nav2_controller": True, "call_dock": lambda self: (called.append(1), (True, "ok"))[1]})()
+        with patch.dict(os.environ, {"NEATO_ROS2_DOCK_SERVICE": "/dock"}), patch("driver.robot_backend_ros2.publish_ros2_motors_off"):
+            self.assertTrue(maybe_ros2_dock(d, res))
+        self.assertTrue(res.success); self.assertIn("Already docked", res.message); self.assertEqual(called, [])
 
 if __name__ == "__main__":
     unittest.main()

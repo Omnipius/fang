@@ -277,25 +277,16 @@ def _require_model_id(model) -> str:
 
 
 def create_robot(payload: dict, data_dir: str = None) -> dict:
-    name = _validate_name(payload.get("name"))
-    model = _require_model_id(payload.get("model"))
-    preset = get_model_preset(model)
-    host = _validate_host(payload.get("host", "neato-vacuum.local"))
-    port = _validate_port(payload.get("port", 9100))
-    sw = str(payload.get("bridge_switch_entity") or "").strip()[:120]
-    default_floor = _opt_default_floor(payload, data_dir)
+    from battery_cal import validate_battery_profile
+    name, model = _validate_name(payload.get("name")), _require_model_id(payload.get("model"))
+    preset, host, port = get_model_preset(model), _validate_host(payload.get("host", "neato-vacuum.local")), _validate_port(payload.get("port", 9100))
+    sw, bp, default_floor = str(payload.get("bridge_switch_entity") or "").strip()[:120], validate_battery_profile(payload.get("battery_profile")), _opt_default_floor(payload, data_dir)
     with _robots_guard(data_dir):
         p, data = _load_or_seed_locked(data_dir)
         taken = {r.get("id") for r in data["robots"] if isinstance(r, dict)}
-        entry = {
-            "id": _unique_id(_slugify(name), taken), "name": name, "model": model, "robot_backend": resolve_create_robot_backend(payload, model),
-            "host": host, "port": port, "bridge_switch_entity": sw,
-            "default_floor": default_floor,
-            "kinematics": preset["kinematics"], "tuning": preset["tuning"], "updated_at": _utc_now(),
-        }
-        data["robots"].append(entry)
-        _atomic_write(p, data)
-        return _normalized_robot_snap(entry)
+        entry = {"id": _unique_id(_slugify(name), taken), "name": name, "model": model, "robot_backend": resolve_create_robot_backend(payload, model), "host": host, "port": port, "bridge_switch_entity": sw, "default_floor": default_floor, "kinematics": preset["kinematics"], "tuning": preset["tuning"], "updated_at": _utc_now()}
+        if bp: entry["battery_profile"] = bp
+        data["robots"].append(entry); _atomic_write(p, data); return _normalized_robot_snap(entry)
 
 
 _META_SETTERS = {"name": _validate_name, "model": _require_model_id, "host": _validate_host, "port": _validate_port, "bridge_switch_entity": lambda v: str(v or "").strip()[:120]}

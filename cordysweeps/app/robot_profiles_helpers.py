@@ -203,7 +203,10 @@ def build_robot_env(robot: dict) -> dict:
     from battery_cal import battery_profile_for_robot
     if not isinstance(robot, dict): return {}
     env = {**_base_robot_env(robot), **_tuning_env_map(robot.get("tuning") or {})}
-    if (bprof := battery_profile_for_robot(robot, env.get("NEATO_ROBOT_BACKEND") == "ros2_cmd_vel")): env["NEATO_BATT_PROFILE"] = bprof
+    is_ros2 = env.get("NEATO_ROBOT_BACKEND") == "ros2_cmd_vel"
+    if (bprof := battery_profile_for_robot(robot, is_ros2)):
+        env["NEATO_BATT_PROFILE"] = bprof
+        if is_ros2: env["NEATO_ROS2_BATT_PROFILE"] = bprof
     return env
 
 

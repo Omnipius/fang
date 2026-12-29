@@ -489,9 +489,10 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
       bool pure_side_fwd = ((bmask == 1 || bmask == 8) &&
                             (ctrl_mode == MODE_PATH && !rotating_in_place && v_cmd > 0.01f));
       bool handle_side_graze = false;
+      bool side_switched = false;
       if (pure_side_fwd) {
-        bool side_switched = (side_graze_until_ms > 0 && ms_before(now_ms, side_graze_until_ms) &&
-                              bmask != side_graze_last_mask);
+        side_switched = (side_graze_until_ms > 0 && ms_before(now_ms, side_graze_until_ms) &&
+                         bmask != side_graze_last_mask);
         if (side_switched) {
           side_graze_until_ms = 0;
           side_graze_count = 3;
@@ -508,7 +509,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
         }
         if (side_graze_count <= 2) {
           handle_side_graze = true;
-          side_graze_until_ms = now_ms + 550;
+          side_graze_until_ms = nonzero_deadline(now_ms, 550u);
           side_graze_dir = (bmask == 8) ? 1.0f : -1.0f;
           if (wall_sensor_side != 0 && bmask == (wall_sensor_side > 0 ? 1 : 8)) {
             if (edge_psi_trim < 0.0f) edge_psi_trim = 0.0f;
@@ -550,7 +551,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
                             (ctrl_mode == MODE_MOVE && move_dir > 0.0f);
           bool turret_bump = (bmask & 48) != 0;
           bool no_retract = rear_tight || turret_bump || !fwd_motion;
-          if (turret_bump || bumper_cooldown_ms == 0 || (now_ms - bumper_cooldown_ms > 450)) {
+          if (turret_bump || side_switched || bumper_cooldown_ms == 0 || (now_ms - bumper_cooldown_ms > 450)) {
             bumper_cooldown_ms = now_ms;
             if (lds_fresh) bumper_rear_tight_latched = live_rear_tight;
             // Immediate dead stop + rear-checked switch relief; keep live tap scan warm.
@@ -660,6 +661,8 @@ inline void maybe_stop_clean_motors_on_pwr() {
     clear_aux_wheel_cmds();
     rear_clear_until_ms = 0;
     rear_clear_recovery_cmd.clear();
+    retract_hold_until_ms = 0;
+    cliff_retract_hold_until_ms = 0;
   }
   bool any_vac = (desired_vac_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_VAC) != 0);
   bool any_brush = (desired_brush_rpm > 0) || ((raw_clean_motor_mask & RAW_CLEAN_BRUSH) != 0);
