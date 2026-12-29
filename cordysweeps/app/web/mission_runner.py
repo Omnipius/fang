@@ -246,7 +246,7 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
             from web.routes_map_helpers import set_keepout_sync_state
             msg = "Keepout mask sync missed restarted stack"
             set_keepout_sync_state(mgr, False, msg, True)
-            return cls._keepout_err_dict(msg, {**sync_info, "nav2_reload_ok": False, "message": msg, "standby": False})
+            return cls._keepout_err_dict(msg, {**sync_info, "nav2_reload_ok": False, "result": -1, "message": msg, "standby": False})
         return None
 
     def _clear_mgr_error_if_set(self) -> None:

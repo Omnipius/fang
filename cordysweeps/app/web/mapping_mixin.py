@@ -12,8 +12,71 @@ from web.nav2_manager_helpers import _reap_stale_proc_locked, apply_idle_if_stop
 from web.paths import active_paths, app_script_path
 
 
+def clear_bridge_dirty_if_stopped(mgr) -> None:
+    plock = getattr(mgr, "_proc_lock", None)
+    if plock is None:
+        if getattr(mgr, "proc", None) is None:
+            mgr._bridge_switch_dirty = False
+        return
+    with plock:
+        if getattr(mgr, "proc", None) is None:
+            mgr._bridge_switch_dirty = False
+
+
+def _bump_nav_starting(mgr, delta: int) -> None:
+    cur = getattr(mgr, "_nav_starting_cnt", 0)
+    base = cur if (isinstance(cur, int) and not isinstance(cur, bool)) else 0
+    mgr._nav_starting_cnt = max(0, base + delta)
+
+
 class MappingManagerMixin:
     """Supervises slam_toolbox standalone mapping and parallel quiet remap stacks."""
+
+    def _current_proc(self):
+        plock = getattr(self, "_proc_lock", None)
+        if plock is None:
+            return getattr(self, "proc", None)
+        with plock:
+            return getattr(self, "proc", None)
+
+    def _adjust_nav_starting(self, delta: int) -> None:
+        lock = getattr(self, "_state_lock", None)
+        if lock is None:
+            _bump_nav_starting(self, delta)
+            return
+        with lock:
+            _bump_nav_starting(self, delta)
+
+    def _stop_proc_if_current(self, expected_proc) -> None:
+        if expected_proc is not None:
+            with self._proc_lock:
+                if self.proc is not expected_proc:
+                    return
+        self.stop_stack()
+
+    def _fail_ensure_started_proc(self, timeout_s: float, reason: str, keep_stack_on_fail: bool, expected_proc) -> dict:
+        from web.nav2_manager_helpers import nav2_startup_error_msg
+        if reason == "exited" or (not keep_stack_on_fail and reason == "timeout"):
+            self._stop_proc_if_current(expected_proc)
+        return {"success": False, "message": nav2_startup_error_msg(timeout_s, reason)}
+
+    def _run_ensure_started(self, timeout_s: float = 45.0, allow_remap: bool = False, keep_stack_on_fail: bool = False, _lock_held: bool = False) -> dict:
+        from web.nav2_manager_helpers import prepare_or_hot_nav
+        from web.routes_map_helpers import finish_nav_ensure_started
+        self._adjust_nav_starting(1)
+        try:
+            ok_res, err = prepare_or_hot_nav(self, timeout_s, allow_remap=allow_remap, _lock_held=_lock_held)
+            if ok_res is not None:
+                return ok_res
+            if err is not None:
+                return err
+            expected_proc = self._current_proc()
+            ready, reason = self._wait_driver_ready(timeout_s)
+            if not ready:
+                return self._fail_ensure_started_proc(timeout_s, reason, keep_stack_on_fail, expected_proc)
+            return finish_nav_ensure_started(self, keep_stack_on_fail, expected_proc=expected_proc)
+        finally:
+            self._adjust_nav_starting(-1)
 
     def _spawn_stack_if_idle(self, launch_script: str, stack_mode: str) -> bool:
         from web.nav2_manager_helpers import build_launch_env
@@ -25,6 +88,7 @@ class MappingManagerMixin:
             with self._state_lock:
                 self.last_activity_ts = time.monotonic()
                 self.stack_mode = stack_mode
+                self._bridge_switch_dirty = True
                 if stack_mode != "mapping":
                     self.keepout_sync_ok, self.keepout_sync_msg, self._keepout_sync_local_err = False, "Pending startup sync", False
                 self._state_cache_val = None
@@ -75,9 +139,9 @@ class MappingManagerMixin:
         self._idle_if_stopped()
         return {"success": False, "message": "Quiet remap stack exited during startup"}
 
-    def _finish_remap_start(self) -> dict:
+    def _finish_remap_start(self, expected_proc=None) -> dict:
         from web.routes_map_helpers import eval_live_keepout_sync
-        err = eval_live_keepout_sync(self, self.sync_keepout_mask(), "Quiet remap stack", keep_stack_on_fail=False)
+        err = eval_live_keepout_sync(self, self.sync_keepout_mask(), "Quiet remap stack", keep_stack_on_fail=False, expected_proc=expected_proc)
         if err is not None:
             self.logger.warning(f"Quiet remap keepout sync failed: {err.get('message')}")
             return err
@@ -100,10 +164,11 @@ class MappingManagerMixin:
         self.logger.info("Launching quiet remap stack (Nav2 + parallel slam_toolbox)...")
         if not self._spawn_stack_if_idle("remap_launch.py", "remap"):
             return {"success": False, "message": "Another stack is already running"}
+        expected_proc = self._current_proc()
         ready, reason = self._wait_driver_ready(timeout_s)
         if not ready:
             return self._handle_remap_not_ready(reason, timeout_s)
-        return self._finish_remap_start()
+        return self._finish_remap_start(expected_proc=expected_proc)
 
     def _refresh_after_map_save_unlocked(self):
         from web.routes_map_helpers import safe_recompute_rooms

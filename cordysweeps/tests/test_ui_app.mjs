@@ -4151,6 +4151,7 @@ test('Auto-cal stays enabled when idle awake, robot edit sends diff only, zone 4
   assert.equal(sandbox.batteryStatusSuffix({ engaged: false, ext_pwr: 0 }), '');
   vm.runInContext('st.last_known_charging = 1; st.last_known_ext_pwr = null;', sandbox);
   assert.equal(sandbox.batteryStatusSuffix({ engaged: false, ext_pwr: 0 }), ' (Charging)');
+  assert.deepEqual(Array.from(sandbox.formatHeaderStatus({ engaged: false, ext_pwr: 0 }, null)), ['Docked', 'ok']);
   vm.runInContext('st.last_known_charging = 1; st.last_known_ext_pwr = 1;', sandbox);
   assert.equal(sandbox.isRobotDocked({ engaged: false, passive_mapping: true, ext_pwr: 0 }), false);
   assert.equal(sandbox.batteryStatusSuffix({ engaged: false, passive_mapping: true, ext_pwr: 0, charging_active: false }), '');

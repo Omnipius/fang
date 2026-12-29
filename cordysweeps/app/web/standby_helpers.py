@@ -183,7 +183,7 @@ def _clear_charging_if_unpowered(mgr, kv: dict) -> None:
     if "ExtPwrPresent" in kv and getattr(mgr, "last_known_ext_pwr", None) == 0:
         mgr.last_known_charging = 0
     else:
-        _clear_stale_unpowered_if_charging(mgr, "ExtPwrPresent" not in kv and getattr(mgr, "last_known_charging", None) == 1)
+        _clear_stale_unpowered_if_charging(mgr, "ExtPwrPresent" not in kv and "ChargingActive" in kv and getattr(mgr, "last_known_charging", None) == 1)
 
 
 def _refresh_tcp_standby(mgr, now: float) -> None:

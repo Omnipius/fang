@@ -47,9 +47,10 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         self.assertIn("char lbuf[96];", p20)
         self.assertIn("else if (seen_left && seen_right)", p20)
         self.assertIn("if (ext_pwr == 0) vext_v = 0.0f;", p20)
-        self.assertIn("inline bool is_standalone_sensor_frame(", p20)
-        for key in ("FuelPercent", "SNSR_RIGHT_WHEEL_EXTENDED", "PitchInDegrees", "DropSensorLeft", "WallSensor", "VExtV"):
-            self.assertIn(key, p20[p20.index("inline bool is_standalone_sensor_frame("):p20.index("inline void on_uart_rx_body(")])
+        self.assertIn("inline bool is_standalone_setmotor_ack(", p20)
+        self.assertNotIn("is_standalone_sensor_frame", p20)
+        self.assertIn("strncmp(payload.c_str() + i, \"SetMotor\", 8) == 0", p20)
+        self.assertIn("} else if (is_standalone_setmotor_ack(payload)) {", p20)
         self.assertIn("standalone_suppress_replies--;", p20)
         p40 = _read_part("40_tcp_protocol.h")
         self.assertIn("if (managed_wheel_stop && !cliff_retr)", p40)
@@ -72,8 +73,14 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         self.assertFalse(restarted.keepout_sync_ok)
         restarted.stop_stack.assert_not_called()
         restarted._proc_lock = threading.Lock()
-        restarted.proc = SimpleNamespace(poll=lambda: None)
+        own_proc = SimpleNamespace(poll=lambda: None)
+        other_proc = SimpleNamespace(poll=lambda: None)
+        restarted.proc = own_proc
         self.assertIsNone(rmh.apply_standby_keepout_if_stopped(restarted, 1))
+        rmh._eval_standby_or_exit(restarted, "Nav2 stack", False, expected_proc=other_proc)
+        restarted.stop_stack.assert_not_called()
+        rmh._eval_standby_or_exit(restarted, "Nav2 stack", False, expected_proc=own_proc)
+        restarted.stop_stack.assert_called_once()
 
     def test_quiet_remap_fails_closed_on_corrupt_and_reload_failure(self):
         from web.mapping_mixin import MappingManagerMixin
@@ -115,6 +122,7 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         self.assertFalse(r_toctou["success"])
         self.assertFalse(runner.mgr.keepout_sync_ok)
         self.assertFalse(r_toctou["keepout_sync"]["nav2_reload_ok"])
+        self.assertEqual(r_toctou["keepout_sync"]["result"], -1)
         self.assertFalse(r_toctou["keepout_sync"]["standby"])
         order = []
         runner.mgr.is_running = lambda: False
@@ -153,6 +161,9 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         with patch.object(sh, "_fetch_ha_standby_vals", return_value=(None, True, 0, True, 1)):
             sh._refresh_ha_locked(mgr, 101.0)
         self.assertEqual((mgr.last_known_ext_pwr, mgr.last_known_charging), (0, 0))
+        with patch("web.mission_helpers_ops.poll_charger_via_tcp", return_value={}):
+            sh._refresh_tcp_standby(mgr, 199.0)
+        self.assertEqual(mgr.last_known_ext_pwr, 0)
         with patch("web.mission_helpers_ops.poll_charger_via_tcp", return_value={"ChargingActive": "1"}):
             sh._refresh_tcp_standby(mgr, 200.0)
         self.assertEqual((mgr.last_known_ext_pwr, mgr.last_known_charging), (None, 1))
@@ -194,6 +205,32 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
             finally:
                 rm._MAPPING_OP_LOCK.release()
         mgr.stop_mapping.assert_not_called()
+
+    def test_reaped_crash_disengage_and_floor_busy_and_derive_charging(self):
+        from web import nav2_manager_helpers as nmh, routes_control_helpers as rch, routes_floors as rf
+        from web.nav2_manager import Nav2Manager
+        dead = SimpleNamespace(poll=lambda: 1, pid=99999)
+        crashed = object.__new__(Nav2Manager)
+        crashed._proc_lock, crashed._state_lock, crashed.sync_lock = threading.RLock(), threading.RLock(), threading.Lock()
+        crashed.proc, crashed.stack_mode, crashed.nav_state, crashed.error_state = dead, "nav", "idle", None
+        crashed._bridge_switch_dirty, crashed.last_amcl, crashed.has_known_pose = True, [0.0, 0.0, 0.0], False
+        crashed.latest_status, crashed.latest_scan, crashed.zones_mgr, crashed.logger = {}, [], SimpleNamespace(get_all=lambda: {}), MagicMock()
+        crashed._default_status_fn = lambda: {}
+        crashed._reset_http_conn = lambda: None
+        crashed._terminate_proc_group = lambda _p: None
+        self.assertFalse(crashed.is_running())
+        self.assertEqual(crashed.stack_mode, "standby")
+        with patch("web.nav2_manager._turn_bridge_switch_off") as sw_off:
+            crashed.disengage()
+        sw_off.assert_called_once_with(crashed.logger, crashed)
+        self.assertFalse(crashed._bridge_switch_dirty)
+        self.assertTrue(rf._floor_switch_busy(SimpleNamespace(_nav_starting_cnt=1, stack_mode="standby"), None))
+        calls = iter([{"floor_id": "main", "keepout_pgm": "p", "keepout_yaml": "y"}, {"floor_id": "upper"}])
+        smgr = SimpleNamespace(sync_lock=threading.Lock(), _state_lock=threading.Lock(), meta={}, zones_mgr=SimpleNamespace(compile_keepout_mask=lambda *_a, **_kw: {"enabled_keepouts": 1}), is_running=lambda: False)
+        self.assertFalse(nmh.sync_keepout_mask_locked(smgr, lambda: next(calls))["nav2_reload_ok"])
+        idle_m = SimpleNamespace(error_state=None, docking_active=False)
+        self.assertEqual(rch.derive_top_state(idle_m, {"status": {}, "nav_state": "standby"}, {"state": "idle"}, eff_ext_pwr=None, eff_chg=1), "docked")
+        self.assertEqual(rch.derive_top_state(idle_m, {"status": {}, "nav_state": "standby"}, {"state": "idle"}, eff_ext_pwr=0, eff_chg=1), "idle")
 
 
 if __name__ == "__main__":

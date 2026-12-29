@@ -134,7 +134,7 @@ class TestYamlControlsAndProcessReapingVacuum(unittest.TestCase):
             mgr._terminate_proc_group.assert_called_once()
             mock_idle.assert_called_once()
         mgr.stop_stack = MagicMock()
-        mgr._fail_ensure_started(10.0, "exited", keep_stack_on_fail=True)
+        mgr._fail_ensure_started_proc(10.0, "exited", keep_stack_on_fail=True, expected_proc=None)
         mgr.stop_stack.assert_called_once()
 
     def test_short_scans_dock_bounds_and_kin_env(self):

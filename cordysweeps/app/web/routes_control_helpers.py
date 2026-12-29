@@ -19,13 +19,14 @@ async def run_bg(fn, *args):
 
 def is_returning_state(mgr, ms: dict) -> bool: return bool(mgr.docking_active) or (ms["state"] == "running" and "returning to dock" in (ms.get("message") or "").lower())
 def is_error_top_state(mgr, s: dict, ms_st: str) -> bool: return bool(mgr.error_state or ms_st in ("fault", "error") or s.get("wheel_drops"))
-def derive_top_state(mgr, live: dict, ms: dict, eff_ext_pwr=None) -> str:
+def derive_top_state(mgr, live: dict, ms: dict, eff_ext_pwr=None, eff_chg=None) -> str:
     s, ms_st = live["status"], ms["state"]
     if is_error_top_state(mgr, s, ms_st): return "error"
     if is_returning_state(mgr, ms): return "returning"
-    return _derive_non_error_state(live, ms_st, s, eff_ext_pwr=eff_ext_pwr)
-def _idle_or_docked_state(live: dict, ms_st: str, ep) -> str:
-    if ms_st == "recharging" or ep == 1: return "docked"
+    return _derive_non_error_state(live, ms_st, s, eff_ext_pwr=eff_ext_pwr, eff_chg=eff_chg)
+def _docked_power(ep, chg) -> bool: return ep == 1 or (chg == 1 and ep != 0)
+def _idle_or_docked_state(live: dict, ms_st: str, ep, chg=None) -> str:
+    if ms_st == "recharging" or _docked_power(ep, chg): return "docked"
     return "navigating" if live["nav_state"] == "navigating" else "idle"
 def _mqtt_publish_zones(mgr) -> None:
     from web.routes_zones import bump_zones_version
@@ -51,12 +52,13 @@ def estop_halt_motors(mgr) -> None:
         for path in ("/internal/stop", "/internal/vacuum_off", "/internal/brush_off"): estop_call_path(mgr, path)
 
 
-def _derive_non_error_state(live: dict, ms_st: str, s: dict, eff_ext_pwr=None) -> str:
+def _derive_non_error_state(live: dict, ms_st: str, s: dict, eff_ext_pwr=None, eff_chg=None) -> str:
     direct = {"running": "cleaning", "paused": "paused"}.get(ms_st)
     if direct is not None:
         return direct
     ep = s.get("ext_pwr") if eff_ext_pwr is None else eff_ext_pwr
-    return _idle_or_docked_state(live, ms_st, ep)
+    chg = s.get("charging_active") if eff_chg is None else eff_chg
+    return _idle_or_docked_state(live, ms_st, ep, chg)
 
 
 def _idle_nav(live: dict) -> bool:

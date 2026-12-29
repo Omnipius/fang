@@ -143,10 +143,16 @@ def _dock_or_calib_busy(mgr) -> bool:
     )
 
 
+def _nav_starting_active(mgr) -> bool:
+    cnt = getattr(mgr, "_nav_starting_cnt", 0)
+    return isinstance(cnt, int) and not isinstance(cnt, bool) and cnt > 0
+
+
 def _floor_switch_busy(mgr, mission) -> bool:
     return (
         mission_is_busy(mission)
         or _dock_or_calib_busy(mgr)
+        or _nav_starting_active(mgr)
         or getattr(mgr, "stack_mode", "") in ("mapping", "remap")
     )
 

@@ -487,10 +487,10 @@ def sync_keepout_mask_locked(mgr, active_paths_fn) -> dict:
         if compiled.get("skipped_corrupt"):
             return _apply_keepout_result(mgr, False, "Keepout sync skipped (corrupt zones.json)", -1, 0, skipped=True)
         cnt = compiled["enabled_keepouts"]
+        if active_paths_fn()["floor_id"] != ap["floor_id"]:
+            return _apply_keepout_result(mgr, False, "Keepout sync aborted (active floor changed)", -1, cnt)
         if not mgr.is_running():
             from web.routes_map_helpers import apply_standby_keepout_if_stopped
             sr = apply_standby_keepout_if_stopped(mgr, cnt)
             if sr is not None: return sr
-        if active_paths_fn()["floor_id"] != ap["floor_id"]:
-            return _apply_keepout_result(mgr, False, "Keepout sync aborted (active floor changed)", -1, cnt)
         return _reload_driver_keepout(mgr, ap, cnt)

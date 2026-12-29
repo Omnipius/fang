@@ -44,9 +44,10 @@ def build_mqtt_state(mgr, mission) -> dict:
     live = mgr.get_live_state()
     s, ms, err = live["status"], mission.get_status(), (mgr.error_state or {})
     fuel_valid, last_fuel, ext_pwr = resolve_standby_telemetry(mgr, s)
+    eff_chg = s.get("charging_active") if (s.get("engaged") or s.get("passive_mapping")) else getattr(mgr, "last_known_charging", None)
     af_id, af_name = _active_floor_info()
     return {
-        "state": derive_top_state(mgr, live, ms, eff_ext_pwr=ext_pwr), "version": ADDON_VERSION,
+        "state": derive_top_state(mgr, live, ms, eff_ext_pwr=ext_pwr, eff_chg=eff_chg), "version": ADDON_VERSION,
         "engaged": s.get("engaged", False), "fuel_pct": s.get("fuel_pct") if fuel_valid else None,
         "fuel_valid": fuel_valid, "last_known_fuel_pct": last_fuel,
         "raw_fuel_pct": s.get("raw_fuel_pct", 0), "ext_pwr": ext_pwr,

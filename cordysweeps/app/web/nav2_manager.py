@@ -14,7 +14,7 @@ from web.config import (
     ADDON_VERSION, DRIVER_URL, _default_status, _ha_button_for,
     _ha_press_button, _turn_bridge_switch_off, default_suction_preset, load_map_meta,
 )
-from web.mapping_mixin import MappingManagerMixin
+from web.mapping_mixin import MappingManagerMixin, clear_bridge_dirty_if_stopped
 from web.nav2_manager_helpers import (
     _reap_stale_proc_locked, apply_idle_if_stopped, apply_idle_mode, build_nav_goal_payload, cached_state_fresh, capture_fault_pose, checkpoint_before_fault,
     clean_outputs_exist, close_quiet, count_enabled_keepouts, current_state_snapshot,
@@ -199,7 +199,7 @@ class Nav2Manager(MappingManagerMixin):
         self.logger.info("Waking on-demand ROS 2 + Nav2 stack...")
         self.proc = subprocess.Popen(["ros2", "launch", app_script_path("nav2_launch.py")], start_new_session=True, env=build_launch_env())
         with self._state_lock:
-            self.last_activity_ts, self.stack_mode = time.monotonic(), "nav"
+            self.last_activity_ts, self.stack_mode, self._bridge_switch_dirty = time.monotonic(), "nav", True
             self.keepout_sync_ok, self.keepout_sync_msg, self._keepout_sync_local_err = False, "Pending startup sync", False
             self._state_cache_val, self._state_cache_ts = None, 0.0
 
@@ -209,19 +209,8 @@ class Nav2Manager(MappingManagerMixin):
             if self.proc is None:
                 self._spawn_nav_proc()
 
-    def _fail_ensure_started(self, timeout_s: float, reason: str, keep_stack_on_fail: bool) -> dict:
-        if (not keep_stack_on_fail) or reason == "exited": self._stop_on_timeout(reason)
-        return {"success": False, "message": nav2_startup_error_msg(timeout_s, reason)}
-
     def ensure_started(self, timeout_s: float = 45.0, allow_remap: bool = False, keep_stack_on_fail: bool = False, _lock_held: bool = False) -> dict:
-        ok_res, err = prepare_or_hot_nav(self, timeout_s, allow_remap=allow_remap, _lock_held=_lock_held)
-        if ok_res is not None or err is not None:
-            return ok_res if ok_res is not None else err
-        ready, reason = self._wait_driver_ready(timeout_s)
-        if not ready:
-            return self._fail_ensure_started(timeout_s, reason, keep_stack_on_fail)
-        from web.routes_map_helpers import finish_nav_ensure_started
-        return finish_nav_ensure_started(self, keep_stack_on_fail)
+        return self._run_ensure_started(timeout_s=timeout_s, allow_remap=allow_remap, keep_stack_on_fail=keep_stack_on_fail, _lock_held=_lock_held)
 
     def _stop_on_timeout(self, reason: str):
         if reason in ("timeout", "exited"):
@@ -280,11 +269,12 @@ class Nav2Manager(MappingManagerMixin):
             return True
 
     def disengage(self) -> dict:
-        was_active = getattr(self, "stack_mode", "standby") not in ("standby", "error")
-        need_switch_off = self._send_disengage_rpc() if self.is_running() else was_active
+        was_dirty = bool(getattr(self, "_bridge_switch_dirty", False)) or getattr(self, "stack_mode", "standby") not in ("standby", "error")
+        need_switch_off = self._send_disengage_rpc() if self.is_running() else was_dirty
         self.stop_stack()
         if need_switch_off:
             _turn_bridge_switch_off(self.logger, self)
+        clear_bridge_dirty_if_stopped(self)
         return {"success": True, "message": "Disengaged & Nav2 in standby"}
 
     def _is_dock_disconnect(self, dr: dict) -> bool:

@@ -148,7 +148,7 @@ class TestKinematicsCoercionAndYamlQuoting(unittest.TestCase):
         mgr.logger = MagicMock()
         mgr.stop_stack = MagicMock()
         mgr._wait_driver_ready = MagicMock(return_value=(False, "timeout"))
-        with patch("web.nav2_manager.prepare_or_hot_nav", return_value=(None, None)):
+        with patch("web.nav2_manager_helpers.prepare_or_hot_nav", return_value=(None, None)):
             res = mgr.ensure_started(timeout_s=1.0, allow_remap=True, keep_stack_on_fail=True)
         self.assertFalse(res["success"])
         mgr.stop_stack.assert_not_called()

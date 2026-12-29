@@ -2607,7 +2607,7 @@ function isLiveStatus(s) {
   return !!(s?.engaged || s?.passive_mapping);
 }
 function isRobotDocked(s) {
-  return !!(s?.ext_pwr || (!isLiveStatus(s) && st.last_known_ext_pwr === 1));
+  return !!(s?.ext_pwr || (!isLiveStatus(s) && st.last_known_ext_pwr === 1) || isRobotCharging(s));
 }
 function formatHeaderStatus(s, err) {
   const ms = st.mission?.state;

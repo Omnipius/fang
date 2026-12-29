@@ -3145,23 +3145,11 @@ inline void sniff_standalone_interlocks(esphome::uart::UARTComponent *uart, cons
   }
 }
 
-inline bool is_standalone_sensor_frame(const std::string &payload) {
-  return payload.find("ExtPwrPresent") != std::string::npos ||
-         payload.find("FuelPercent") != std::string::npos ||
-         payload.find("VExtV") != std::string::npos ||
-         payload.find("SNSR_LEFT_WHEEL_EXTENDED") != std::string::npos ||
-         payload.find("SNSR_RIGHT_WHEEL_EXTENDED") != std::string::npos ||
-         payload.find("LFRONTBIT") != std::string::npos ||
-         payload.find("AngleInDegrees") != std::string::npos ||
-         payload.find("LeftWheel_PositionInMM") != std::string::npos ||
-         payload.find("ExternalVoltage") != std::string::npos ||
-         payload.find("BatteryVoltage") != std::string::npos ||
-         payload.find("DropSensorLeft") != std::string::npos ||
-         payload.find("LeftDropInMM") != std::string::npos ||
-         payload.find("DropSensorRight") != std::string::npos ||
-         payload.find("RightDropInMM") != std::string::npos ||
-         payload.find("WallSensor") != std::string::npos ||
-         payload.find("PitchInDegrees") != std::string::npos;
+inline bool is_standalone_setmotor_ack(const std::string &payload) {
+  size_t i = 0;
+  while (i < payload.size() && (payload[i] == ' ' || payload[i] == '\t' || payload[i] == '\r' || payload[i] == '\n')) i++;
+  if (i >= payload.size() || payload[i] == '\x1A') return true;
+  return strncmp(payload.c_str() + i, "SetMotor", 8) == 0;
 }
 
 inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::string &payload) {
@@ -3172,7 +3160,7 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
       if (!ms_before(esphome::millis(), standalone_suppress_until_ms)) {
         standalone_suppress_replies = 0;
         standalone_suppress_until_ms = 0;
-      } else if (!is_standalone_sensor_frame(payload)) {
+      } else if (is_standalone_setmotor_ack(payload)) {
         standalone_suppress_replies--;
         return;
       }
