@@ -19,7 +19,7 @@ from web.mission_phases_helpers import (
     edge_fault_reason, edge_replan_base_ok, edge_retry_abort_msg, edge_retry_status_needed, edge_timeout_s,
     end_segment_record, ensure_edge_engaged_impl, enter_first_candidate, entry_abort_msg, entry_fault_terminal_status, fallback_anchor,
     finish_edge_goal_status_impl, handle_quick_loop_result, is_edge_drive_skip, maybe_set_replan_sig, non_fault_outcome,
-    plain_edge_indices, pre_zone_hazard_reason, pre_zone_replan_apply, prepare_edge_step_impl, prev_wp_allows_replan,
+    plain_edge_indices, pre_zone_hazard_reason, pre_zone_replan_apply, prepare_edge_step_impl, prev_wp_allows_replan, paused_edge_goal_res,
     quick_edge_precheck_impl, quick_wp_live_status, record_local_edge_patch, recover_corner_action_impl, recover_fail_or_verify_resumed, restore_clean_profile, resume_fault_msg, reverse_payload, ring_entry_terminal,
     run_corner_action_impl, run_quick_edge_loop_body, run_quick_loops_iter, scaled_wp_clr, set_wp_index_msg, spliced_tail_ok,
     stamp_env_ver, stripe_entry_cands, verify_resumed_engaged, zone_needs_replan_msg,
@@ -244,7 +244,7 @@ class MissionPhasesMixin:
         self.mgr.get_logger().info(f"[EDGE_REPLAN_ORIGINAL] Replanning route back to original {label} waypoint ({target_wp['x']:.2f},{target_wp['y']:.2f}) via live map")
         self.mgr.send_nav_goal(target_wp["x"], target_wp["y"], target_wp["yaw"], has_yaw=False, line_start=None, via_points=None, mid_goal=mid_goal)
         st = self._wait_nav_done(timeout_s=timeout_s, tracker=rs["tracker"], allow_eco=True, vacuum=rs["vacuum"], brush=rs["brush"], goal_xy=(target_wp["x"], target_wp["y"]), early_clean_ok=True, goal_yaw=target_wp.get("yaw"), is_corner=(not mid_goal))
-        if st == "paused": return (st, True) if self.resume_from_pause(rs, profile="edge") else ("cancelled", self._abort(rs, "cancelled", f"Cancelled during {label}"))
+        if st == "paused": return paused_edge_goal_res(self, rs, label)
         return (st, self._abort(rs, st, edge_retry_abort_msg(label, st, self.mgr), capture_snap=(st == "fault"))) if ring_entry_terminal(st) else (st, True)
 
     def _retry_edge_fault(self, rs: dict, e_try: int, label: str, context: str) -> bool:

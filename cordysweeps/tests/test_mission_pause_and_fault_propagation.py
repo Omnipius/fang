@@ -35,6 +35,7 @@ class MissionPauseAndFaultPropagationTests(unittest.TestCase):
         calls, resumed = [], []
         runner = SimpleNamespace(
             cancel_ev=threading.Event(),
+            mgr=SimpleNamespace(get_live_state=lambda **_kw: {"status": {"engaged": True}}),
             _quick_edge_precheck=lambda *_a: "ok",
             resume_from_pause=lambda _rs, profile="edge": (resumed.append(profile), True)[1],
             _step_quick_edge_item=lambda _fl, wi, *_a: (calls.append(wi), ("paused" if len(calls) == 1 else "ok", wi + 1))[1],
@@ -89,7 +90,7 @@ class MissionPauseAndFaultPropagationTests(unittest.TestCase):
         ms._skip_orphan_stripe_rotate = lambda *_a: False
         ms._keep_motors_after_rotate = lambda *_a: True
         ms._record_tracker_from_status = lambda *_a: None
-        ms._post_rotate_stop_check = lambda *_a: None
+        ms._post_rotate_stop_check = lambda *_a, **_kw: None
         ms._handle_stripe_rotate_fault = lambda *_a: (rec.append("stripe"), False)[1]
         ms.mgr = SimpleNamespace(call_driver=lambda *_a, **_kw: rpc_err, get_live_state=lambda **_kw: {"status": {}})
         self.assertFalse(ms._exec_stripe_rotate({"tracker": None}, {"idx": 0}, [{}], {"yaw": 0.0}, {}, "Den"))
@@ -139,7 +140,7 @@ class MissionPauseAndFaultPropagationTests(unittest.TestCase):
         ms._skip_orphan_stripe_rotate = lambda *_a: False
         ms._keep_motors_after_rotate = lambda *_a: True
         ms._record_tracker_from_status = lambda *_a: None
-        ms._post_rotate_stop_check = lambda *_a: None
+        ms._post_rotate_stop_check = lambda *_a, **_kw: None
         ms._handle_stripe_rotate_fault = lambda *_a: (rec.append(True), False)[1]
         ms.mgr = SimpleNamespace(call_driver=lambda *_a, **_kw: drv_cxl, get_live_state=lambda **_kw: {"status": {}})
         self.assertFalse(ms._exec_stripe_rotate({"tracker": None}, {"idx": 0}, [{}], {"yaw": 0.0}, {}, "Den"))
@@ -175,7 +176,7 @@ class MissionPauseAndFaultPropagationTests(unittest.TestCase):
         mh = MissionHelpersMixin.__new__(MissionHelpersMixin)
         mh.cancel_ev, mh.pause_ev, mh.mgr = cancel_ev, pause_ev, SimpleNamespace(latest_status={})
         self.assertTrue(mh._disconnect_blocked())
-        r_pre = SimpleNamespace(resume_from_pause=lambda *_a, **_kw: True, _quick_edge_precheck=lambda *_a: "fault")
+        r_pre = SimpleNamespace(mgr=SimpleNamespace(get_live_state=lambda **_kw: {"status": {"engaged": True}}), resume_from_pause=lambda *_a, **_kw: True, _quick_edge_precheck=lambda *_a: "fault")
         self.assertEqual(_resume_paused_quick_step(r_pre, {}, [{"x": 0}], "Den", 1), ("fault", 1))
 
     def test_hard_fault_beats_pause_in_corner_and_stripe_rotate(self):
@@ -262,6 +263,7 @@ class MissionPauseAndFaultPropagationTests(unittest.TestCase):
         r_cliff = SimpleNamespace(cancel_ev=cancel_ev, pause_ev=pause_ev, mgr=SimpleNamespace(get_live_state=lambda: {"status": {"engaged": True, "cliff_active": True}}))
         self.assertEqual(quick_wp_live_status(r_cliff, {"success": False, "status": "cancelled"}), "fault")
         mp = MissionPhasesMixin.__new__(MissionPhasesMixin)
+        mp.mgr = SimpleNamespace(get_live_state=lambda **_kw: {"status": {"engaged": True}})
         mp.resume_from_pause = lambda _rs, profile="edge": (resumed.append(profile), True)[1]
         mp._retry_edge_goal_live_map = lambda *_a, **_kw: self.fail("must not retry on pause")
         self.assertEqual(mp._finish_edge_goal_status({}, {}, "paused", 10.0, "Den", (0, 0), False), ("paused", True))
@@ -430,7 +432,7 @@ class MissionPauseAndFaultPropagationTests(unittest.TestCase):
         self.assertTrue(_quick_loop_stop("partial_low_batt"))
         self.assertTrue(_quick_loop_stop("error"))
         seen_fl = []
-        r_fl = SimpleNamespace(resume_from_pause=lambda *_a, **_kw: True, _quick_edge_precheck=lambda _rs, fl, _z: (seen_fl.append(fl), "ok")[1])
+        r_fl = SimpleNamespace(mgr=SimpleNamespace(get_live_state=lambda **_kw: {"status": {"engaged": True}}), resume_from_pause=lambda *_a, **_kw: True, _quick_edge_precheck=lambda _rs, fl, _z: (seen_fl.append(fl), "ok")[1])
         self.assertEqual(_resume_paused_quick_step(r_fl, {}, [{"x": 0}, {"x": 1}], "Den", 1), ("ok", 1))
         self.assertEqual(seen_fl, [[{"x": 1}]])
         pause_ev, cancel_ev, resumed = threading.Event(), threading.Event(), []

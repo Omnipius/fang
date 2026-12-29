@@ -324,6 +324,20 @@ class StandardRos2Backend(CommonRobotBackend):
         elif status == 3:
             d.charging_active = False
 
+    @staticmethod
+    def _has_active_clean_motors(d) -> bool:
+        return bool(getattr(d, "vacuum_on", False) or getattr(d, "brush_on", False) or getattr(d, "side_brush_on", False))
+
+    def _halt_on_dock_power(self, d) -> None:
+        from driver.robot_backend_ros2 import publish_ros2_motors_off
+        if getattr(d, "busy_maneuver", None) == "undock":
+            return
+        if self._has_active_clean_motors(d):
+            publish_ros2_motors_off(d)
+            d.vacuum_on = d.brush_on = d.side_brush_on = False
+        if getattr(d, "engaged", False) or getattr(d, "_follow_path_goal_handle", None) is not None:
+            self.stop_wheels()
+
     def ingest_external_battery(self, msg) -> None:
         """Populate battery telemetry from external ROS 2 sensor_msgs/BatteryState."""
         d = self.driver
@@ -334,7 +348,10 @@ class StandardRos2Backend(CommonRobotBackend):
             d.raw_fuel_pct = round(val, 1)
             d.fuel_pct = round(val, 1)
             d.fuel_valid = True
-        self._apply_battery_status(d, getattr(msg, "power_supply_status", 0))
+        status = getattr(msg, "power_supply_status", 0)
+        self._apply_battery_status(d, status)
+        if status in (1, 4):
+            self._halt_on_dock_power(d)
 
     @staticmethod
     def _scan_frame_id(hdr) -> str:

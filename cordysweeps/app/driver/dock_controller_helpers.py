@@ -319,6 +319,33 @@ def abort_tier2_restore(drv) -> bool:
     return False
 
 
+def _commit_tier2_recovered(drv) -> None:
+    drv.uart_fault_active = False
+    drv.uart_fault_ev.clear()
+    drv.uart_dead_ev.clear()
+    drv.stalled_ev.clear()
+    drv.uart_recoveries += 1
+
+
+def finish_tier2_restore_impl(drv, saved_vac: bool, saved_brush: bool, saved_profile: str, saved_amcl: list, saved_side_brush: bool = False) -> bool:
+    if uart_recover_aborted(drv):
+        return abort_tier2_restore(drv)
+    drv.auto_mode = drv.engaged = True
+    if not drv._tier2_restore_blocked():
+        drv.set_motion_profile(saved_profile)
+    drv._restore_tier2_motors(saved_vac, saved_brush, saved_side_brush)
+    if not tier2_restore_still_live(drv):
+        return abort_tier2_restore(drv)
+    drv._wait_fresh_scan(timeout=4.0)
+    if not tier2_restore_still_live(drv):
+        return abort_tier2_restore(drv)
+    _commit_tier2_recovered(drv)
+    drv.publish_initial_pose(saved_amcl[0], saved_amcl[1], saved_amcl[2])
+    drv._auto_relocalize_if_drifted(force_global=False)
+    drv._clear_costmaps()
+    return True
+
+
 def _dock_hazard_abort_code(owner) -> str:
     if getattr(owner, "wheel_drops", False):
         return "WHEEL_DROP"

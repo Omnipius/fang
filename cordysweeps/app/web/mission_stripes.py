@@ -385,10 +385,10 @@ class MissionStripesMixin:
     def _handle_stripe_rotate_fault(self, rs: dict, ctx: dict, zname: str) -> bool: return handle_stripe_rotate_fault_impl(self, rs, ctx, zname)
     def _keep_motors_after_rotate(self, rs: dict) -> bool: return self._motors_desired_on or not (rs["vacuum"] or rs["brush"])
 
-    def _post_rotate_stop_check(self, rs: dict, zname: str, rr=None, cur_after=None):
+    def _post_rotate_stop_check(self, rs: dict, zname: str, rr=None, cur_after=None, is_stale: bool = False):
         if self.cancel_ev.is_set():
             return self._abort(rs, "cancelled", f"Stopped during {zname} (cancelled)")
-        if stripe_rotate_hard_fault(rr, cur_after):
+        if stripe_rotate_hard_fault(rr, cur_after, is_stale=is_stale):
             return None
         return handle_stripe_pause_impl(self, rs, zname) if self.pause_ev.is_set() else None
 
@@ -396,12 +396,13 @@ class MissionStripesMixin:
         if self._skip_orphan_stripe_rotate(stripes, ctx["idx"], cur, rs["tracker"]):
             return self._advance_stripe_skip(ctx, ctx["idx"] + 1)
         rr = self.mgr.call_driver("POST", "/internal/rotate", {"yaw": wp["yaw"], "wait_scan": True}, timeout=28.0)
-        cur_after = self.mgr.get_live_state(force=True)["status"]
+        live_after = self.mgr.get_live_state(force=True)
+        cur_after, stale_after = live_after["status"], bool(live_after.get("stale"))
         self._record_tracker_from_status(rs["tracker"], cur_after, self._keep_motors_after_rotate(rs))
-        stopped = self._post_rotate_stop_check(rs, zname, rr, cur_after)
+        stopped = self._post_rotate_stop_check(rs, zname, rr, cur_after, is_stale=stale_after)
         if stopped is not None:
             return stopped
-        if stripe_rotate_needs_fault(rr, cur_after):
+        if stripe_rotate_needs_fault(rr, cur_after, is_stale=stale_after):
             return self._handle_stripe_rotate_fault(rs, ctx, zname)
         ctx["rec_tries"], ctx["snag_tries"], ctx["idx"] = 0, 0, ctx["idx"] + 1
         return True

@@ -212,13 +212,12 @@ class MappingControllerMixin:
 
     def _start_stock_mapping(self) -> dict:
         ack = self._handshake_cmd("#PASSIVE ON", wait_s=2.0, expect="#ACK PASSIVE_ON")
-        if "PASSIVE_ON" not in ack:
-            raise RuntimeError(f"Failed to enter #PASSIVE ON: {ack!r}")
-        self.passive_mapping = True; self.scan_ev.clear(); self._capture_dock_calib_on_start()
+        if "PASSIVE_ON" not in ack: raise RuntimeError(f"Failed to enter #PASSIVE ON: {ack!r}")
+        self.scan_ev.clear(); self._capture_dock_calib_on_start()
         from driver.dock_controller_helpers import dock_hazard_active
-        if dock_hazard_active(self):
-            teardown_failed_mapping(self, disconnect=False); raise RuntimeError("Mapping blocked by safety hazard")
-        if not self._send_line("Clean House"): raise RuntimeError("Failed to send Clean House")
+        if dock_hazard_active(self): teardown_failed_mapping(self, disconnect=False, force_passive=True); raise RuntimeError("Mapping blocked by safety hazard")
+        if not self._send_line("Clean House"): teardown_failed_mapping(self, disconnect=False, force_passive=True); raise RuntimeError("Failed to send Clean House")
+        self.passive_mapping = True
         return {"success": True, "mode": "stock_clean", "slam_active": self.is_slam_active(), "message": "Mapping started (stock Clean House + slam_toolbox)"}
 
     def _start_frontier_mapping(self, auto_save: bool, auto_calibrate: bool) -> dict:

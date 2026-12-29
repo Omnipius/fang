@@ -465,15 +465,8 @@ class EspTransportMixin:
         self._restore_tier2_side_brush(saved_side_brush)
 
     def _finish_tier2_restore(self, saved_vac: bool, saved_brush: bool, saved_profile: str, saved_amcl: list, saved_side_brush: bool = False) -> bool:
-        from driver.dock_controller_helpers import abort_tier2_restore, tier2_restore_still_live, uart_recover_aborted
-        if uart_recover_aborted(self): return abort_tier2_restore(self)
-        self.auto_mode = self.engaged = True; self.uart_fault_active = False
-        self.uart_fault_ev.clear(); self.uart_dead_ev.clear(); self.stalled_ev.clear(); self.uart_recoveries += 1
-        if not self._tier2_restore_blocked(): self.set_motion_profile(saved_profile)
-        self._restore_tier2_motors(saved_vac, saved_brush, saved_side_brush)
-        if not tier2_restore_still_live(self): return abort_tier2_restore(self)
-        self._wait_fresh_scan(timeout=4.0); self.publish_initial_pose(saved_amcl[0], saved_amcl[1], saved_amcl[2])
-        self._auto_relocalize_if_drifted(force_global=False); self._clear_costmaps(); return True
+        from driver.dock_controller_helpers import finish_tier2_restore_impl
+        return finish_tier2_restore_impl(self, saved_vac, saved_brush, saved_profile, saved_amcl, saved_side_brush)
 
     def _recover_uart_tier2(self) -> bool:
         self.get_logger().warning("[UART_RECOVER] Tier-1 failed; starting Tier-2 bridge reconnect")

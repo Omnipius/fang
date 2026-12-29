@@ -278,3 +278,50 @@ class HardwareSafetyGuardsTests(unittest.TestCase):
         mc.scan_ev = MagicMock(wait=lambda **_kw: False)
         with self.assertRaises(RuntimeError):
             mc._start_stock_mapping()
+
+    def test_ros2_battery_dock_power_halts_active_motors_and_motion(self):
+        ros_drv = SimpleNamespace(
+            engaged=True, auto_mode=True, vacuum_on=True, brush_on=True, side_brush_on=False,
+            ext_pwr=0, charging_active=False, busy_maneuver=None, _follow_path_goal_handle=object(),
+            pub_vac=MagicMock(), pub_brush=MagicMock(), pub_side_brush=MagicMock(),
+        )
+        be = StandardRos2Backend(ros_drv)
+        be.stop_wheels = MagicMock(return_value=True)
+        be.ingest_external_battery(SimpleNamespace(percentage=0.8, power_supply_status=1))
+        self.assertEqual((ros_drv.ext_pwr, ros_drv.charging_active), (1, True))
+        self.assertFalse(ros_drv.vacuum_on or ros_drv.brush_on)
+        be.stop_wheels.assert_called_once()
+        ros_drv.vacuum_on = True; ros_drv.busy_maneuver = "undock"; be.stop_wheels.reset_mock()
+        be.ingest_external_battery(SimpleNamespace(percentage=0.8, power_supply_status=4))
+        self.assertTrue(ros_drv.vacuum_on)
+        be.stop_wheels.assert_not_called()
+
+    def test_passive_teardown_clears_flag_first_and_tier2_abort_preserves_fault_flags(self):
+        from driver.esp_transport import EspTransportMixin
+        from driver.mapping_lifecycle_helpers import send_disengage_teardown, teardown_failed_mapping
+        import threading
+        seen = []
+        ctrl = SimpleNamespace(
+            sock=object(), passive_mapping=True, ext_pwr=0, vext_v=0.0, rx_stop_ev=threading.Event(),
+            _send_line=lambda line: (seen.append((line, ctrl.passive_mapping)), False)[1],
+            _handshake_cmd=lambda cmd, **_kw: seen.append((cmd, ctrl.passive_mapping)),
+            _handle_disconnect=lambda: seen.append(("DISC", ctrl.rx_stop_ev.is_set())),
+        )
+        teardown_failed_mapping(ctrl, disconnect=True)
+        self.assertEqual(seen, [("Clean Stop", False), ("#PASSIVE OFF", False), ("DISC", True)])
+        seen.clear(); ctrl.passive_mapping = True
+        send_disengage_teardown(ctrl)
+        self.assertEqual(seen, [("Clean Stop", False), ("#PASSIVE OFF", False)])
+        uf, ud, st = threading.Event(), threading.Event(), threading.Event(); uf.set()
+        drv = SimpleNamespace(
+            uart_fault_ev=uf, uart_dead_ev=ud, stalled_ev=st, goal_cancel_ev=threading.Event(),
+            wheel_drops=False, cliff_active=False, ext_pwr=0, vext_v=0.0, sock=object(),
+            engaged=False, auto_mode=False, uart_fault_active=True, uart_recoveries=0,
+            vacuum_on=True, brush_on=False, side_brush_on=False, _tier2_sensors_verified=True,
+            _tier2_restore_blocked=lambda: False, set_motion_profile=lambda _p: None,
+            _restore_tier2_motors=lambda *_a: setattr(drv, "sock", None),
+            _send_line=lambda _l: False, _handshake_cmd=lambda *_a, **_kw: "", _handle_disconnect=MagicMock(),
+        )
+        self.assertFalse(EspTransportMixin._finish_tier2_restore(drv, True, False, "clean", [0, 0, 0], False))
+        self.assertTrue(drv.uart_fault_active and drv.uart_fault_ev.is_set())
+        self.assertEqual(drv.uart_recoveries, 0)

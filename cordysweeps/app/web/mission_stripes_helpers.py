@@ -302,7 +302,9 @@ def finish_furn_drive_impl(runner, rs: dict, fl: list, w_idx: int, t_idx: int, t
 
 
 def handle_stripe_pause_impl(runner, rs: dict, zname: str) -> bool:
-    return True if runner.resume_from_pause(rs, profile="clean") else runner._abort(rs, "cancelled", f"Stopped during {zname} (cancelled)")
+    from web.mission_phases_helpers import verify_resumed_engaged
+    if not runner.resume_from_pause(rs, profile="clean"): return runner._abort(rs, "cancelled", f"Stopped during {zname} (cancelled)")
+    return verify_resumed_engaged(runner, rs, f"during {zname}")[1]
 
 
 def handle_stripe_non_ok_impl(runner, rs: dict, ctx: dict, st: str, adv: int, zname: str) -> bool:
@@ -363,16 +365,16 @@ def _furn_corner_fault_msg(mgr, zname: str, act: str) -> str:
     return f"Fault during {zname} furniture {act} ({haz})" if haz else f"Fault during {zname} furniture {act}"
 
 
-def stripe_rotate_hard_fault(rr, cur_after) -> bool:
+def stripe_rotate_hard_fault(rr, cur_after, is_stale: bool = False) -> bool:
     from web.mission_phases_helpers import res_is_hard_fault
-    if res_is_hard_fault(rr):
+    if res_is_hard_fault(rr) or is_stale:
         return True
-    return isinstance(cur_after, dict) and (not cur_after.get("engaged", True) or bool(_stripe_hazard_reason(cur_after)))
+    return isinstance(cur_after, dict) and (not cur_after.get("engaged") or bool(_stripe_hazard_reason(cur_after)))
 
 
-def stripe_rotate_needs_fault(rr, cur_after) -> bool:
+def stripe_rotate_needs_fault(rr, cur_after, is_stale: bool = False) -> bool:
     from web.mission_phases_helpers import res_is_fault
-    return res_is_fault(rr) or stripe_rotate_hard_fault(rr, cur_after)
+    return res_is_fault(rr) or stripe_rotate_hard_fault(rr, cur_after, is_stale=is_stale)
 
 
 def run_furn_corner_impl(runner, rs: dict, wpt: dict, w_idx: int, zname: str) -> tuple:

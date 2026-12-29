@@ -317,9 +317,16 @@ def _teardown_failed_mapping_cmds(ctrl, force_passive: bool = False) -> None:
         pass
 
 
+def _set_rx_stop_if_disconnect(ctrl, disconnect: bool) -> None:
+    if disconnect and (rx_ev := getattr(ctrl, "rx_stop_ev", None)) is not None:
+        rx_ev.set()
+
+
 def teardown_failed_mapping(ctrl, disconnect: bool = True, force_passive: bool = False) -> None:
-    _teardown_failed_mapping_cmds(ctrl, force_passive=force_passive)
+    was_passive = bool(force_passive or getattr(ctrl, "passive_mapping", False))
     ctrl.passive_mapping = False
+    _teardown_failed_mapping_cmds(ctrl, force_passive=was_passive)
+    _set_rx_stop_if_disconnect(ctrl, disconnect)
     fn = getattr(ctrl, "_handle_disconnect" if disconnect else "_close_sock_quiet", None)
     if callable(fn):
         fn()
@@ -329,6 +336,7 @@ def send_disengage_teardown(drv) -> None:
     if not getattr(drv, "sock", None):
         return
     if getattr(drv, "passive_mapping", False):
+        drv.passive_mapping = False
         send_passive_teardown(drv)
         return
     drv._send_line("#STOP")

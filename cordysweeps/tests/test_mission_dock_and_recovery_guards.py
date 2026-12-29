@@ -269,3 +269,26 @@ class MissionDockAndRecoveryGuardsTests(unittest.TestCase):
         self.assertEqual(enter_first_candidate(mp, rs_dis, [{"x": 1}, {"x": 2}], [0, 1], "Den", "edge", 1), (None, False))
         self.assertEqual(cands_seen, [1])
         self.assertEqual(rs_dis["final_state"], "fault")
+
+    def test_can_final_dock_ros2_service_and_fail_closed_hard_fault_checks(self):
+        from unittest.mock import patch
+        from web.mission_phase_helpers import can_final_dock
+        from web.mission_phases_helpers import _corner_hard_fault, _corner_pause_outcome, _quick_live_hard_fault, _resume_paused_quick_step, paused_edge_goal_res
+        from web.mission_stripes_helpers import handle_stripe_pause_impl, stripe_rotate_hard_fault
+        mgr_ros = SimpleNamespace(robot_backend="ros2_cmd_vel", _robot_target_synced=True)
+        rs_dock = {"final_state": "done", "dock_after": True}
+        with patch("robot_tuning_env.active_robot_backend_state", return_value=("ros2_cmd_vel", "")):
+            with patch("driver.robot_backend_ros2.ros2_dock_service_configured", return_value=True):
+                self.assertTrue(can_final_dock(rs_dock, False, False, mgr=mgr_ros))
+            with patch("driver.robot_backend_ros2.ros2_dock_service_configured", return_value=False):
+                self.assertFalse(can_final_dock(rs_dock, False, False, mgr=mgr_ros))
+        r_stale, rs_s = _make_recovery_runner(live_raw={"status": {"engaged": True}, "stale": True}, paused=True)
+        self.assertTrue(_quick_live_hard_fault(r_stale))
+        self.assertTrue(_corner_hard_fault({"success": True}, {"engaged": True}, is_stale=True))
+        self.assertTrue(_corner_hard_fault({"success": True}, {}))
+        self.assertTrue(stripe_rotate_hard_fault({"success": True}, {}, is_stale=False))
+        self.assertTrue(stripe_rotate_hard_fault({"success": True}, {"engaged": True}, is_stale=True))
+        self.assertEqual(_corner_pause_outcome(r_stale, rs_s, "edge", retry_on_resume=False), "fault")
+        self.assertEqual(paused_edge_goal_res(r_stale, rs_s, "Den edge"), ("fault", False))
+        self.assertEqual(_resume_paused_quick_step(r_stale, rs_s, [{"x": 0}], "Den", 0), ("fault", 0))
+        self.assertFalse(handle_stripe_pause_impl(r_stale, rs_s, "Den"))
