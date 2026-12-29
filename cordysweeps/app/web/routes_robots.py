@@ -25,13 +25,15 @@ def _err_resp(exc: Exception):
     return web.json_response({"success": False, "message": str(exc)}, status=400)
 
 
+def _cal_bridge_switch_for(robot: dict) -> str:
+    return "" if str(robot.get("robot_backend") or "") == "ros2_cmd_vel" else str(robot.get("bridge_switch_entity") or "").strip()
+
+
 def _apply_cal_target_fields(calibrator, robot: dict, clear_draft: bool = False) -> None:
     calibrator.robot_host = robot.get("host", calibrator.robot_host)
     calibrator.robot_port = safe_robot_port(robot.get("port"), safe_robot_port(calibrator.robot_port))
-    calibrator.bridge_switch_entity = str(robot.get("bridge_switch_entity") or "").strip()
-    gen = 2 if str(robot.get("model") or "").strip().lower() == "neato_xv" else 3
-    calibrator.bridge_gen = gen
-    calibrator.default_bridge_gen = gen
+    calibrator.bridge_switch_entity = _cal_bridge_switch_for(robot)
+    calibrator.bridge_gen = calibrator.default_bridge_gen = 2 if str(robot.get("model") or "").strip().lower() == "neato_xv" else 3
     __import__("robot_tuning_env").sync_cal_stop_dist(calibrator, robot.get("tuning"))
     if clear_draft:
         _clear_calib_draft(calibrator)

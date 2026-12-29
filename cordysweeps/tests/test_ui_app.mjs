@@ -5161,5 +5161,36 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   aoCtx.getEl('tuning_body').children = []; aoCtx.getEl('tuning_body').childNodes = [];
   aoCtx.sandbox.applyOpenedTuning({ _err: 'corrupt' }, { id: 'bot_a', name: 'Alpha' });
   assert.ok(aoCtx.getEl('tuning_body').children.length > 0);
+  // refreshCalib marks blocked hint so later unblock transitions back to Ready
+  const hbCtx = loadAppSandbox(() => Promise.resolve({ ok: true, json: async () => ({ active: false, draft: {}, saved: {}, preview: {} }) }));
+  hbCtx.getEl('calib_modal').open = true;
+  vm.runInContext(`st = { robot_backend: 'esp32_bridge', nav_state: 'standby', status: { engaged: true } }; calibBlockedHintShown = false;`, hbCtx.sandbox);
+  hbCtx.sandbox.renderCalibData({ active: false, draft: {}, saved: {}, preview: {} });
+  assert.match(hbCtx.getEl('calib_status').innerText, /Bridge connected/);
+  assert.equal(vm.runInContext('calibBlockedHintShown', hbCtx.sandbox), true);
+  vm.runInContext(`st.status.engaged = false;`, hbCtx.sandbox);
+  hbCtx.sandbox.syncCalibBlockedHint(false);
+  assert.equal(hbCtx.getEl('calib_status').innerText, 'Ready');
+  // saveManualCalib and loadCalibModelPreset preserve save confirmation on ros2_cmd_vel standby
+  const svCtx = loadAppSandbox(() => Promise.resolve({ ok: true, json: async () => ({ success: true, status: { active: false, draft: {}, saved: {}, preview: {} } }) }));
+  svCtx.getEl('calib_modal').open = true;
+  svCtx.getEl('cal_shape_select').value = 'round';
+  vm.runInContext(`st = { robot_backend: 'ros2_cmd_vel', nav_state: 'standby', status: { engaged: false } }; MANUAL_KIN_KEYS.forEach((k) => { const el = document.getElementById('cm_' + k); if (el) el.value = '0.15'; });`, svCtx.sandbox);
+  svCtx.sandbox.renderFreshCalibSave({ status: { active: false, draft: {}, saved: {}, preview: {} } }, 'Manual calibration saved.');
+  svCtx.sandbox.finishCalibModalOp(0, null, false);
+  assert.equal(svCtx.getEl('calib_status').innerText, 'Manual calibration saved.');
+  svCtx.sandbox.renderFreshCalibSave({ status: { active: false, draft: {}, saved: {}, preview: {} } }, 'Loaded neato_d8_d10 defaults.');
+  svCtx.sandbox.syncCalibBlockedHint(false);
+  assert.equal(svCtx.getEl('calib_status').innerText, 'Loaded neato_d8_d10 defaults.');
+  // relocateFocusFromCalibCancel falls back to activeModalFallbackBtn when btn_calib_close is missing
+  const fcCtx = loadAppSandbox(() => Promise.resolve({ ok: true, json: async () => ({}) }));
+  const origGetById = fcCtx.sandbox.document.getElementById;
+  const cancelBtn = fcCtx.getEl('btn_calib_cancel');
+  fcCtx.sandbox.document.activeElement = cancelBtn;
+  fcCtx.sandbox.document.getElementById = (id) => (id === 'btn_calib_close' ? null : origGetById(id));
+  assert.doesNotThrow(() => fcCtx.sandbox.relocateFocusFromCalibCancel(cancelBtn, false));
+  // #rd_backend is linked to #rd_backend_hint via aria-describedby
+  const idxHtml = fs.readFileSync(path.join(path.dirname(appJsPath), 'index.html'), 'utf8');
+  assert.match(idxHtml, /<select id="rd_backend" aria-describedby="rd_backend_hint">/);
   }
 });

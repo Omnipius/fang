@@ -186,17 +186,21 @@ def maybe_ros2_dock(owner, res) -> bool:
     return True
 
 
+def _dock_hazard_err(owner) -> str:
+    if getattr(owner, "wheel_drops", False):
+        return "Wheel extended (pickup/drop) active"
+    return "Cliff sensor hazard active" if getattr(owner, "cliff_active", False) else ""
+
+
 def undock_abort_reason(owner) -> str:
     from driver.robot_backend_ros2 import ros2_undock_service_configured
     if getattr(getattr(owner, "backend", None), "uses_nav2_controller", False) and not ros2_undock_service_configured():
         return "Undock not supported on ros2_cmd_vel backend"
-    return "Wheel extended (pickup/drop) active" if getattr(owner, "wheel_drops", False) else _undock_ready_err(owner)
+    return _dock_hazard_err(owner) or _undock_ready_err(owner)
 
 
 def _dock_unengaged_msg(owner) -> str:
-    if getattr(owner, "wheel_drops", False):
-        return "Wheel extended (pickup/drop) active"
-    return _engaged_ready_err(owner)
+    return _dock_hazard_err(owner) or _engaged_ready_err(owner)
 
 
 def dock_abort_if_unengaged(owner, res) -> bool:

@@ -124,6 +124,7 @@ class CordySweepsBridgeServer:
         self._client_sock = conn
         self._tx_buf = b""
         self._last_rx_ts = time.monotonic()
+        self.session.on_client_connected()
 
     def _drop_client(self) -> None:
         _close_quiet(self._client_sock)
@@ -179,6 +180,7 @@ class CordySweepsBridgeServer:
 
     def _tick_step(self, now: float, state: dict) -> None:
         if self._deadman_expired(now):
+            self._queue_frames(["#E WATCHDOG"])
             self._drop_client()
             return
         dt = max(0.0, min(0.2, now - state["tick"]))
@@ -218,14 +220,26 @@ class CordySweepsBridgeServer:
         ws = [cli] if (cli and self._tx_buf) else []
         return rs, ws
 
-    def _serve_loop(self) -> None:
-        buf = ""
-        state = {"tick": time.monotonic(), "telem": 0.0, "scan": 0.0}
-        while not self._stop_ev.is_set():
+    def _serve_iteration(self, buf: str, state: dict) -> str:
+        try:
             rs, ws = self._select_sets()
             readable, writable, _ = select.select(rs, ws, [], 0.02)
             buf = self._poll_client_io(readable, writable, buf)
             self._tick_step(time.monotonic(), state)
+            return buf
+        except Exception:
+            self._drop_client()
+            self.adapter.stop_all()
+            return ""
+
+    def _serve_loop(self) -> None:
+        buf = ""
+        state = {"tick": time.monotonic(), "telem": 0.0, "scan": 0.0}
+        try:
+            while not self._stop_ev.is_set():
+                buf = self._serve_iteration(buf, state)
+        finally:
+            self.adapter.stop_all()
 
 
 def _build_adapter(args):

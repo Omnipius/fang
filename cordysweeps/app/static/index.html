@@ -359,7 +359,7 @@
     <div class="form-stack">
       <label class="menu-field">Name<input id="rd_name" type="text" class="dlg-input" placeholder="Upstairs Vacuum" required></label>
       <label class="menu-field">Model Preset<select id="rd_model"></select></label>
-      <label class="menu-field">Transport Backend<select id="rd_backend"><option value="esp32_bridge">CordySweeps Bridge (TCP:9100)</option><option value="ros2_cmd_vel">ROS 2 Transport (/cmd_vel)</option></select></label>
+      <label class="menu-field">Transport Backend<select id="rd_backend" aria-describedby="rd_backend_hint"><option value="esp32_bridge">CordySweeps Bridge (TCP:9100)</option><option value="ros2_cmd_vel">ROS 2 Transport (/cmd_vel)</option></select></label>
       <div id="rd_backend_hint" class="dlg-hint"></div>
       <label class="menu-field" id="rd_host_wrap">Host / IP<input id="rd_host" type="text" class="dlg-input" placeholder="neato-vacuum.local" required></label>
       <label class="menu-field" id="rd_port_wrap">Port<input id="rd_port" type="number" min="1" max="65535" value="9100" required></label>

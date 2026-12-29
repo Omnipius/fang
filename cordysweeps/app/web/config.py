@@ -67,11 +67,15 @@ def _resolved_bridge_target(mgr=None) -> tuple:
     return (ov_h or ROBOT_HOST), (BRIDGE_SWITCH if ov_sw is None else ov_sw)
 
 
-def _http_switch_off_opt_in(host: str, mgr=None) -> bool:
+def _is_ros2_target_backend(mgr=None) -> bool:
     if getattr(mgr, "_robot_target_synced", False) and getattr(mgr, "robot_backend", "") == "ros2_cmd_vel":
         return True
     from web.standby_helpers import _is_ros2_cmd_vel_backend
-    if _is_ros2_cmd_vel_backend(mgr):
+    return _is_ros2_cmd_vel_backend(mgr)
+
+
+def _http_switch_off_opt_in(host: str, mgr=None) -> bool:
+    if _is_ros2_target_backend(mgr):
         return True
     from kinematics_calibrator_helpers import esphome_http_switch, esphome_http_switch_enabled
     return bool(esphome_http_switch(host, "turn_off")) if esphome_http_switch_enabled() else True
@@ -83,11 +87,20 @@ def _unsynced_corrupt_bridge(mgr) -> bool:
     return ov_sw is None and _store_corrupt_bridge_override(ov_h) is not None
 
 
-def _turn_bridge_switch_off(logger, mgr=None) -> bool:
-    """Fail-safe turn off the ESPHome bridge switch if disengage RPC timed out."""
+def _bridge_switch_off_prereq(logger, mgr):
+    if _is_ros2_target_backend(mgr):
+        return True
     if _unsynced_corrupt_bridge(mgr):
         logger.warning("Fail-safe bridge switch off blocked: robots.json is corrupt or unreadable")
         return False
+    return None
+
+
+def _turn_bridge_switch_off(logger, mgr=None) -> bool:
+    """Fail-safe turn off the ESPHome bridge switch if disengage RPC timed out."""
+    prereq = _bridge_switch_off_prereq(logger, mgr)
+    if prereq is not None:
+        return prereq
     host, sw = _resolved_bridge_target(mgr)
     if not sw or not SUPERVISOR_TOKEN:
         return _http_switch_off_opt_in(host, mgr=mgr)

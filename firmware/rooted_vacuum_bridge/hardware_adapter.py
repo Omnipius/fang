@@ -164,17 +164,54 @@ def _read_gpio_bit(spec, default_on_err: bool = False) -> bool:
         return bool(default_on_err)
 
 
+def _coerce_finite_float(val, default: float = 0.0) -> float:
+    try:
+        num = float(val)
+        return num if math.isfinite(num) else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _coerce_finite_int(val, default: int = 0) -> int:
+    try:
+        num = float(val)
+        return int(round(num)) if math.isfinite(num) else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _coerce_msg_val(val, default):
+    if isinstance(default, bool):
+        return bool(val) if isinstance(val, (bool, int, float)) else default
+    if isinstance(default, int):
+        return _coerce_finite_int(val, default)
+    if isinstance(default, float):
+        return _coerce_finite_float(val, default)
+    return val
+
+
 def _parse_odom_msg(msg: dict) -> tuple:
-    return tuple(float(msg.get(k, 0.0)) for k in ("x", "y", "th", "vx", "vth"))
+    return tuple(_coerce_finite_float(msg.get(k, 0.0)) for k in ("x", "y", "th", "vx", "vth"))
+
+
+def _parse_scan_pair(pt):
+    if not (isinstance(pt, (list, tuple)) and len(pt) >= 2):
+        return None
+    deg = _coerce_finite_int(pt[0], -1)
+    dist = _coerce_finite_int(pt[1], -1)
+    return (deg, dist) if (0 <= deg < 360 and dist > 0) else None
 
 
 def _parse_scan_msg(msg: dict) -> list:
     pts = msg.get("points")
-    return [(int(p[0]), int(p[1])) for p in pts if len(p) >= 2] if isinstance(pts, list) else []
+    if not isinstance(pts, list):
+        return []
+    out = (_parse_scan_pair(p) for p in pts)
+    return [pair for pair in out if pair is not None]
 
 
 def _merge_msg_keys(dst: dict, msg: dict, defaults: dict) -> None:
-    dst.update({k: msg[k] for k in defaults if k in msg})
+    dst.update({k: _coerce_msg_val(msg[k], default) for k, default in defaults.items() if k in msg})
 
 
 def _apply_hw_msg(state: dict, lock: threading.Lock, msg: dict) -> None:
@@ -265,17 +302,25 @@ class SysfsLinuxAdapter(VacuumHardwareAdapter):
         except (TypeError, ValueError, KeyError, IndexError):
             return
 
+    def _mark_hw_dead(self) -> bool:
+        if self.hw_cmd:
+            self._hw_dead = True
+        return False
+
+    def _write_hw_line(self, stdin, payload: dict) -> bool:
+        try:
+            stdin.write(json.dumps(payload) + "\n")
+            stdin.flush()
+            return True
+        except (OSError, ValueError):
+            return self._mark_hw_dead()
+
     def _send_hw_cmd(self, payload: dict) -> bool:
         proc = self._proc
         if proc is None or proc.stdin is None or proc.poll() is not None:
-            return False
+            return self._mark_hw_dead()
         with self._tx_lock:
-            try:
-                proc.stdin.write(json.dumps(payload) + "\n")
-                proc.stdin.flush()
-                return True
-            except (OSError, ValueError):
-                return False
+            return self._write_hw_line(proc.stdin, payload)
 
     def capabilities(self) -> dict:
         return {

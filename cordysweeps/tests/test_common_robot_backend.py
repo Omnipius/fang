@@ -9,7 +9,7 @@ import tempfile
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 _APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app"))
 if _APP_DIR not in sys.path:
@@ -330,3 +330,67 @@ class CommonRobotBackendTests(unittest.TestCase):
             update_robot_tuning(r["id"], {"max_linear_vel": 0.28}, data_dir=td)
             found = [x for x in list_robots(td)["robots"] if x["id"] == r["id"]][0]
             self.assertAlmostEqual(found["tuning"]["max_linear_vel"], 0.28)
+
+    def test_cliff_active_blocks_path_goals_and_dock_services(self):
+        import driver.path_follower as pf_mod
+        drv = _FakeDriver()
+        drv.backend = StandardRos2Backend(drv)
+        drv.cliff_active = True
+        pf = pf_mod.PathFollowerMixin()
+        pf.backend = drv.backend
+        pf.engaged = True
+        pf.auto_mode = True
+        pf.sock = None
+        pf.wheel_drops = False
+        pf.cliff_active = True
+        pf.reached_ev = threading.Event()
+        pf.goal_cancel_ev = threading.Event()
+        gr_stub = SimpleNamespace(ACCEPT=1, REJECT=0)
+        gs_stub = SimpleNamespace(STATUS_ABORTED=6)
+        with patch.object(pf_mod, "GoalResponse", gr_stub), patch.object(pf_mod, "GoalStatus", gs_stub):
+            self.assertFalse(pf._goal_conn_ready())
+            self.assertEqual(pf.goal_nav_cb(None), gr_stub.REJECT)
+            self.assertTrue(pf._path_abort_ready())
+            res_start = pf.start_goal(1.0, 2.0)
+            self.assertFalse(res_start["success"])
+            self.assertIn("hazard", res_start["message"].lower())
+            self.assertEqual(pf.execute_path_goal(1.0, 2.0), gs_stub.STATUS_ABORTED)
+        pf.cliff_active = False
+        self.assertTrue(pf._goal_conn_ready())
+        env = {"NEATO_ROS2_DOCK_SERVICE": "/dock", "NEATO_ROS2_UNDOCK_SERVICE": "/undock"}
+        drv.cliff_active = True
+        res = SimpleNamespace(success=False, message="")
+        with patch.dict(os.environ, env, clear=False):
+            self.assertIn("Cliff", undock_abort_reason(drv))
+            self.assertTrue(dock_abort_if_unengaged(drv, res))
+            self.assertIn("Cliff", res.message)
+
+    def test_ros2_preserved_bridge_switch_does_not_leak_ha_calls(self):
+        import web.config as wcfg
+        import web.mission_helpers_ops as mho
+        from web.routes_robots import _apply_cal_target_fields
+        mgr = SimpleNamespace(_robot_target_synced=True, robot_backend="ros2_cmd_vel", bridge_switch_entity="switch.old_nav2_bridge")
+        with patch("robot_tuning_env.active_robot_backend_state", return_value=("ros2_cmd_vel", "")):
+            with patch.object(wcfg, "SUPERVISOR_TOKEN", "tok"), patch.object(wcfg, "supervisor_request") as m_sup:
+                self.assertTrue(wcfg._turn_bridge_switch_off(MagicMock(), mgr=mgr))
+                m_sup.assert_not_called()
+            hb, hg = MagicMock(), MagicMock()
+            runner = SimpleNamespace(mgr=mgr, cancel_ev=MagicMock())
+            runner.cancel_ev.wait.return_value = False
+            with patch.dict(os.environ, {"SUPERVISOR_TOKEN": "tok", "NEATO_ENTITY_FUEL_SENSOR": ""}, clear=False):
+                with patch("robot_profiles_helpers.active_target_override", return_value=("old.local", 9100, "switch.old_nav2_bridge")):
+                    self.assertIsNone(mho.poll_recharge_reading(runner, os, float, str, lambda x: x, MagicMock(), hg, hb))
+            hb.assert_not_called()
+            hg.assert_not_called()
+            seen_args = []
+            def _cap_ent(*args):
+                seen_args.append(args)
+                return "sensor.explicit_bat" if args[1] == "fuel_percent" else ""
+            with patch.dict(os.environ, {"SUPERVISOR_TOKEN": "tok", "NEATO_ENTITY_FUEL_SENSOR": "sensor.explicit_bat"}, clear=False):
+                with patch("robot_profiles_helpers.active_target_override", return_value=("old.local", 9100, "switch.old_nav2_bridge")):
+                    got = mho.poll_recharge_reading(runner, os, float, str, lambda x: x, _cap_ent, lambda _e: "72", hb)
+            self.assertEqual(got[0], 72.0)
+            self.assertTrue(all(a[3] == "" for a in seen_args))
+        cal = SimpleNamespace(robot_host="old", robot_port=9100, bridge_switch_entity="switch.old_nav2_bridge", bridge_gen=3, default_bridge_gen=3)
+        _apply_cal_target_fields(cal, {"robot_backend": "ros2_cmd_vel", "host": "r2", "port": 9100, "bridge_switch_entity": "switch.old_nav2_bridge"})
+        self.assertEqual(cal.bridge_switch_entity, "")

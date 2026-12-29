@@ -817,7 +817,7 @@ function calibBusyOrLoading() {
 }
 function relocateFocusFromCalibCancel(cBtn, calibOn) {
   if (calibOn || !cBtn || document.activeElement !== cBtn) return;
-  const target = document.getElementById('btn_calib_close') || openModalFallbackBtn();
+  const target = document.getElementById('btn_calib_close') || activeModalFallbackBtn();
   if (target && !isElHidden(target) && !target.disabled) target.focus?.();
 }
 function syncCalibStepButtons(r2, blocked) {
@@ -3727,6 +3727,9 @@ function formatCalibStatus(c) {
   if (c.error) return [`ERROR: ${c.error}`, 'var(--calib-err)'];
   return formatCalibIdleOrActive(c);
 }
+function calibStatusIsBlockedHint(c) {
+  return !c.error && !c.active && calibPreReopenInFlight <= 0 && !!calibBlockedHint(!!st.status?.engaged);
+}
 function shapeLabel(raw) {
   const s = normChassisShape(raw);
   if (s === 'round') return 'Round';
@@ -3791,6 +3794,7 @@ function syncCalibStatusIfKept(c, opts) {
   if (recoverCancel) { setCalibStatusText('Cancelling calibration...', false); return; }
   const stEl = document.getElementById('calib_status');
   const [txt, col] = formatCalibStatus(c);
+  calibBlockedHintShown = calibStatusIsBlockedHint(c);
   stEl.innerText = txt; stEl.style.color = col;
 }
 function syncCalibShapeVisibility(shape) {
@@ -3914,6 +3918,8 @@ function applyCalibSaveDraftState(res, resetModel, editSnap) {
 function renderFreshCalibSave(res, okMsg, resetModel = true, editSnap = null) {
   applyCalibSaveDraftState(res, resetModel, editSnap);
   calibPreserveErr = false;
+  calibPreserveStatus = true;
+  calibBlockedHintShown = false;
   setCalibStatusText(okMsg);
 }
 function refreshMetaWithNotice() {
@@ -4983,6 +4989,7 @@ const CALIB_BTN_IDS = { right_wall: 'btn_cal_rw', front_wall: 'btn_cal_fw', rear
 function setCalibStatusText(msg, isErr = false) {
   const stEl = document.getElementById('calib_status');
   if (!stEl) return;
+  calibBlockedHintShown = false;
   stEl.innerText = msg;
   stEl.style.color = isErr ? 'var(--calib-err)' : 'var(--calib-ok)';
   if (isErr) stEl.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });

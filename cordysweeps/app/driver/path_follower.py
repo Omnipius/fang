@@ -22,9 +22,7 @@ from driver.geom_utils import quat_to_yaw, wrap_angle
 
 class PathFollowerMixin:
     def goal_nav_cb(self, _goal_request):
-        be = getattr(self, "backend", None)
-        ok = be.is_connected() if be is not None else (self.engaged and self.auto_mode and self.sock)
-        return GoalResponse.ACCEPT if ok else GoalResponse.REJECT
+        return GoalResponse.ACCEPT if self._goal_conn_ready() else GoalResponse.REJECT
 
     def cancel_nav_cb(self, _goal_handle):
         self.goal_cancel_ev.set()
@@ -263,8 +261,11 @@ class PathFollowerMixin:
         st, handled = self._step_path_checks(ps, now, dist_goal, abort_check)
         return (st, True) if handled else self._step_proactive_or_rejoin(ps, dist_goal, now, abort_check)
 
+    def _goal_hazard_blocked(self) -> bool:
+        return bool(getattr(self, "wheel_drops", False) or getattr(self, "cliff_active", False))
+
     def _path_abort_ready(self) -> bool:
-        return bool(self.reached_ev.is_set() or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops)
+        return bool(self.reached_ev.is_set() or self.goal_cancel_ev.is_set() or not self.engaged or self._goal_hazard_blocked())
 
     def _path_event_ready(self) -> bool:
         return bool(self.bumper_ev.is_set() or self.obstacle_ev.is_set() or self.snag_ev.is_set() or self.stalled_ev.is_set() or self.uart_fault_ev.is_set())
@@ -352,6 +353,8 @@ class PathFollowerMixin:
         return (float(line_start[0]), float(line_start[1])) if (line_start and len(line_start) >= 2) else None
 
     def _goal_conn_ready(self) -> bool:
+        if self._goal_hazard_blocked():
+            return False
         be = getattr(self, "backend", None)
         if be is not None:
             return bool(be.is_connected())
@@ -383,7 +386,7 @@ class PathFollowerMixin:
         self._clear_goal_events((self.stalled_ev, self.bumper_ev, self.obstacle_ev))
         self._send_goal_path(pts, yaw, has_yaw, mid_goal)
         ps = self._init_path_state(x, y, yaw, has_yaw, timeout_s, allow_goal_nudge, ls_xy, pts, pts_is_ideal, mid_goal=mid_goal)
-        return self._run_path_wait_loop(ps, lambda: self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops)
+        return self._run_path_wait_loop(ps, lambda: self.goal_cancel_ev.is_set() or not self.engaged or self._goal_hazard_blocked())
 
     def _goal_thread_runner(self, gid: str, gen: int, x: float, y: float, yaw: float, has_yaw: bool, line_start, via_points, mid_goal: bool):
         st = self._run_goal_safe(lambda: self.execute_path_goal(float(x), float(y), yaw=float(yaw), has_yaw=bool(has_yaw), timeout_s=120.0, line_start=line_start, via_points=via_points, mid_goal=bool(mid_goal), goal_gen=gen))
@@ -404,9 +407,12 @@ class PathFollowerMixin:
         self.goal_thread = threading.Thread(target=self._goal_thread_runner, args=args, daemon=True)
         self.goal_thread.start()
 
+    def _goal_blocked_msg(self) -> str:
+        return "Robot hazard active (cliff or wheel drop)" if self._goal_hazard_blocked() else "Engage robot first"
+
     def start_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None, line_start: list = None, via_points: list = None, mid_goal: bool = False) -> dict:
         if not self._goal_conn_ready():
-            return {"success": False, "message": "Engage robot first"}
+            return {"success": False, "message": self._goal_blocked_msg()}
         gid = goal_id or f"g_{int(time.monotonic() * 1000)}"
         t_prev = getattr(self, "goal_thread", None)
         if t_prev and t_prev.is_alive():

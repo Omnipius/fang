@@ -186,7 +186,7 @@ class RootedVacuumBridgeTests(unittest.TestCase):
         self.assertIn("#E CLIFF front 0", sess.tick_motion(0.05))
         self.assertEqual(sess.handle_line("#DOCK_STEER 0.1 24 80"), [])
         self.assertEqual((ad.vx, ad.vth), (0.0, 0.0))
-        self.assertEqual(sess.handle_line("#VAC 70"), ["#E MOTOR_INTERLOCK vac"])
+        self.assertEqual(sess.handle_line("#VAC 70"), ["#E CLIFF_HOLD", "#E MOTOR_INTERLOCK vac"])
         self.assertEqual(sess.handle_line("#CLEAR_ERR"), ["#ACK CLEAR_ERR"])
         ad.sensors["cliff"] = False
         ad.sensors["wheel_drops"] = True
@@ -295,5 +295,85 @@ class RootedVacuumBridgeTests(unittest.TestCase):
                 self.assertGreater(parser.valid_rays, 300)
                 time.sleep(0.75)
                 self.assertFalse(srv.session.auto_mode)
+        finally:
+            srv.stop()
+
+    def test_motor_interlock_emits_hazard_event_and_clears_on_zero(self):
+        ad = LoopbackSimAdapter(ext_pwr=0, fuel_pct=80.0)
+        sess = BridgeProtocolSession(ad)
+        ad.sensors["cliff"] = True
+        self.assertEqual(sess.handle_line("#VAC 60"), ["#E CLIFF front 0", "#E MOTOR_INTERLOCK vac"])
+        sess.handle_line("#CLEAR_ERR")
+        ad.sensors["cliff"] = False
+        ad.sensors["wheel_drops"] = True
+        self.assertEqual(sess.handle_line("#BRUSH 1000"), ["#E WHEEL_DROP", "#E MOTOR_INTERLOCK brush"])
+        sess.handle_line("#CLEAR_ERR")
+        ad.sensors["wheel_drops"] = False
+        self.assertEqual(sess.handle_line("#VAC 50"), ["#ACK VAC"])
+        self.assertTrue(sess.is_motion_or_motor_active())
+        self.assertEqual(sess.handle_line("#VAC 0"), ["#ACK VAC"])
+        self.assertFalse(sess.is_motion_or_motor_active())
+
+    def test_cmd_vel_resets_mode_and_safe_int_rejects_nonfinite(self):
+        from firmware.rooted_vacuum_bridge.motion_stepper import safe_int
+        self.assertEqual(safe_int("inf", 7), 7)
+        self.assertEqual(safe_int("nan", 3), 3)
+        ad = LoopbackSimAdapter(ext_pwr=0, fuel_pct=80.0)
+        sess = BridgeProtocolSession(ad)
+        self.assertEqual(sess.handle_line("#VAC inf"), ["#ACK VAC"])
+        self.assertEqual(sess.handle_line("#BRUSH nan"), ["#ACK BRUSH"])
+        sess.handle_line("#PATH 0 0 1.0,0.0 2.0,0.0")
+        self.assertEqual(sess.mode, 1)
+        self.assertEqual(sess.handle_line("#VEL 0.05 0.0"), [])
+        self.assertEqual((sess.mode, sess._path_wps), (0, []))
+
+    def test_malformed_shim_values_and_broken_pipe_mark_unhealthy(self):
+        class _BrokenStdin:
+            def write(self, _data):
+                raise BrokenPipeError("pipe closed")
+            def flush(self):
+                pass
+        with tempfile.TemporaryDirectory() as td:
+            ad = SysfsLinuxAdapter(sysfs_root=td)
+            ad._handle_hw_line('{"type":"battery","ext_pwr":null,"vext_v":"bad"}')
+            ad._handle_hw_line('{"type":"sensors","cliff":"oops","bmask":"bad"}')
+            ad._handle_hw_line('{"type":"odom","x":"inf","y":null}')
+            ad._handle_hw_line('{"type":"scan","points":[["bad",100],[10,500]]}')
+            self.assertEqual(ad.read_battery()["ext_pwr"], 0)
+            self.assertEqual(ad.read_battery()["vext_v"], 0.0)
+            self.assertEqual(ad.read_odometry()[0], 0.0)
+            self.assertEqual(ad.read_scan(), [(10, 500)])
+            ad.hw_cmd = "fake"
+            ad._proc = SimpleNamespace(stdin=_BrokenStdin(), poll=lambda: None)
+            self.assertFalse(ad._send_hw_cmd({"cmd": "vac", "pct": 0}))
+            self.assertFalse(ad.is_healthy())
+            sess = BridgeProtocolSession(ad)
+            self.assertEqual(sess.tick_motion(0.05), ["#E HW_DISCONNECTED"])
+            self.assertEqual(sess.tick_motion(0.05), [])
+            sess.on_disconnect()
+            self.assertEqual(sess.tick_motion(0.05), ["#E HW_DISCONNECTED"])
+            sess.on_client_connected()
+            self.assertEqual(sess.tick_motion(0.05), ["#E HW_DISCONNECTED"])
+            ad.hw_cmd = None
+            ad._proc = None
+
+    def test_serve_iteration_stops_all_on_error_and_watchdog_emits_event(self):
+        ad = LoopbackSimAdapter(ext_pwr=0, fuel_pct=85.0)
+        srv = CordySweepsBridgeServer(ad, host="127.0.0.1", port=0, deadman_timeout_s=0.15)
+        stopped = []
+        orig_stop = ad.stop_all
+        ad.stop_all = lambda: (stopped.append(True), orig_stop())
+        orig_poll = srv._poll_client_io
+        srv._poll_client_io = lambda *_a: (_ for _ in ()).throw(RuntimeError("boom"))
+        self.assertEqual(srv._serve_iteration("partial", {"tick": time.monotonic(), "telem": 0.0, "scan": 0.0}), "")
+        self.assertTrue(stopped)
+        srv._poll_client_io = orig_poll
+        port = srv.start()
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+                sock.settimeout(1.0)
+                rb = _RecvBuffer(sock)
+                self.assertEqual(rb.cmd("#AUTO ON"), "#ACK AUTO_ON")
+                self.assertEqual(rb.next_matching(lambda f: f == "#E WATCHDOG"), "#E WATCHDOG")
         finally:
             srv.stop()

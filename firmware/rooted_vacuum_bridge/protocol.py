@@ -78,7 +78,7 @@ class BridgeProtocolSession:
         self._cliff_hold = False
         self._wheel_drop_hold = False
         self._hw_disc_emitted = False
-        self._motors_active = False
+        self._active_motors = set()
         self._wheels_active = False
         self._prev_bmask = 0
         self._motion = None
@@ -134,13 +134,17 @@ class BridgeProtocolSession:
         return bool(self.auto_mode or self.passive_mode)
 
     def is_motion_or_motor_active(self) -> bool:
-        return bool(self._motors_active or self._wheels_active or self._motion is not None)
+        return bool(self._active_motors or self._wheels_active or self._motion is not None)
+
+    def on_client_connected(self) -> None:
+        self._hw_disc_emitted = False
 
     def on_disconnect(self) -> None:
         self.auto_mode = False
         self.passive_mode = False
-        self._motors_active = False
+        self._active_motors.clear()
         self._wheels_active = False
+        self._hw_disc_emitted = False
         self.mode = 0
         self.wp_idx = -1
         self._motion = None
@@ -178,7 +182,7 @@ class BridgeProtocolSession:
     def _halt_on_hazard(self) -> None:
         self._motion = None
         self._path_wps = []
-        self._motors_active = False
+        self._active_motors.clear()
         self._wheels_active = False
         self.mode = 0
         self.adapter.stop_all()
@@ -292,11 +296,20 @@ class BridgeProtocolSession:
         self.side_brush_enabled = updated["side_brush_enabled"]
         return ["#ACK GEOM2"]
 
+    def _motor_interlock_events(self, kind: str) -> list:
+        haz = self._hazard_active()
+        if haz:
+            return [haz, f"#E MOTOR_INTERLOCK {kind}"]
+        return [f"#E MOTOR_INTERLOCK {kind}"] if self._docked_power_active() else []
+
     def _cmd_motor(self, kind: str, val: int, setter) -> list:
-        if val > 0 and (self._hazard_active() or self._docked_power_active()):
-            return [f"#E MOTOR_INTERLOCK {kind}"]
         if val > 0:
-            self._motors_active = True
+            blk = self._motor_interlock_events(kind)
+            if blk:
+                return blk
+            self._active_motors.add(kind)
+        else:
+            self._active_motors.discard(kind)
         setter(val)
         return [f"#ACK {kind.upper()}"]
 
@@ -321,6 +334,8 @@ class BridgeProtocolSession:
         lin = clamp(safe_float(parts[0]), -self.max_lin, self.max_lin)
         ang = clamp(safe_float(parts[1]), -self.max_ang, self.max_ang)
         self._motion = None
+        self._path_wps = []
+        self.mode = 0
         self._wheels_active = (abs(lin) > 0.0 or abs(ang) > 0.0)
         self.adapter.set_wheel_velocity(lin, ang)
         return []

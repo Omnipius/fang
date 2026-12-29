@@ -23,8 +23,9 @@ def safe_float(raw: str, default: float = 0.0) -> float:
 
 def safe_int(raw: str, default: int = 0) -> int:
     try:
-        return int(round(float(raw)))
-    except (TypeError, ValueError):
+        v = float(raw)
+        return int(round(v)) if math.isfinite(v) else default
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
