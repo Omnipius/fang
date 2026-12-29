@@ -164,10 +164,10 @@ class FrameParserMixin(FrameEventsMixin):
             self._last_reverse_ts = self._last_telem_ts
         self._update_front_bumper_onsets(bmask, self._last_telem_ts)
         self.bumpers = {"LSIDE": bool(bmask & 1), "LFRONT": bool(bmask & 2), "RFRONT": bool(bmask & 4), "RSIDE": bool(bmask & 8), "LLDS": bool(bmask & 16), "RLDS": bool(bmask & 32)}
-        from driver.dock_controller_helpers import apply_telem_power_and_drops
-        apply_telem_power_and_drops(self, wd, ep)
         self._apply_fuel_sample(raw_fuel)
         self.esp_mode, self.esp_wp_idx = mode, wp_idx
+        from driver.dock_controller_helpers import apply_telem_power_and_drops
+        apply_telem_power_and_drops(self, wd, ep, mode, vx_s)
         self._apply_optional_telem_fields(parts)
         from driver.localization_helpers import check_direct_tilt_hazard
         if hasattr(self, "snag_ev") and hasattr(self, "move_done_ev") and hasattr(self, "_send_line"):

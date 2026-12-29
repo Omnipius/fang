@@ -82,7 +82,7 @@ def validate_robot_port(raw) -> int:
         raise ValueError("Port must be an integer 1-65535")
     try:
         p = int(raw)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError("Port must be an integer 1-65535") from exc
     if not (1 <= p <= 65535):
         raise ValueError("Port must be between 1 and 65535")
@@ -330,7 +330,7 @@ def safe_robot_port(raw, default: int = 9100) -> int:
         return default
     try:
         p = int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return p if 1 <= p <= 65535 else default
 

@@ -171,24 +171,32 @@ def dock_abort_if_unengaged(owner, res) -> bool:
     return True
 
 
-def _dock_snap_mode_ok(node) -> bool:
-    return getattr(node, "mode", "") not in ("mapping", "remap") and not getattr(node, "parallel_slam", False) and getattr(node, "busy", None) != "dock"
+def _dock_snap_goal_busy(node) -> bool:
+    fn = getattr(node, "_goal_thread_alive", None)
+    return bool(callable(fn) and fn())
 
 
-def _dock_snap_eligible(node, prev_ep: int, new_ep: int) -> bool:
-    return prev_ep == 0 and new_ep == 1 and bool(getattr(node, "engaged", False)) and _dock_snap_mode_ok(node)
+def _dock_snap_mode_ok(node, mode: int) -> bool:
+    if getattr(node, "mode", "") in ("mapping", "remap") or getattr(node, "parallel_slam", False):
+        return False
+    return int(mode) == 0 and not getattr(node, "busy_maneuver", None) and not _dock_snap_goal_busy(node)
 
 
-def maybe_snap_docked_pose_on_ext_pwr(node, prev_ep: int, new_ep: int) -> None:
-    """Snap live map pose to the dock when an engaged idle robot gains external power."""
-    if not _dock_snap_eligible(node, prev_ep, new_ep):
+def _dock_snap_safe(node, vx_s: float) -> bool:
+    return bool(getattr(node, "engaged", False)) and not getattr(node, "wheel_drops", False) and not getattr(node, "_engage_handshake_active", False) and abs(float(vx_s)) < 0.01
+
+
+def maybe_snap_docked_pose_on_ext_pwr(node, streak: int, mode: int = 0, vx_s: float = 0.0) -> None:
+    """Snap live map pose to the dock after 2 consecutive idle ext_pwr=1 frames."""
+    if streak != 2 or not _dock_snap_safe(node, vx_s) or not _dock_snap_mode_ok(node, mode):
         return
     snap_fn = getattr(node, "_set_docked_seed_pose", None)
     if callable(snap_fn):
         snap_fn()
 
 
-def apply_telem_power_and_drops(node, wd: bool, ep: int) -> None:
-    prev_ep = int(getattr(node, "ext_pwr", 0) or 0)
+def apply_telem_power_and_drops(node, wd: bool, ep: int, mode: int = 0, vx_s: float = 0.0) -> None:
+    streak = (int(getattr(node, "_ext_pwr_on_streak", 0) or 0) + 1) if ep == 1 else 0
+    node._ext_pwr_on_streak = streak
     node.wheel_drops, node.ext_pwr = wd, ep
-    maybe_snap_docked_pose_on_ext_pwr(node, prev_ep, ep)
+    maybe_snap_docked_pose_on_ext_pwr(node, streak, mode, vx_s)

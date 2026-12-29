@@ -145,7 +145,9 @@ def _calibrator_or_handshake_busy(mgr) -> bool:
 
 
 def _tcp_session_busy(mgr) -> bool:
-    if _calibrator_or_handshake_busy(mgr) or getattr(mgr, "stack_mode", "") in ("mapping", "remap"):
+    if _calibrator_or_handshake_busy(mgr) or getattr(mgr, "docking_active", False):
+        return True
+    if getattr(mgr, "stack_mode", "") in ("mapping", "remap"):
         return True
     fn = getattr(mgr, "is_running", None)
     return bool(callable(fn) and fn())
@@ -169,7 +171,7 @@ def _refresh_tcp_standby(mgr, now: float) -> None:
     from web.mission_helpers_ops import poll_charger_via_tcp
     gen, target = int(getattr(mgr, "_standby_gen", 0) or 0), _effective_standby_target(mgr)
     host, port, _sw = target
-    kv = poll_charger_via_tcp(host, port) or {}
+    kv = poll_charger_via_tcp(host, port, should_turn_off_fn=lambda: not _tcp_session_busy(mgr) and not _standby_poll_stale(mgr, gen, target)) or {}
     if _standby_poll_stale(mgr, gen, target):
         return
     mgr._tcp_standby_ts = now
@@ -198,8 +200,12 @@ def _dock_meta_ready(mgr) -> bool:
     return isinstance(meta, dict) and meta.get("has_real_map") is not False
 
 
-def _dock_pose_eligible(mgr, status: dict, ext_pwr) -> bool:
-    if ext_pwr != 1 or status.get("engaged") or getattr(mgr, "docking_active", False):
+def _dock_status_idle(mgr, status: dict) -> bool:
+    return not (status.get("engaged") or status.get("passive_mapping") or getattr(mgr, "docking_active", False))
+
+
+def _dock_pose_eligible(mgr, status: dict) -> bool:
+    if not _dock_status_idle(mgr, status) or _calibrator_or_handshake_busy(mgr):
         return False
     return getattr(mgr, "stack_mode", "") not in ("mapping", "remap") and _dock_meta_ready(mgr)
 
@@ -210,17 +216,31 @@ def _dock_pose_needs_update(mgr, target: list) -> bool:
     return (not getattr(mgr, "has_known_pose", False)) or (not is_valid_pose(cur)) or _pose_moved_enough(cur, target)
 
 
-def _apply_dock_pose_to_mgr(mgr, target: list) -> None:
+def _apply_dock_pose_to_mgr(mgr, status: dict, target: list, floor_id) -> None:
     from web.nav2_manager_helpers import maybe_persist_pose
-    from web.paths import active_paths
     mgr.last_amcl = list(target)
     mgr.has_known_pose = True
+    status["amcl"] = list(target)
     if isinstance(getattr(mgr, "latest_status", None), dict):
         mgr.latest_status["amcl"] = list(target)
-    maybe_persist_pose(mgr, force=True, expected_floor_id=active_paths().get("floor_id"))
+    maybe_persist_pose(mgr, force=True, expected_floor_id=floor_id)
 
 
-def _commit_dock_pose_locked(mgr, target: list) -> None:
+def _snap_dock_pose_under_sync(mgr, status: dict) -> None:
+    from map_polish import compute_dock_meta
+    from web.paths import active_paths
+    if not _dock_pose_eligible(mgr, status):
+        return
+    dock = compute_dock_meta(mgr.meta)
+    mgr._dock_snap_ext_pwr = 1
+    if dock is None:
+        return
+    target = [float(dock["x"]), float(dock["y"]), float(dock["yaw"])]
+    if _dock_pose_needs_update(mgr, target):
+        _apply_dock_pose_to_mgr(mgr, status, target, active_paths().get("floor_id"))
+
+
+def _commit_dock_pose_locked(mgr, status: dict) -> None:
     from web.routes_map import _MAPPING_OP_LOCK
     if not _MAPPING_OP_LOCK.acquire(blocking=False):
         return
@@ -228,25 +248,31 @@ def _commit_dock_pose_locked(mgr, target: list) -> None:
         lock = getattr(mgr, "sync_lock", None)
         if lock is not None:
             with lock:
-                _apply_dock_pose_to_mgr(mgr, target)
+                _snap_dock_pose_under_sync(mgr, status)
         else:
-            _apply_dock_pose_to_mgr(mgr, target)
+            _snap_dock_pose_under_sync(mgr, status)
     finally:
         _MAPPING_OP_LOCK.release()
 
 
+def _initial_ext_pwr_error(mgr, prev_ep) -> bool:
+    return prev_ep is None and bool(getattr(mgr, "error_state", None) or getattr(mgr, "stack_mode", "") == "error")
+
+
 def sync_docked_pose_on_ext_pwr(mgr, status: dict, ext_pwr) -> None:
-    """When external power is present in standby, reflect the calibrated dock pose."""
-    if not _dock_pose_eligible(mgr, status, ext_pwr):
+    """Snap to calibrated dock pose on transition onto external power in standby."""
+    if ext_pwr not in (0, 1):
         return
-    from map_polish import compute_dock_meta
-    dock = compute_dock_meta(mgr.meta)
-    if dock is None:
+    prev_ep = getattr(mgr, "_dock_snap_ext_pwr", None)
+    if ext_pwr == 0:
+        mgr._dock_snap_ext_pwr = 0
         return
-    target = [float(dock["x"]), float(dock["y"]), float(dock["yaw"])]
-    status["amcl"] = list(target)
-    if _dock_pose_needs_update(mgr, target):
-        _commit_dock_pose_locked(mgr, target)
+    if prev_ep == 1:
+        return
+    if _initial_ext_pwr_error(mgr, prev_ep):
+        mgr._dock_snap_ext_pwr = 1
+        return
+    _commit_dock_pose_locked(mgr, status)
 
 
 def refresh_standby_cache(mgr) -> None:

@@ -148,12 +148,16 @@ class PoseRetentionTests(unittest.TestCase):
                 st = {"engaged": False, "fuel_valid": False, "amcl": [2.4, -1.3, 1.1]}
                 with patch("map_polish.compute_dock_meta", return_value={"x": 0.2, "y": -0.1, "yaw": 0.5}):
                     rch.resolve_standby_telemetry(mgr, st)
-                self.assertEqual(mgr.last_amcl, [0.2, -0.1, 0.5])
-                self.assertEqual(st["amcl"], [0.2, -0.1, 0.5])
+                    self.assertEqual(mgr.last_amcl, [0.2, -0.1, 0.5])
+                    self.assertEqual(st["amcl"], [0.2, -0.1, 0.5])
+                    # Subsequent polls at ext_pwr=1 do NOT clobber a manual Set Pose
+                    mgr.last_amcl = [1.8, 0.7, 0.2]
+                    rch.resolve_standby_telemetry(mgr, st)
+                    self.assertEqual(mgr.last_amcl, [1.8, 0.7, 0.2])
                 p = os.path.join(td, "maps", "last_pose.json")
                 self.assertEqual(nmh.load_persisted_pose(p), ([0.2, -0.1, 0.5], True))
 
-    def test_external_power_skips_dock_snap_without_dock_or_in_mapping(self):
+    def test_external_power_skips_dock_snap_without_dock_or_in_mapping_or_error(self):
         mgr = _make_pose_mgr()
         mgr.meta = {"has_real_map": True}
         mgr.last_amcl, mgr.has_known_pose = [2.4, -1.3, 1.1], True
@@ -161,7 +165,11 @@ class PoseRetentionTests(unittest.TestCase):
         with patch("map_polish.compute_dock_meta", return_value=None):
             rch.resolve_standby_telemetry(mgr, {"engaged": False, "fuel_valid": False, "amcl": [2.4, -1.3, 1.1]})
         self.assertEqual(mgr.last_amcl, [2.4, -1.3, 1.1])
-        mgr.stack_mode = "mapping"
+        mgr._dock_snap_ext_pwr, mgr.error_state = None, {"code": "E_STUCK"}
+        with patch("map_polish.compute_dock_meta", return_value={"x": 0.0, "y": 0.0, "yaw": 0.0}):
+            rch.resolve_standby_telemetry(mgr, {"engaged": False, "fuel_valid": False, "amcl": [2.4, -1.3, 1.1]})
+        self.assertEqual(mgr.last_amcl, [2.4, -1.3, 1.1])
+        mgr.error_state, mgr._dock_snap_ext_pwr, mgr.stack_mode = None, 0, "mapping"
         with patch("map_polish.compute_dock_meta", return_value={"x": 0.0, "y": 0.0, "yaw": 0.0}):
             rch.resolve_standby_telemetry(mgr, {"engaged": False, "fuel_valid": False, "amcl": [2.4, -1.3, 1.1]})
         self.assertEqual(mgr.last_amcl, [2.4, -1.3, 1.1])
@@ -170,18 +178,46 @@ class PoseRetentionTests(unittest.TestCase):
             rch.resolve_standby_telemetry(mgr, {"engaged": False, "fuel_valid": False, "amcl": [2.4, -1.3, 1.1]})
         self.assertEqual(mgr.last_amcl, [2.4, -1.3, 1.1])
 
-    def test_driver_ext_pwr_edge_snaps_idle_pose_to_dock_only(self):
-        from driver.dock_controller_helpers import maybe_snap_docked_pose_on_ext_pwr
+    def test_driver_ext_pwr_edge_debounces_and_checks_busy_maneuver(self):
+        from driver.dock_controller_helpers import apply_telem_power_and_drops
         snaps = []
-        node = SimpleNamespace(engaged=True, mode="auto", parallel_slam=False, busy=None, _set_docked_seed_pose=lambda: snaps.append(1))
-        maybe_snap_docked_pose_on_ext_pwr(node, 0, 1)
+        node = SimpleNamespace(engaged=True, mode="auto", parallel_slam=False, busy_maneuver=None, wheel_drops=False, _engage_handshake_active=False, _goal_thread_alive=lambda: False, _set_docked_seed_pose=lambda: snaps.append(1))
+        apply_telem_power_and_drops(node, False, 1, 0, 0.0)
+        self.assertEqual(snaps, [])
+        apply_telem_power_and_drops(node, False, 1, 0, 0.0)
         self.assertEqual(snaps, [1])
-        maybe_snap_docked_pose_on_ext_pwr(node, 1, 1)
-        node.busy = "dock"
-        maybe_snap_docked_pose_on_ext_pwr(node, 0, 1)
-        node.busy, node.mode = None, "mapping"
-        maybe_snap_docked_pose_on_ext_pwr(node, 0, 1)
+        apply_telem_power_and_drops(node, False, 0, 0, 0.0)
+        node.busy_maneuver = "dock_backup"
+        apply_telem_power_and_drops(node, False, 1, 0, 0.0)
+        apply_telem_power_and_drops(node, False, 1, 0, 0.0)
+        node.busy_maneuver = None
+        apply_telem_power_and_drops(node, False, 0, 0, 0.0)
+        apply_telem_power_and_drops(node, False, 1, 2, 0.0)
+        apply_telem_power_and_drops(node, False, 1, 2, 0.0)
         self.assertEqual(snaps, [1])
+
+    def test_tcp_standby_docking_guard_switch_off_callback_and_bridge_switch_fallback(self):
+        from web import standby_helpers, mission_helpers_ops
+        from web.nav2_manager import Nav2Manager
+        mgr = SimpleNamespace(_engage_handshake_active=False, calib_active=False, calibrator=None, docking_active=True, stack_mode="standby", is_running=lambda: False)
+        self.assertTrue(standby_helpers._tcp_session_busy(mgr))
+        nm = SimpleNamespace(_engage_handshake_active=False, calib_active=False, calibrator=None, docking_active=False, stack_mode="standby", is_running=lambda: False)
+        with patch.object(wcfg, "BRIDGE_SWITCH", "switch.default_nav2_bridge"):
+            self.assertFalse(Nav2Manager._clear_via_tcp_standby(nm, None))
+        sw_calls = []
+        with patch.object(mission_helpers_ops, "_tcp_query_charger", side_effect=OSError("closed")), \
+             patch("kinematics_calibrator_helpers.esphome_http_switch", side_effect=lambda _h, act: (sw_calls.append(act), True)[1]), \
+             patch.object(mission_helpers_ops, "_tcp_query_with_retry", return_value={}):
+            mission_helpers_ops.poll_charger_via_tcp("10.0.0.2", 9100, should_turn_off_fn=lambda: False)
+        self.assertEqual(sw_calls, ["turn_on"])
+
+    def test_floor_create_cleans_dir_on_seed_oserror(self):
+        from web import paths
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(paths, "_seed_new_floor", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    paths.create_floor("Basement", data_dir=td)
+            self.assertFalse(os.path.exists(os.path.join(td, "floors", "basement")))
 
 
 if __name__ == "__main__":

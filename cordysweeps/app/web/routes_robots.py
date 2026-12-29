@@ -63,8 +63,13 @@ def _push_driver_suction(mgr, preset: str) -> None:
 
 def _publish_mqtt_state(mgr) -> None:
     bridge = getattr(mgr, "mqtt_bridge", None)
-    if bridge is not None and hasattr(bridge, "publish_state"):
+    if bridge is None or not hasattr(bridge, "publish_state"):
+        return
+    try:
         bridge.publish_state()
+    except Exception as exc:
+        import logging
+        logging.getLogger("web.routes_robots").warning("MQTT state publish failed: %s", exc)
 
 
 def _forward_suction_preset(mgr, preset: str) -> None:
@@ -77,7 +82,7 @@ def _forward_suction_preset(mgr, preset: str) -> None:
 
 def _reset_standby_cache(mgr) -> None:
     mgr._standby_gen = int(getattr(mgr, "_standby_gen", 0) or 0) + 1
-    for attr in ("last_known_fuel_pct", "last_known_raw_fuel_pct", "last_known_ext_pwr", "last_known_charging", "_ha_standby_ts", "_tcp_standby_ts"):
+    for attr in ("last_known_fuel_pct", "last_known_raw_fuel_pct", "last_known_ext_pwr", "last_known_charging", "_ha_standby_ts", "_tcp_standby_ts", "_dock_snap_ext_pwr"):
         setattr(mgr, attr, None)
     mgr.standby_fuel_live = False
 

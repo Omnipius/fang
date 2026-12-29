@@ -3367,7 +3367,7 @@ test('AutoCal polling/cancel, switchRobot reload check, tuning pin/disable, pose
   assert.match(getEl('foot').innerText, /Pose updated to \(1\.25, 2\.50/);
 
   // U10: res.error fallback in silentToast modal handlers
-  getEl('robot_dlg').open = true;
+  getEl('robot_modal').open = true;
   vm.runInContext(`robotModalEpoch = 3;`, sandbox);
   sandbox.applyRobotSaveRes({ success: false, error: 'Bad host' }, 'r2', 3);
   assert.equal(getEl('robot_dlg_status').innerText, 'Bad host');
@@ -4119,7 +4119,7 @@ test('Auto-cal stays enabled when idle awake, robot edit sends diff only, zone 4
 
   // 4. Closed modal error toasts user instead of silently dropping feedback
   getEl('calib_modal').open = false;
-  getEl('robot_dlg').open = false;
+  getEl('robot_modal').open = false;
   await sandbox.finishCalibSaveRes({ success: false, message: 'Save boom' }, 'ok', 'fail', 0, 0, false);
   sandbox.handleRobotSaveErr({ success: false, message: 'Robot boom' }, vm.runInContext('robotModalEpoch', sandbox));
   await sandbox.finishTuningFullRes({ success: false, message: 'Tune boom' }, -1, 'ok', 'fail');
@@ -4127,12 +4127,30 @@ test('Auto-cal stays enabled when idle awake, robot edit sends diff only, zone 4
   assert.equal(toasts.includes('Robot boom'), true);
   assert.equal(toasts.includes('Tune boom'), true);
 
-  // 5. External power reflects as Docked in header status and disables Dock button
+  // 5. External power reflects as Docked in header (without redundant Battery suffix); btn_dock stays enabled in standby
   vm.runInContext('st = { stack_mode: "standby", nav_state: "standby", last_known_ext_pwr: 1, status: { engaged: false, ext_pwr: 0 }, mission: { state: "idle" } }; floorReloadDirty = false; floorSwitchInFlight = false; calibLoading = false; activeCalibFlag = false;', sandbox);
   assert.deepEqual(Array.from(sandbox.formatHeaderStatus({ engaged: false, ext_pwr: 0 }, null)), ['Docked', 'ok']);
+  sandbox.renderHeaderBadges({ engaged: false, ext_pwr: 0, fuel_valid: true, fuel_pct: 95 }, null);
+  assert.equal(getEl('badges').children[1].textContent, 'Battery: 95%');
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_dock').disabled, false);
+  assert.deepEqual(Array.from(sandbox.formatHeaderStatus({ engaged: true, ext_pwr: 1 }, null)), ['Docked', 'ok']);
+  vm.runInContext('st.status = { engaged: true, ext_pwr: 1 };', sandbox);
   sandbox.syncButtonStates();
   assert.equal(getEl('btn_dock').disabled, true);
-  assert.deepEqual(Array.from(sandbox.formatHeaderStatus({ engaged: true, ext_pwr: 1 }, null)), ['Docked', 'ok']);
+  // Sleep Bridge enabled when nav_state === 'idle' (awake and disengaged)
+  vm.runInContext('st = { stack_mode: "ready", nav_state: "idle", status: { engaged: false, ext_pwr: 0 }, mission: { state: "idle" } };', sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_disengage').disabled, false);
+  // Keepout sync warning toast & diagnostic badge
+  sandbox.warnKeepoutSync({ keepout_sync_ok: false, keepout_sync_msg: 'Disk full' });
+  assert.equal(toasts.includes('Disk full'), true);
+  vm.runInContext('st.keepout_sync = { ok: false, message: "Mask failed" };', sandbox);
+  sandbox.renderDiagnosticBadges({ engaged: false }, null);
+  assert.equal(getEl('diag_badges').children.some((c) => c.textContent === 'Mask failed'), true);
+  // Stale calib action toasts error and refreshes meta when saved
+  sandbox.handleStaleCalibActionRes({ success: false, error: 'Calib err' });
+  assert.equal(toasts.includes('Calib err'), true);
   vm.runInContext('st.stack_mode = "mapping";', sandbox);
   assert.deepEqual(Array.from(sandbox.formatHeaderStatus({ engaged: true, ext_pwr: 1 }, null)), ['Mapping', 'ok']);
   vm.runInContext('st = { stack_mode: "standby", nav_state: "standby", last_known_ext_pwr: 0, status: { engaged: false, ext_pwr: 0 }, mission: { state: "idle" } };', sandbox);

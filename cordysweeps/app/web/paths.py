@@ -420,8 +420,8 @@ def _slug_set(ids) -> set:
 def _resolve_new_floor_id(clean_name: str, floor_id, existing_ids: set) -> str:
     explicit = _clean_floor_id_str(floor_id); fid = _resolve_reserved_floor_id(slugify_floor_id(explicit or clean_name, "floor"), explicit)
     return fid if explicit else _dedupe_floor_id(fid, _slug_set(existing_ids))
-def _save_floor_or_cleanup(idx: dict, dd: str, fp: dict, existed: bool) -> None:
-    try: save_floors_index(idx, dd)
+def _seed_and_save_floor(idx: dict, dd: str, fp: dict, existed: bool) -> None:
+    try: _seed_new_floor(fp); save_floors_index(idx, dd)
     except Exception:
         if not existed: shutil.rmtree(fp["floor_dir"], ignore_errors=True)
         raise
@@ -433,8 +433,8 @@ def create_floor(name: str, floor_id: str = "", data_dir: str = None) -> dict:
     _check_unique_floor_name(idx, clean_name)
     entry = {"id": fid, "name": clean_name, "created_at": _utc_now()}
     fp = floor_paths(fid, dd); existed = os.path.isdir(fp["floor_dir"])
-    _seed_new_floor(fp); idx["floors"].append(entry)
-    _save_floor_or_cleanup(idx, dd, fp, existed)
+    idx["floors"].append(entry)
+    _seed_and_save_floor(idx, dd, fp, existed)
     return entry
 
 

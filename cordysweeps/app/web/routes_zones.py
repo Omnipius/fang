@@ -261,10 +261,10 @@ def _cleaning_upsert_locked(mgr, body: dict):
 
 
 def _cleaning_del_locked(mgr, zid: str):
-    deleted = mgr.zones_mgr.delete_cleaning_zone(zid)
-    if deleted:
-        _publish_discovery(mgr)
-    return {"success": deleted}
+    if not mgr.zones_mgr.delete_cleaning_zone(zid):
+        return {"success": False, "message": f"Cleaning zone '{zid}' not found", "_status": 404}
+    _publish_discovery(mgr)
+    return {"success": True}
 
 
 async def _h_keepout_upsert(mgr, request):

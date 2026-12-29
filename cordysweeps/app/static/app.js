@@ -651,7 +651,7 @@ function missionActionFlags(msState) {
     mapBlocked: active || stopping || inMap || docking || calibOn || floorPending,
     unmapped: meta?.has_real_map === false,
     engaged: !!status.engaged,
-    docked: isRobotDocked(status),
+    dockedEngaged: !!(status.engaged && status.ext_pwr),
     zoneCount: cleanZoneItems(zones.cleaning_zones).length,
   };
 }
@@ -680,7 +680,7 @@ function syncNavControlButtons(f) {
   syncStopButtonLabel(f.inMap);
   setBtnDisabled('btn_pause_resume', !canPause);
   setBtnDisabled('btn_stop_clean', !canStop);
-  setBtnDisabled('btn_dock', f.inMap || f.docking || f.docked || f.calibOn || f.floorPending);
+  setBtnDisabled('btn_dock', f.inMap || f.docking || f.dockedEngaged || f.calibOn || f.floorPending);
 }
 function syncMissionButtons(msState) {
   const flags = missionActionFlags(msState);
@@ -802,6 +802,9 @@ function syncDeleteOpLock() {
   if (!deleteOpInFlight) return;
   ['btn_clean_sel', 'btn_clean_all', 'btn_map_home', 'btn_quiet_remap', 'btn_onboard_map', 'draw_save_btn', 'btn_dock', 'btn_preview', 'btn_sim'].forEach((id) => setBtnDisabled(id, true));
 }
+function canSleepIdleBridge(engaged, inMap, flags) {
+  return engaged || (isCalibStackAwake() && !inMap && !flags.docking && !flags.calibOn);
+}
 function syncButtonStates() {
   const s = st.status || {}, m = st.mission || {};
   const flags = missionActionFlags(m.state || 'idle');
@@ -811,7 +814,7 @@ function syncButtonStates() {
   syncMapStopButtons(inMap);
   syncDeleteOpLock();
   setBtnDisabled('btn_undock', !engaged || !s.ext_pwr);
-  setBtnDisabled('btn_disengage', !engaged);
+  setBtnDisabled('btn_disengage', !canSleepIdleBridge(engaged, inMap, flags));
   setBtnDisabled('btn_engage', engaged || inMap || flags.calibOn || floorSwitchInFlight || deleteOpInFlight || floorReloadDirty);
   syncFloorSelectLock(flags);
   syncCalibButtons(engaged);
@@ -2010,6 +2013,7 @@ async function saveDrawnZone(myDrawEp, fromDrawbar) {
   const [url, payload] = buildDrawnZoneReq();
   const r = await callApi(url, payload);
   if (!r || r.success === false) return false;
+  warnKeepoutSync(r);
   if (myEp === pollEpoch && drawEpoch === myDrawEp) setMode('select', fromDrawbar);
   await finishZoneMutation(myEp);
   return true;
@@ -2028,6 +2032,7 @@ async function toggleKeepout(id) {
   await withZoneOp(`zone:keepout:${id}`, async () => {
     const r = await callApi(`api/zones/keepout/${encodeURIComponent(id)}/toggle`, {});
     if (!r || r.success === false) return;
+    warnKeepoutSync(r);
     await finishZoneMutation(myEp);
   });
 }
@@ -2036,9 +2041,12 @@ function floorChangedAbort(myEp) {
   setFoot('Floor changed; action cancelled.');
   return true;
 }
+function warnKeepoutSync(r) {
+  if (r && r.keepout_sync_ok === false) showToast(r.keepout_sync_msg || 'Keep-out mask sync failed');
+}
 async function finishZoneDel(r, myEp) {
-  if (r && r.success !== false) { await finishZoneMutation(myEp); return; }
-  if (r?.status === 404) await refreshZonesSafe();
+  if (r && r.success !== false) { warnKeepoutSync(r); await finishZoneMutation(myEp); return; }
+  if (r?.status === 404 && myEp === pollEpoch) { clearPlanOverlays(); await refreshZonesSafe(); }
 }
 async function delKeepout(id) {
   const myEp = pollEpoch;
@@ -2593,17 +2601,17 @@ function formatHeaderStatus(s, err) {
   if (isRobotDocked(s)) return ['Docked', 'ok'];
   return s.engaged ? ['Ready', 'ok'] : ['Standby', ''];
 }
-function batteryStatusSuffix(s) {
+function batteryStatusSuffix(s, hideDocked = false) {
   if (s.charging_active || (!s.engaged && st.last_known_charging === 1)) return ' (Charging)';
-  return isRobotDocked(s) ? ' (Docked)' : '';
+  return (!hideDocked && isRobotDocked(s)) ? ' (Docked)' : '';
 }
 function formatCachedFuelBadge(s, suffix) {
   if (!isFiniteNum(st.last_known_fuel_pct)) return `Battery: --${suffix}`;
   const pfx = (!s.engaged && st.standby_fuel_live) ? '' : 'Last ';
   return `Battery: ${pfx}${Math.round(st.last_known_fuel_pct)}%${suffix}`;
 }
-function formatBatteryBadge(s) {
-  const suffix = batteryStatusSuffix(s);
+function formatBatteryBadge(s, hideDocked = false) {
+  const suffix = batteryStatusSuffix(s, hideDocked);
   if (!s.fuel_valid || !isFiniteNum(s.fuel_pct)) return formatCachedFuelBadge(s, suffix);
   return `Battery: ${Math.round(s.fuel_pct)}%${suffix}`;
 }
@@ -2625,12 +2633,17 @@ function renderHeaderBadges(s, err) {
   const host = document.getElementById('badges');
   if (!host) return;
   const [statusTxt, statusCls] = formatHeaderStatus(s, err);
-  appendChildren(host, [makeBadgeSpan(statusTxt, statusCls), makeBadgeSpan(formatBatteryBadge(s))]);
+  appendChildren(host, [makeBadgeSpan(statusTxt, statusCls), makeBadgeSpan(formatBatteryBadge(s, statusTxt === 'Docked'))]);
 }
 function rawFuelBadgeText(s, rawPct) {
   const liveRaw = s.fuel_valid && isFiniteNum(s.raw_fuel_pct);
   const pfx = (!liveRaw && !(!s.engaged && st.standby_fuel_live)) ? 'Last Raw Fuel' : 'Raw Fuel';
   return `${pfx}: ${Math.round(rawPct)}%`;
+}
+function appendKeepoutSyncBadge(nodes) {
+  if (st.keepout_sync && st.keepout_sync.ok === false) {
+    nodes.push(makeBadgeSpan(st.keepout_sync.message || 'Keepout sync failed', 'warn'));
+  }
 }
 function renderDiagnosticBadges(s, err) {
   const diagVer = document.getElementById('diag_ver');
@@ -2645,6 +2658,7 @@ function renderDiagnosticBadges(s, err) {
   if (rawPct != null) nodes.push(makeBadgeSpan(rawFuelBadgeText(s, rawPct)));
   nodes.push(makeBadgeSpan(`Vac/Brush: ${s.vac_rpm || 0}/${s.brush_rpm || 0} RPM`));
   nodes.push(makeBadgeSpan(formatLdsBadge(s)));
+  appendKeepoutSyncBadge(nodes);
   appendChildren(diagHost, nodes);
 }
 function updateSrStatus(s, err) {
@@ -3620,7 +3634,8 @@ async function startAutoCalAll() {
   const myEp = calibModalEpoch, myActSeq = ++calibActionSeq;
   await runCalibModalOp('btn_cal_auto_all', async () => {
     const res = await callApi('api/calibration/auto_start', {}, 'POST', { silentToast: true });
-    if (myEp === calibModalEpoch && myActSeq === calibActionSeq) applyAutoCalRes(res);
+    if (myEp === calibModalEpoch && myActSeq === calibActionSeq) { applyAutoCalRes(res); return; }
+    if (isAutoCalResErr(res, res?.status?.active === true)) showToast(autoCalResMsg(res, true));
   });
 }
 function currentRobotObj() {
@@ -3851,7 +3866,7 @@ function diffRobotPayload(existing, payload) {
 }
 function handleRobotSaveErr(res, myEp) {
   const errMsg = res?.message || res?.error || 'Failed to save robot.';
-  if (myEp === robotModalEpoch && document.getElementById('robot_dlg')?.open) setModalStatus('robot_dlg_status', errMsg, true);
+  if (myEp === robotModalEpoch && document.getElementById('robot_modal')?.open) setModalStatus('robot_dlg_status', errMsg, true);
   else showToast(errMsg);
 }
 function applyRobotSaveRes(res, editId, myEp, clearOverlays = true) {
@@ -4313,9 +4328,14 @@ function clearCalibDirtyOnSave(res, okMsg, manSeqSnap = null, errTxt = '', modSe
   if (!errTxt) maybeClearCalibModelDirty(modSeqSnap, clearModelDirty);
   refreshMetaWithNotice();
 }
+function handleStaleCalibActionRes(res) {
+  if (res?.saved) refreshMetaWithNotice();
+  const errTxt = res?.success === false ? (res.error || res.message || 'Calibration failed') : calibResError(res);
+  if (errTxt) showToast(errTxt);
+}
 async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, onlyWhileActive = false, myActSeq = calibActionSeq, manSeqSnap = null, modSeqSnap = null, clearModelDirty = false) {
   if (myActSeq !== calibActionSeq) { maybeRefreshStaleActiveCalib(res, actionEpoch); return; }
-  if (calibActionStale(actionEpoch)) return;
+  if (calibActionStale(actionEpoch)) { handleStaleCalibActionRes(res); return; }
   if (res?.success === false) {
     calibLoadSeq++; scheduleCalibPoll(isCalibOn()); calibCancelPending = false; calibPollErrShown = false; calibPreserveErr = true;
     setCalibStatusText(`ERROR: ${res.error || res.message || 'Calibration failed'}`, true);
@@ -4335,6 +4355,7 @@ async function execCalibActionReq(url, body, okMsg, onlyWhileActive = false, myA
     await handleCalibActionRes(await apiRequest(url, body), okMsg, actionEpoch, onlyWhileActive, myActSeq, manSeqSnap, modSeqSnap, clearModelDirty);
   } catch (e) {
     if (!calibActionStale(actionEpoch) && myActSeq === calibActionSeq) handleCalibActionError(e);
+    else if (!isAbortError(e)) showToast(e?.message || 'Calibration request failed');
   }
 }
 function calibActionBlocked(btnId, onlyWhileActive) {

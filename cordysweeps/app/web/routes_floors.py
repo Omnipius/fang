@@ -263,11 +263,16 @@ def _restore_mission(mission, msnap) -> None:
 
 
 def _refresh_mqtt_quiet(mgr) -> None:
+    bridge = getattr(mgr, "mqtt_bridge", None)
+    if not bridge:
+        return
     try:
-        _refresh_mqtt(mgr)
+        bridge.zones_mgr = mgr.zones_mgr
+        bridge.publish_discovery()
+        bridge.publish_state()
     except Exception as exc:
         if hasattr(mgr, "get_logger"):
-            mgr.get_logger().warning(f"Floor rollback MQTT refresh failed: {exc}")
+            mgr.get_logger().warning(f"Floor MQTT refresh failed: {exc}")
 
 
 def _snapshot_mgr_floor(mgr, mission=None) -> tuple:

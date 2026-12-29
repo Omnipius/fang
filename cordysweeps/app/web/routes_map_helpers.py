@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Omnipius
 """Pure helper functions for map layer flags, patch validation, and atomic file ops."""
 
+import logging
 import math
 import os
 import re

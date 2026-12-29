@@ -240,20 +240,29 @@ def send_clear_err_via_tcp(host: str, port: int, timeout_s: float = 3.0) -> bool
         return False
 
 
-def poll_charger_via_tcp(host: str, port: int, timeout_s: float = 4.0) -> dict:
+def _maybe_turn_off_switch(esphome_http_switch, host: str, should_turn_off_fn) -> None:
+    if should_turn_off_fn is None or should_turn_off_fn():
+        esphome_http_switch(host, "turn_off")
+
+
+def _poll_charger_with_switch(host: str, port: int, timeout_s: float, should_turn_off_fn) -> dict:
+    from kinematics_calibrator_helpers import esphome_http_switch
+    if not esphome_http_switch(host, "turn_on"):
+        return {}
+    try:
+        return _tcp_query_with_retry(host, port, timeout_s)
+    finally:
+        _maybe_turn_off_switch(esphome_http_switch, host, should_turn_off_fn)
+
+
+def poll_charger_via_tcp(host: str, port: int, timeout_s: float = 4.0, should_turn_off_fn=None) -> dict:
     """Query GetCharger directly over TCP when running standalone without HA Supervisor."""
     if not host:
         return {}
     try:
         return _tcp_query_charger(host, port, timeout_s)
     except OSError:
-        from kinematics_calibrator_helpers import esphome_http_switch
-        if not esphome_http_switch(host, "turn_on"):
-            return {}
-        try:
-            return _tcp_query_with_retry(host, port, timeout_s)
-        finally:
-            esphome_http_switch(host, "turn_off")
+        return _poll_charger_with_switch(host, port, timeout_s, should_turn_off_fn)
 
 
 def _charger_flag_str(val) -> str:

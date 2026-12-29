@@ -204,7 +204,7 @@ class SafetyAndPersistenceContractTests(unittest.TestCase):
 
     def test_standby_poll_discards_stale_generation(self):
         mgr = types.SimpleNamespace(_standby_gen=1, robot_host="10.0.0.2", robot_port=9100, bridge_switch_entity="", _robot_target_synced=True, last_known_fuel_pct=None, _tcp_standby_ts=None)
-        def _fake_poll(*_a):
+        def _fake_poll(*_a, **_kw):
             routes_robots._reset_standby_cache(mgr)
             return {"FuelPercent": "88", "ExtPwrPresent": "1", "ChargingActive": "1"}
         with patch("web.mission_helpers_ops.poll_charger_via_tcp", side_effect=_fake_poll):
@@ -343,13 +343,30 @@ class SafetyAndPersistenceContractTests(unittest.TestCase):
         self.assertIn("wheel_nz || aux_has_wheel_activate(line) || (final_on_mask != 0)", tcp)
         self.assertGreaterEqual(tcp.count("cliff_retract_hold_until_ms = 0;"), 7)
         self.assertIn("!is_docked_power()", sched)
+        self.assertIn("reject_if_cliff_hold()", tcp)
+        self.assertIn('#E CLIFF_HOLD', tcp)
+        sb = tcp[tcp.index('if (starts_with(line, "#SIDE_BRUSH "))'):]
+        self.assertIn('emit_frame("#E MOTOR_INTERLOCK side_brush\\x1A");\n      return;', sb)
 
-    def test_standalone_yaml_guards_duplicate_wifi_roam_script(self):
-        from pathlib import Path
-        yp = Path(r"\\homeassistant.local\config\esphome\slugo-standalone.yaml")
-        if not yp.exists():
-            self.skipTest("HA ESPHome share unavailable")
-        self.assertIn("#if !NAV2_WIFI_ROAM_ENABLED", yp.read_text(encoding="utf-8"))
+    def test_floor_mqtt_refresh_map_helpers_logging_robots_mqtt_and_port_overflow(self):
+        from web import routes_map_helpers
+        from robot_profiles_helpers import safe_robot_port, validate_robot_port
+        mgr = types.SimpleNamespace(zones_mgr=MagicMock(), mqtt_bridge=MagicMock(), get_logger=lambda: MagicMock())
+        routes_floors._refresh_mqtt_quiet(mgr)
+        self.assertIs(mgr.mqtt_bridge.zones_mgr, mgr.zones_mgr)
+        mgr.mqtt_bridge.publish_discovery.assert_called_once()
+        mgr.mqtt_bridge.publish_state.assert_called_once()
+        routes_map_helpers.notify_mqtt_discovery(mgr)
+        mgr.mqtt_bridge.publish_discovery.side_effect = RuntimeError("broker down")
+        routes_map_helpers.notify_mqtt_discovery(mgr)
+        mgr.mqtt_bridge.publish_state.side_effect = RuntimeError("broker down")
+        routes_robots._publish_mqtt_state(mgr)
+        self.assertEqual(safe_robot_port(float("inf")), 9100)
+        with self.assertRaises(ValueError):
+            validate_robot_port(float("inf"))
+        zm = MagicMock(); zm.delete_cleaning_zone.return_value = False
+        zm_mgr = types.SimpleNamespace(zones_mgr=zm)
+        self.assertEqual(routes_zones._run_with_zones_lock(routes_zones._cleaning_del_locked, zm_mgr, "c1")[1], 404)
 
     def test_floor_mqtt_quiet_duplicate_rename_and_oserror_guards(self):
         mgr = types.SimpleNamespace(meta={}, zones_mgr=MagicMock(), last_amcl=[0.0, 0.0, 0.0], has_known_pose=False, last_preview=None, _last_pose_save_ts=0.0, _last_saved_pose=None, zones_version=0, error_state=None, keepout_sync_ok=True, keepout_sync_msg="", latest_status={}, mqtt_bridge=MagicMock(), get_logger=lambda: MagicMock(), sync_lock=threading.Lock())
