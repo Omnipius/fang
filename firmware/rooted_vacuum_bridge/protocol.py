@@ -185,7 +185,8 @@ class BridgeProtocolSession:
     def _sync_dock_power_interlock(self, events: list, was_dock_back: bool = False) -> None:
         if self._in_dock_back_mode() or not self._docked_power_active(): return
         self._stop_docked_motors(events)
-        if was_dock_back or self._motion_blocked_by_dock(): events.extend(self._finish_motion("#E DOCKED"))
+        if was_dock_back: events.extend(self._finish_motion("#E DOCKED"))
+        elif self._motion_blocked_by_dock(): events.extend(self._finish_motion("#E BLOCKED docked"))
     def _sync_hazards(self) -> list:
         sensors, events, was_dock = self.adapter.read_sensors(), [], self._in_dock_back_mode()
         self._sync_bumper_hazard(sensors, events)
@@ -361,7 +362,7 @@ class BridgeProtocolSession:
         if haz:
             return [haz]
         if self._docked_power_active():
-            return self._finish_motion("#E DOCKED")
+            return self._finish_motion("#E BLOCKED docked")
         lin = clamp(safe_float(parts[0]), -self.max_lin, self.max_lin)
         ang = clamp(safe_float(parts[1]), -self.max_ang, self.max_ang)
         self._motion = None
@@ -373,7 +374,8 @@ class BridgeProtocolSession:
 
     def _move_cmd_blocked(self, kind: str, dist: float) -> list:
         if (haz := self._hazard_active()): return [haz]
-        if self._docked_power_active() and not _is_bounded_undock_move(kind, dist): return self._finish_motion("#E DOCKED")
+        if self._docked_power_active() and not _is_bounded_undock_move(kind, dist):
+            return self._finish_motion("#E DOCKED" if kind == "dock_back" else "#E BLOCKED docked")
         return []
 
     def _start_move_cmd(self, kind: str, dist: float, speed: float, mode: int, extra: dict = None) -> list:
@@ -406,7 +408,7 @@ class BridgeProtocolSession:
         if haz:
             return [haz]
         if self._docked_power_active():
-            return self._finish_motion("#E DOCKED")
+            return self._finish_motion("#E BLOCKED docked")
         wps = parse_path_points(arg)
         if not wps:
             return ["#E BAD_PATH"]

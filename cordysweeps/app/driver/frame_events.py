@@ -70,6 +70,7 @@ class FrameEventsMixin:
 
     def _on_dock_ev(self, ev: str):
         if ev == "DOCKED":
+            self.ext_pwr = 1
             self.vacuum_on = False
             self.brush_on = False
             self.side_brush_on = False

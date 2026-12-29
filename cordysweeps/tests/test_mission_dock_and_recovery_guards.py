@@ -425,6 +425,9 @@ class MissionDockAndRecoveryGuardsTests(unittest.TestCase):
         mp2.mgr.get_live_state = lambda force=True: {"status": {"engaged": False}, "stale": False}
         self.assertIsNone(mp2._resolve_pre_zone_cur({}, {"engaged": True}, "Den", True))
         self.assertEqual(mp2._abort.call_count, 2)
+        # Non-stale disengaged state also re-fetches fresh snapshot after re-engage
+        self.assertIsNone(mp2._resolve_pre_zone_cur({}, {"engaged": False}, "Den", False))
+        self.assertEqual(mp2._abort.call_count, 3)
         # _check_nav_idle_timeout checks live_disengaged_fresh before acquiring _BRIDGE_OP_LOCK
         lock_state = {"held": False}
         class SpyLock:

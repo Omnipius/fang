@@ -345,16 +345,23 @@ function restoreFootAfterRecovery(pred) {
   if (!el || !pred(el.innerText || '')) return;
   setFoot(mapLoadFailed ? MAP_LOAD_ERR_MSG : activeModeFootHint());
 }
-function isRecoveredPollFootErr(txt, hadPollErr) {
+function isRecoveredPollFootErr(txt, prevPollErr = '') {
   if (txt.startsWith('Status poll error:') || txt.startsWith('Floor asset reload failed:')) return true;
   if (txt.startsWith('Startup failed: ')) return startupDataReady() && !startupLoadError;
-  if (txt.startsWith('Floor list refresh failed:')) return !!hadPollErr;
+  if (txt.startsWith('Floor list refresh failed:')) return prevPollErr.startsWith('Floor list refresh failed:');
   return txt.startsWith('Switched to ') && txt.includes('reloading map/zones failed:');
+}
+function isMapLoadStalled(now) {
+  return mapLoadInFlight && mapLoadStartedAt > 0 && (now - mapLoadStartedAt) > MAP_INFLIGHT_STALL_MS;
 }
 function isMapLoadBusy(now) {
   if (!mapLoadInFlight) return false;
   if (!mapLoadStartedAt) return true;
   return (now - mapLoadStartedAt) <= MAP_INFLIGHT_STALL_MS;
+}
+function dispatchMapRetry(now) {
+  if (isMapLoadStalled(now)) { mapLoadFailed = true; setFoot(MAP_LOAD_ERR_MSG); }
+  refreshMapImgAt(buildMapUrl('r=' + now), now);
 }
 function refreshMapImgAt(url, now = Date.now()) {
   lastMapRefresh = now;
@@ -1699,6 +1706,7 @@ function shouldRefreshLiveObsMap(envVer, now = Date.now()) {
   return !isMapLoadBusy(now) && envVer !== lastLiveEnvVer && lastLiveEnvVer >= 0 && mapLayers.live_obs;
 }
 function shouldRetryMapImg(now) {
+  if (isMapLoadStalled(now)) return true;
   return mapLoadFailed && !isMapLoadBusy(now) && (now - lastMapRefresh) > 3000;
 }
 async function syncMapFromPoll(envVer, now, expectedEp) {
@@ -1714,7 +1722,7 @@ async function syncMapFromPoll(envVer, now, expectedEp) {
     return true;
   }
   if (shouldRetryMapImg(now)) {
-    refreshMapImgAt(buildMapUrl('r=' + now), now);
+    dispatchMapRetry(now);
   }
   return false;
 }
@@ -1888,11 +1896,11 @@ function applyDirtyFloorTelemetry() {
   }
 }
 function clearRecoveredPollErr() {
-  const hadPollErr = !!pollLoadError;
+  const prevPollErr = pollLoadError;
   clearStartupErrIfReady();
   pollLoadError = '';
   syncApiBanner();
-  restoreFootAfterRecovery((t) => isRecoveredPollFootErr(t, hadPollErr));
+  restoreFootAfterRecovery((t) => isRecoveredPollFootErr(t, prevPollErr));
 }
 async function applySyncedState(ep, dEp = cleanDispatchEpoch) {
   if (ep !== pollEpoch) return;

@@ -103,8 +103,10 @@ class InterlockAndUndockSafetyTests(unittest.TestCase):
 
     def test_finish_motion_wait_checks_cancel_and_wheel_drop_at_deadline(self):
         drv = _make_base_driver()
+        drv.ext_pwr, drv.vext_v = 0, 0.0
         drv._check_motion_interrupt = lambda *_a: None
-        drv._check_abort_flags = lambda: MotionPrimitivesMixin._check_abort_flags(drv)
+        drv._motion_fault_active = lambda *_a: MotionPrimitivesMixin._motion_fault_active(drv, *_a)
+        drv._check_abort_flags = lambda *_a: MotionPrimitivesMixin._check_abort_flags(drv, *_a)
         drv.goal_cancel_ev.set()
         drv.move_done_ev.set()
         self.assertEqual(MotionPrimitivesMixin._finish_motion_wait(drv, drv.move_done_ev, False, False), "cancelled")

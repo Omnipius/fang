@@ -102,7 +102,27 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         self.assertIn("if (dist_mm <= 0.0f && is_docked_power())", proto)
         self.assertGreaterEqual(proto.count('if (is_docked_power()) { emit_frame("#E BLOCKED docked\\x1A"); return; }'), 3)
         self.assertIn("if (!dock_forward_undock && (ctrl_mode != MODE_IDLE || wheels_moving))", sensors)
+        self.assertIn('emit_frame("#E BLOCKED docked\\x1A");', sensors)
         self.assertIn("if (is_docked_power() && !dock_drive_allowed)", motion)
+
+    def test_motion_primitives_abort_on_dock_power_and_on_dock_ev_latches_ext_pwr(self):
+        from driver.frame_events import FrameEventsMixin
+        from driver.motion_primitives import MotionPrimitivesMixin
+        mp = MotionPrimitivesMixin.__new__(MotionPrimitivesMixin)
+        mp.engaged, mp.wheel_drops, mp.cliff_active = True, False, False
+        mp.ext_pwr, mp.vext_v, mp.sock = 1, 19.0, object()
+        mp.goal_cancel_ev, mp.stalled_ev, mp.snag_ev, mp.move_done_ev = (threading.Event() for _ in range(4))
+        mp.wall_sensor_mm = 20.0
+        self.assertEqual(mp._check_abort_flags(allow_dock_power=False), "fault")
+        self.assertIsNone(mp._check_abort_flags(allow_dock_power=True))
+        self.assertEqual(mp._ir_falloff_poll(125.0), "fault")
+        fe = FrameEventsMixin.__new__(FrameEventsMixin)
+        fe.ext_pwr, fe.vacuum_on, fe.brush_on, fe.side_brush_on = 0, True, True, True
+        fe.dock_ev, fe.dock_result, fe._notify_motion = threading.Event(), "", MagicMock()
+        fe._on_dock_ev("DOCKED")
+        self.assertEqual(fe.ext_pwr, 1)
+        self.assertFalse(fe.vacuum_on or fe.brush_on or fe.side_brush_on)
+        self.assertTrue(fe.dock_ev.is_set())
 
     def test_teardown_failed_mapping_preserves_rx_stop_ev_and_handles_blocked_event(self):
         from driver.frame_events import FrameEventsMixin

@@ -2651,6 +2651,7 @@ inline void maybe_stop_clean_motors_on_pwr() {
     path_len = 0;
     path_idx = 0;
     pending_stop_wheels = true;
+    emit_frame("#E BLOCKED docked\x1A");
   }
   clear_aux_wheel_cmds();
   rear_clear_until_ms = 0;

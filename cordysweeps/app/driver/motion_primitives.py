@@ -72,23 +72,28 @@ class MotionPrimitivesMixin:
             return "snag"
         return self._check_obstacle_interrupt(stop_on_obstacle, stop_on_bumper)
 
-    def _check_abort_flags(self):
-        if not self.engaged or dock_hazard_active(self) or getattr(self, "sock", object()) is None:
+    def _motion_fault_active(self, allow_dock_power: bool = False) -> bool:
+        from driver.dock_controller_helpers import _tier2_power_active
+        dock_blk = (not allow_dock_power) and _tier2_power_active(self)
+        return (not self.engaged) or dock_hazard_active(self) or dock_blk or getattr(self, "sock", object()) is None
+
+    def _check_abort_flags(self, allow_dock_power: bool = False):
+        if self._motion_fault_active(allow_dock_power):
             return "fault"
         if self.goal_cancel_ev.is_set():
             self._send_line("#STOP_WHEELS")
             return "cancelled"
         return None
 
-    def _poll_motion_abort(self, stop_on_obstacle: bool, stop_on_bumper: bool):
-        if (ab := self._check_abort_flags()) is not None:
+    def _poll_motion_abort(self, stop_on_obstacle: bool, stop_on_bumper: bool, allow_dock_power: bool = False):
+        if (ab := self._check_abort_flags(allow_dock_power)) is not None:
             return ab
         if self.uart_fault_ev.is_set():
             return self._wait_uart_during_motion()
         return self._check_motion_interrupt(stop_on_obstacle, stop_on_bumper)
 
-    def _finish_motion_wait(self, ev: threading.Event, stop_on_obstacle: bool, stop_on_bumper: bool) -> str:
-        if (ab := self._check_abort_flags()) is not None:
+    def _finish_motion_wait(self, ev: threading.Event, stop_on_obstacle: bool, stop_on_bumper: bool, allow_dock_power: bool = False) -> str:
+        if (ab := self._check_abort_flags(allow_dock_power)) is not None:
             return ab
         hit = self._check_motion_interrupt(stop_on_obstacle, stop_on_bumper)
         if hit is not None:
@@ -98,8 +103,8 @@ class MotionPrimitivesMixin:
         self._send_line("#STOP_WHEELS")
         return "timeout"
 
-    def _motion_wait_step(self, ev: threading.Event, deadline: float, stop_on_obstacle: bool, stop_on_bumper: bool):
-        res = self._poll_motion_abort(stop_on_obstacle, stop_on_bumper)
+    def _motion_wait_step(self, ev: threading.Event, deadline: float, stop_on_obstacle: bool, stop_on_bumper: bool, allow_dock_power: bool = False):
+        res = self._poll_motion_abort(stop_on_obstacle, stop_on_bumper, allow_dock_power)
         if res is not None:
             return res
         if ev.is_set():
@@ -110,11 +115,11 @@ class MotionPrimitivesMixin:
         self._wait_motion_cond(min(0.08, rem))
         return None
 
-    def _wait_motion_ev(self, ev: threading.Event, timeout_s: float, stop_on_obstacle: bool = False, stop_on_bumper: bool = False) -> str:
+    def _wait_motion_ev(self, ev: threading.Event, timeout_s: float, stop_on_obstacle: bool = False, stop_on_bumper: bool = False, allow_dock_power: bool = False) -> str:
         deadline, res = time.monotonic() + float(timeout_s), None
         while res is None and time.monotonic() < deadline:
-            res = self._motion_wait_step(ev, deadline, stop_on_obstacle, stop_on_bumper)
-        return self._finish_motion_wait(ev, stop_on_obstacle, stop_on_bumper) if res in (None, "expired") else res
+            res = self._motion_wait_step(ev, deadline, stop_on_obstacle, stop_on_bumper, allow_dock_power)
+        return self._finish_motion_wait(ev, stop_on_obstacle, stop_on_bumper, allow_dock_power) if res in (None, "expired") else res
 
     def _send_move_m(self, dist_m: float, speed_mps: float = 0.06, allow_rear_touch: bool = False):
         """Send #MOVE with firmware units (millimeters and mm/s)."""
@@ -164,7 +169,7 @@ class MotionPrimitivesMixin:
         return None
 
     def _ir_falloff_poll(self, max_ws_mm: float):
-        if not self.engaged or dock_hazard_active(self):
+        if self._motion_fault_active(allow_dock_power=False):
             return "fault"
         if self.goal_cancel_ev.is_set():
             self._send_line("#STOP_WHEELS")
@@ -203,7 +208,7 @@ class MotionPrimitivesMixin:
         self.bumper_ev.clear()
         self._send_move_m(d_m, spd, allow_rear_touch=allow_rear_touch)
         tout = max(3.5, abs(d_m) / spd + 2.5)
-        st_m = self._wait_motion_ev(self.move_done_ev, tout, stop_on_obstacle=bool(stop_on_obstacle))
+        st_m = self._wait_motion_ev(self.move_done_ev, tout, stop_on_obstacle=bool(stop_on_obstacle), allow_dock_power=(d_m > 0.0))
         return {"success": st_m not in ("cancelled", "fault", "snag"), "status": st_m}
 
     def execute_move_primitive(

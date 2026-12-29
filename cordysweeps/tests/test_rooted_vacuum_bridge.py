@@ -476,15 +476,15 @@ class RootedVacuumBridgeTests(unittest.TestCase):
         sess = BridgeProtocolSession(ad)
         self.assertEqual(sess.handle_line("#MOVE 340 120"), ["#ACK MOVE"])
         self.assertNotIn("#E DOCKED", sess.tick_motion(0.05))
-        self.assertEqual(sess.handle_line("#MOVE -100 60"), ["#E DOCKED"])
-        self.assertEqual(sess.handle_line("#ROTATE 1.0 0.5"), ["#E DOCKED"])
+        self.assertEqual(sess.handle_line("#MOVE -100 60"), ["#E BLOCKED docked"])
+        self.assertEqual(sess.handle_line("#ROTATE 1.0 0.5"), ["#E BLOCKED docked"])
         ad.ext_pwr = 0
         ad.vext_v = 0.0
         sess.handle_line("#PATH 0 0.0 0.5,0.0 1.0,0.0")
         self.assertTrue(sess._path_wps)
         ad.ext_pwr = 1
         ev = sess.tick_motion(0.05)
-        self.assertIn("#E DOCKED", ev)
+        self.assertIn("#E BLOCKED docked", ev)
         self.assertEqual((sess._motion, sess._path_wps, sess._wheels_active), (None, [], False))
         ad.sensors["cliff"] = True
         sess.tick_motion(0.05)
@@ -492,9 +492,9 @@ class RootedVacuumBridgeTests(unittest.TestCase):
         self.assertEqual(sess.handle_line("#PASSIVE ON"), ["#E CLIFF front 0", "#ACK PASSIVE_ON"])
         self.assertEqual(sess.handle_line("#PASSIVE ON"), ["#ACK PASSIVE_ON"])
         ad.sensors["cliff"] = False; sess.handle_line("#CLEAR_ERR")
-        ad.ext_pwr, ad.vext_v = 1, 19.0; self.assertEqual(sess.handle_line("#MOVE 5000 220"), ["#E DOCKED"])
+        ad.ext_pwr, ad.vext_v = 1, 19.0; self.assertEqual(sess.handle_line("#MOVE 5000 220"), ["#E BLOCKED docked"])
         ad.ext_pwr, ad.vext_v = 0, 0.0; self.assertEqual(sess.handle_line("#MOVE 1500 120"), ["#ACK MOVE"])
-        ad.ext_pwr, ad.vext_v = 1, 19.0; self.assertIn("#E DOCKED", sess.tick_motion(0.05)); self.assertIsNone(sess._motion)
+        ad.ext_pwr, ad.vext_v = 1, 19.0; self.assertIn("#E BLOCKED docked", sess.tick_motion(0.05)); self.assertIsNone(sess._motion)
         ad.sensors["wheel_drops"] = True; sess.tick_motion(0.05)
         ad.sensors["wheel_drops"] = False; sess.on_client_connected()
         self.assertEqual((sess.handle_line("#AUTO ON"), sess.handle_line("#PASSIVE ON")), (["#E WHEEL_DROP", "#ACK AUTO_ON"], ["#ACK PASSIVE_ON"]))

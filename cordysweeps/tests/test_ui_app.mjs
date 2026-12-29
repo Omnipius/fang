@@ -5537,7 +5537,7 @@ test('Failed map image load retries after throttle window and clears on recovery
   vm.runInContext(`metaLoaded = true;`, ctx.sandbox);
   ctx.sandbox.clearRecoveredPollErr();
   assert.equal(footVal, vm.runInContext('DEFAULT_FOOT_HINT', ctx.sandbox));
-  vm.runInContext(`pollLoadError = '';`, ctx.sandbox);
+  vm.runInContext(`pollLoadError = 'Status poll error: down';`, ctx.sandbox);
   footVal = 'Floor list refresh failed: 500';
   ctx.sandbox.clearRecoveredPollErr();
   assert.equal(footVal, 'Floor list refresh failed: 500');
@@ -5559,6 +5559,17 @@ test('Failed map image load retries after throttle window and clears on recovery
   assert.equal(vm.runInContext('lastLiveEnvVer', ctx.sandbox), 2);
   assert.equal(vm.runInContext(`isMapLoadBusy(${nowTs + 16000})`, ctx.sandbox), false);
   assert.equal(await ctx.sandbox.syncMapFromPoll(9, nowTs + 16000), true);
+  // Silently stalled map load in standby with unchanged live_env_version retries & surfaces MAP_LOAD_ERR_MSG
+  vm.runInContext(`st.stack_mode = 'standby'; mapLoadFailed = false; mapLoadInFlight = true; mapLoadStartedAt = ${nowTs}; lastLiveEnvVer = 9;`, ctx.sandbox);
+  assert.equal(vm.runInContext(`shouldRetryMapImg(${nowTs + 16000})`, ctx.sandbox), true);
+  const imgsBeforeStall = createdImgs.length;
+  await ctx.sandbox.syncMapFromPoll(9, nowTs + 16000);
+  assert.equal(createdImgs.length, imgsBeforeStall + 1);
+  assert.match(createdImgs.at(-1).src, new RegExp(`r=${nowTs + 16000}`));
+  assert.equal(vm.runInContext('mapLoadFailed', ctx.sandbox), true);
+  assert.equal(footVal, vm.runInContext('MAP_LOAD_ERR_MSG', ctx.sandbox));
+  createdImgs.at(-1).onload();
+  assert.equal(vm.runInContext('mapLoadFailed', ctx.sandbox), false);
   // setMode('nav') writes #foot exactly once with unified hint
   footWrites = 0; footVal = 'Initial';
   ctx.sandbox.setMode('nav');
