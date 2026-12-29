@@ -294,6 +294,20 @@ def send_auto_teardown(ctrl) -> None:
     ctrl._handshake_cmd("TestMode Off", wait_s=1.5)
 
 
+def _teardown_failed_engage_cmds(drv) -> None:
+    if not getattr(drv, "sock", None):
+        return
+    try:
+        send_auto_teardown(drv)
+    except Exception:
+        pass
+
+
+def teardown_failed_engage(drv) -> None:
+    _teardown_failed_engage_cmds(drv)
+    drv._handle_disconnect()
+
+
 def send_mapping_teardown(ctrl) -> None:
     if not ctrl.sock:
         return

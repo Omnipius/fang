@@ -99,3 +99,39 @@ class HardwareSafetyGuardsTests(unittest.TestCase):
         _restore_mgr_floor(mgr, snap)
         self.assertEqual(mgr._dock_snap_ext_pwr, 1)
         self.assertIsNone(mgr._state_cache_val)
+
+    def test_tier2_handshake_fails_closed_when_sensors_unreadable(self):
+        from driver.esp_transport import EspTransportMixin
+        for chg_ok, dig_ok in ((False, True), (True, False), (False, False)):
+            drv = SimpleNamespace(
+                uart_fault_ev=MagicMock(is_set=lambda: False), uart_dead_ev=MagicMock(is_set=lambda: False),
+                goal_cancel_ev=MagicMock(is_set=lambda: False),
+                wheel_drops=False, cliff_active=False, busy_maneuver=None,
+                _handshake_cmd=MagicMock(return_value="#PONG"),
+                _send_geom_config=lambda: None,
+                _verify_tier2_charger=lambda c=chg_ok: c,
+                _verify_tier2_digital=lambda d=dig_ok: d,
+            )
+            drv._assert_tier2_auto_on = lambda target=drv: EspTransportMixin._assert_tier2_auto_on(target)
+            with self.assertRaises(RuntimeError):
+                EspTransportMixin._run_tier2_handshake(drv)
+            sent_cmds = [c.args[0] for c in drv._handshake_cmd.call_args_list]
+            self.assertNotIn("#AUTO ON", sent_cmds)
+
+    def test_srv_engage_runs_auto_teardown_on_post_handshake_failure(self):
+        from driver.driver_services import DriverServicesMixin
+        import threading
+        cmds = []
+        ds = DriverServicesMixin.__new__(DriverServicesMixin)
+        ds.ctrl_lock = threading.Lock()
+        ds.engaged = ds.auto_mode = ds._engage_handshake_active = False
+        ds.sock = object()
+        ds.last_known_amcl = None
+        ds._start_engage_handshake = MagicMock(side_effect=RuntimeError("Engage blocked by safety hazard"))
+        ds._send_line = lambda line: cmds.append(line)
+        ds._handshake_cmd = lambda cmd, **_kw: cmds.append(cmd)
+        ds._handle_disconnect = lambda: cmds.append("DISCONNECT")
+        res = SimpleNamespace(success=True, message="")
+        ds.srv_engage(None, res)
+        self.assertFalse(res.success)
+        self.assertEqual(cmds, ["#STOP", "#AUTO OFF", "SetLDSRotation Off", "TestMode Off", "DISCONNECT"])

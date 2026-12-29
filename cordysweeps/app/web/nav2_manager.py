@@ -492,7 +492,7 @@ class Nav2Manager(MappingManagerMixin):
         try:
             return self._refresh_state_from_driver(now)
         except Exception:
-            return current_state_snapshot(self)
+            return {**current_state_snapshot(self), "stale": True}
 
     def sync_keepout_mask(self) -> dict:
         from web.nav2_manager_helpers import sync_keepout_mask_locked

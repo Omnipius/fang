@@ -5412,7 +5412,7 @@ function onTuningModalClose() {
   restoreMenuModalFocus();
 }
 function onRobotModalClose() {
-  if (document.getElementById('robot_modal')?.open) return;
+  if (isModalIdOpen('robot_modal')) return;
   robotModalEpoch++;
   restoreMenuModalFocus();
 }
@@ -5447,6 +5447,7 @@ function bindControlInputs() {
   document.getElementById('cal_shape_select')?.addEventListener('change', (ev) => syncCalibShapeVisibility(ev.target.value));
   document.getElementById('quiet_test_cb')?.addEventListener('change', syncQuietOptSummary);
   document.getElementById('sec_diag')?.addEventListener('toggle', realignOpenMenus);
+  document.getElementById('sec_cal_adv')?.addEventListener('toggle', syncCppTabindex);
   bindCalibDirtyInputs();
   syncQuietOptSummary();
   document.getElementById('robot_dlg_form')?.addEventListener('submit', (ev) => void saveRobotModal(ev));

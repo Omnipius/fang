@@ -316,7 +316,7 @@ class DriverServicesMixin:
                 )
             except Exception as exc:
                 self.last_error = str(exc)
-                self._handle_disconnect()
+                from driver.mapping_lifecycle_helpers import teardown_failed_engage; teardown_failed_engage(self)
                 res.success, res.message = False, f"Engage failed: {exc}"
             finally:
                 self._engage_handshake_active = False

@@ -469,8 +469,11 @@ class MissionStripesMixin:
         finalize_remap_save_impl(self.mgr, rs, docked_ok, dock_msg, self._finalize_remap_docked)
 
     def _finish_dock_outcome(self, rs: dict, dr: dict):
+        from web.mission_stripes_helpers import dock_cancelled_without_hazard, record_dock_cancelled
         if dr.get("success"):
             return record_dock_success(self.mgr, rs, self._finalize_remap_save)
+        if dock_cancelled_without_hazard(self):
+            return record_dock_cancelled(self.mgr, rs)
         return record_dock_failure(self.mgr, rs, dr, self._finalize_remap_save)
 
     def _ensure_dock_engaged(self, rs: dict) -> bool:

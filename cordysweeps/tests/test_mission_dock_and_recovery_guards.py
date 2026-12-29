@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Unit tests for final dock cancellation, floor error resets, recovery guards, and stale state snapshots."""
+
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import MagicMock
+
+from web.mission_phases import MissionPhasesMixin
+from web.mission_phases_helpers import (
+    _corner_pause_only_blocked, abort_or_pause_recovery_fail, edge_retry_status_needed,
+    entry_fault_terminal_status, finish_edge_goal_status_impl,
+)
+from web.mission_stripes import MissionStripesMixin
+from web.mission_stripes_helpers import (
+    _ensure_furn_engaged, ensure_dock_engaged_impl, ensure_stripe_engaged_impl,
+    handle_stripe_fault_impl, handle_stripe_rotate_fault_impl,
+)
+from web.routes_floors import (
+    _reset_floor_overlays, _restore_mgr_floor, _snapshot_mgr_floor,
+)
+
+
+def _abort_stub(rs: dict):
+    def _abort(_rs, st, msg, capture_snap=False):
+        rs["final_state"], rs["final_msg"] = st, msg
+        if capture_snap:
+            rs["fault_snapshot"] = {"snap": True}
+        return False
+    return _abort
+
+
+def _make_recovery_runner(latest_status=None, live_raw=None, paused=False, cancelled=False, resume_ok=True):
+    pause_ev, cancel_ev = threading.Event(), threading.Event()
+    if paused:
+        pause_ev.set()
+    if cancelled:
+        cancel_ev.set()
+    st_dict = latest_status if latest_status is not None else {"engaged": True}
+    raw = live_raw if live_raw is not None else {"status": {"engaged": True}}
+    mgr = SimpleNamespace(
+        latest_status=st_dict,
+        capture_snapshot=lambda: {"cap": 1},
+        get_live_state=lambda **_kw: raw,
+        disengage=MagicMock(),
+        is_running=lambda: True,
+        call_driver=MagicMock(return_value={"success": True}),
+        checkpoint_mapping=MagicMock(),
+        get_logger=lambda: MagicMock(),
+    )
+    rs = {"vacuum": True, "brush": True, "final_state": "done", "final_msg": "Done"}
+    r = SimpleNamespace(
+        mgr=mgr, pause_ev=pause_ev, cancel_ev=cancel_ev,
+        _abort=_abort_stub(rs),
+        _recover_disconnect=lambda *_a, **_kw: False,
+        _ensure_engaged=lambda **_kw: False,
+        resume_from_pause=lambda *_a, **_kw: resume_ok,
+    )
+    return r, rs
+
+
+class MissionDockAndRecoveryGuardsTests(unittest.TestCase):
+    def test_cancel_during_final_dock_does_not_latch_dock_failed_or_auto_save(self):
+        r, rs = _make_recovery_runner(latest_status={"engaged": False}, live_raw={"status": {"engaged": False}}, cancelled=True)
+        rs.update({"remap_mode": True, "remap_auto_save": True, "entered_any_zone": True})
+        r.mgr.save_mapping = MagicMock()
+        r._finalize_remap_save = MagicMock()
+        self.assertFalse(ensure_dock_engaged_impl(r, rs, r._finalize_remap_save))
+        self.assertEqual(rs["final_state"], "cancelled")
+        self.assertTrue(rs.get("preserve_remap_stack"))
+        r.mgr.save_mapping.assert_not_called()
+        r.mgr.checkpoint_mapping.assert_called_once()
+        r._finalize_remap_save.assert_not_called()
+
+        r2, rs2 = _make_recovery_runner(cancelled=True)
+        r2.mgr.latest_status = {"engaged": False}
+        ms = MissionStripesMixin.__new__(MissionStripesMixin)
+        ms.mgr, ms.cancel_ev = r2.mgr, r2.cancel_ev
+        ms._finalize_remap_save = MagicMock()
+        ms._finish_dock_outcome(rs2, {"success": False, "message": "cancelled"})
+        self.assertEqual(rs2["final_state"], "cancelled")
+        r2.mgr.disengage.assert_called_once()
+
+    def test_cancel_with_active_hazard_during_final_dock_records_error(self):
+        r, rs = _make_recovery_runner(latest_status={"engaged": False, "cliff_active": True}, cancelled=True)
+        rs["remap_mode"] = False
+        ms = MissionStripesMixin.__new__(MissionStripesMixin)
+        ms.mgr, ms.cancel_ev = r.mgr, r.cancel_ev
+        ms._finalize_remap_save = MagicMock()
+        ms._finish_dock_outcome(rs, {"success": False, "message": "cliff"})
+        self.assertEqual(rs["final_state"], "error")
+        self.assertIn("dock failed", rs["final_msg"].lower())
+
+    def test_floor_switch_resets_and_restores_error_and_mission_state(self):
+        mgr = SimpleNamespace(
+            preview_gen=1, last_preview={}, error_state={"code": "CLIFF"}, last_amcl=[0.0, 0.0, 0.0],
+            has_known_pose=True, _last_pose_save_ts=2.0, _last_saved_pose=[0.0, 0.0, 0.0],
+            _dock_snap_ext_pwr=1, _state_cache_val={"a": 1}, _state_cache_ts=4.0,
+            latest_status={}, zones_mgr=None, zones_version=0, keepout_sync_ok=True,
+            keepout_sync_msg="", _keepout_sync_local_err=False,
+            stack_mode="error", nav_state="error", last_motion_summary={"stops": 3},
+            is_running=lambda: False,
+        )
+        mission = SimpleNamespace(
+            active_tracker=object(), completed_zones={"z1"}, active_zones=["z1"],
+            active_zone_id="z1", active_phase="edge", wp_index=2, wp_total=5,
+            state="fault", message="Cliff tripped",
+        )
+        snap = _snapshot_mgr_floor(mgr, mission)
+        _reset_floor_overlays(mgr, mission=mission, bump_zones=False)
+        self.assertEqual((mgr.stack_mode, mgr.nav_state, mgr.last_motion_summary), ("standby", "standby", None))
+        self.assertEqual((mission.state, mission.message), ("idle", "Idle"))
+        _restore_mgr_floor(mgr, snap, mission=mission)
+        self.assertEqual((mgr.stack_mode, mgr.nav_state, mgr.last_motion_summary), ("error", "error", {"stops": 3}))
+        self.assertEqual((mission.state, mission.message), ("fault", "Cliff tripped"))
+        _restore_mgr_floor(mgr, snap[:14], mission=None)
+        self.assertIsNone(mgr._dock_snap_ext_pwr)
+
+    def test_recovery_handlers_honor_cancel_pause_and_hazard_priority(self):
+        r_p, rs_p = _make_recovery_runner(paused=True)
+        self.assertEqual(abort_or_pause_recovery_fail(r_p, rs_p, "edge", "cancel", "fault"), "paused")
+        self.assertTrue(handle_stripe_rotate_fault_impl(r_p, rs_p, {"rec_tries": 0, "idx": 0}, "Den"))
+        self.assertTrue(handle_stripe_fault_impl(r_p, rs_p, {"rec_tries": 0, "idx": 0}, "Den"))
+        self.assertTrue(ensure_stripe_engaged_impl(r_p, rs_p, {"engaged": False}, 0, "Den"))
+        self.assertTrue(_ensure_furn_engaged(r_p, rs_p, {"engaged": False}, False, "Den")[2])
+
+        r_c, rs_c = _make_recovery_runner(cancelled=True)
+        self.assertEqual(abort_or_pause_recovery_fail(r_c, rs_c, "edge", "cancel", "fault"), "cancelled")
+        self.assertEqual(entry_fault_terminal_status(r_c, "fault"), "cancelled")
+        r_p2, _rs_p2 = _make_recovery_runner(paused=True)
+        self.assertEqual(entry_fault_terminal_status(r_p2, "fault"), "paused")
+
+        r_h, rs_h = _make_recovery_runner(latest_status={"engaged": False, "cliff_active": True}, paused=True)
+        self.assertEqual(abort_or_pause_recovery_fail(r_h, rs_h, "edge", "cancel", "fault"), "fault")
+        self.assertEqual(entry_fault_terminal_status(r_h, "fault"), "fault")
+
+    def test_phase_engage_and_edge_fault_helpers_respect_cancel_and_pause(self):
+        r_p, rs_p = _make_recovery_runner(paused=True)
+        mp = MissionPhasesMixin.__new__(MissionPhasesMixin)
+        mp.mgr, mp.pause_ev, mp.cancel_ev = r_p.mgr, r_p.pause_ev, r_p.cancel_ev
+        mp._abort, mp._ensure_engaged, mp._recover_disconnect = r_p._abort, r_p._ensure_engaged, r_p._recover_disconnect
+        mp.resume_from_pause = r_p.resume_from_pause
+        self.assertTrue(mp._ensure_pre_zone_engaged(rs_p, {"engaged": False}, "Hall"))
+        self.assertTrue(mp._retry_edge_fault(rs_p, 0, "Hall edge", "edging Hall"))
+
+        r_c, rs_c = _make_recovery_runner(cancelled=True)
+        mp.mgr, mp.pause_ev, mp.cancel_ev, mp._abort = r_c.mgr, r_c.pause_ev, r_c.cancel_ev, r_c._abort
+        self.assertFalse(mp._ensure_pre_zone_engaged(rs_c, {"engaged": False}, "Hall"))
+        self.assertEqual(rs_c["final_state"], "cancelled")
+        self.assertFalse(mp._retry_edge_fault(rs_c, 0, "Hall edge", "edging Hall"))
+        self.assertEqual(rs_c["final_state"], "cancelled")
+
+    def test_edge_retry_and_finish_do_not_swallow_terminal_statuses(self):
+        self.assertFalse(edge_retry_status_needed("fault", (0.0, 0.0)))
+        self.assertFalse(edge_retry_status_needed("cancelled", (0.0, 0.0)))
+        r, rs = _make_recovery_runner()
+        r._retry_edge_goal_live_map = MagicMock(return_value=("done:4", True))
+        self.assertEqual(finish_edge_goal_status_impl(r, rs, {"x": 1.0, "y": 0.0}, "fault", 30.0, "Den edge", (0.0, 0.0), False), ("fault", False))
+        self.assertEqual(rs["final_state"], "fault")
+        r._retry_edge_goal_live_map.assert_not_called()
+
+        mp = MissionPhasesMixin.__new__(MissionPhasesMixin)
+        mp.mgr, mp._abort = r.mgr, _abort_stub(rs)
+        mp._edge_wp_retry_covered = MagicMock(return_value=True)
+        self.assertEqual(mp._retry_edge_goal_live_map(rs, {"x": 1.0, "y": 0.0}, "cancelled", 30.0, "Den edge"), ("cancelled", False))
+        self.assertEqual(rs["final_state"], "cancelled")
+        mp._edge_wp_retry_covered.assert_not_called()
+
+    def test_stale_or_missing_engaged_live_state_blocks_pause_only_check(self):
+        from web.nav2_manager import Nav2Manager
+        mgr = Nav2Manager.__new__(Nav2Manager)
+        mgr._state_lock = threading.Lock()
+        mgr.latest_status, mgr.latest_scan, mgr.nav_state = {"engaged": True}, [], "navigating"
+        mgr.keepout_sync_ok, mgr.keepout_sync_msg = True, ""
+        mgr._state_cache_val, mgr._state_cache_ts = None, 0.0
+        mgr.is_running = lambda: True
+        mgr._refresh_state_from_driver = MagicMock(side_effect=OSError("timeout"))
+        snap = mgr.get_live_state(force=True)
+        self.assertTrue(snap.get("stale"))
+
+        r_stale, _ = _make_recovery_runner(live_raw={"status": {"engaged": True}, "stale": True}, paused=True)
+        self.assertFalse(_corner_pause_only_blocked(r_stale))
+        r_miss, _ = _make_recovery_runner(live_raw={"status": {}}, paused=True)
+        self.assertFalse(_corner_pause_only_blocked(r_miss))
+        r_ok, _ = _make_recovery_runner(live_raw={"status": {"engaged": True}}, paused=True)
+        self.assertTrue(_corner_pause_only_blocked(r_ok))

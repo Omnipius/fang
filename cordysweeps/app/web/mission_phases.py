@@ -14,11 +14,11 @@ from web.mission_phase_helpers import (
     tail_repeats_recent_corner as _tail_repeats_recent_corner,
 )
 from web.mission_phases_helpers import (
-    adjust_reverse_wp, build_edge_replan_ctx, build_edge_retry_ctx, cancel_or_ok, count_step_once,
+    abort_or_pause_recovery_fail, adjust_reverse_wp, build_edge_replan_ctx, build_edge_retry_ctx, cancel_or_ok, count_step_once,
     corner_action_req, corner_abort_msg, drive_edge_indices,
     edge_fault_reason, edge_replan_base_ok, edge_retry_abort_msg, edge_retry_status_needed, edge_timeout_s,
-    end_segment_record, ensure_edge_engaged_impl, enter_first_candidate, entry_abort_msg, fallback_anchor,
-    handle_quick_loop_result, is_edge_drive_skip, maybe_set_replan_sig, non_fault_outcome,
+    end_segment_record, ensure_edge_engaged_impl, enter_first_candidate, entry_abort_msg, entry_fault_terminal_status, fallback_anchor,
+    finish_edge_goal_status_impl, handle_quick_loop_result, is_edge_drive_skip, maybe_set_replan_sig, non_fault_outcome,
     plain_edge_indices, pre_zone_hazard_reason, pre_zone_replan_apply, prepare_edge_step_impl, prev_wp_allows_replan,
     quick_edge_precheck_impl, quick_wp_live_status, record_local_edge_patch, recover_corner_action_impl, restore_clean_profile, resume_fault_msg, reverse_payload, ring_entry_terminal,
     run_corner_action_impl, run_quick_edge_loop_body, run_quick_loops_iter, scaled_wp_clr, set_wp_index_msg, spliced_tail_ok,
@@ -148,8 +148,7 @@ class MissionPhasesMixin:
         if cur.get("engaged"): return True
         pre_snap = self.mgr.capture_snapshot()
         if self._ensure_engaged(max_tries=2): return True
-        rs["fault_snapshot"] = pre_snap
-        return self._abort(rs, "fault", f"Stopped before {zname} (fault)")
+        return abort_or_pause_recovery_fail(self, rs, "transit", f"Cancelled before {zname}", f"Stopped before {zname} ({edge_fault_reason(self.mgr)})", pre_snap=pre_snap) == "paused"
 
     def _pre_zone_prepare(self, rs: dict, zp: dict, z_idx: int) -> tuple:
         zname = zp["zone_name"]
@@ -188,7 +187,7 @@ class MissionPhasesMixin:
             st = self._enter_cand_once(rs, wp0, zname, label, on_poll=on_poll)
             keep = st == "fault" and self._retry_entry_fault(rs, attempt, max_tries, zname, label)
             attempt += 1
-        return st
+        return entry_fault_terminal_status(self, st)
 
     @staticmethod
     def _is_plain_edge_drive(w: dict) -> bool:
@@ -226,13 +225,18 @@ class MissionPhasesMixin:
     def _edge_wp_retry_covered(self, live_st: dict, target_wp: dict, rs: dict, mid_goal: bool) -> bool:
         return wp_already_passed_or_covered(live_st.get("amcl") or live_st.get("odom"), target_wp, None, rs.get("tracker"), is_corner=(not mid_goal))
 
-    def _retry_edge_goal_live_map(self, rs: dict, target_wp: dict, st: str, timeout_s: float, label: str, mid_goal: bool = False):
+    def _retry_edge_goal_live_map_checked(self, rs: dict, target_wp: dict, st: str, timeout_s: float, label: str, mid_goal: bool):
         live_st = self.mgr.get_live_state()["status"] or {}
         if self._edge_wp_retry_covered(live_st, target_wp, rs, mid_goal):
             self.mgr.get_logger().info(f"[EDGE_ALREADY_COVERED] Skipping retry for {label} ({target_wp['x']:.2f},{target_wp['y']:.2f}) (already close/covered)")
             return "done:4", True
         if not self._should_retry_edge_waypoint_via_live_map(target_wp, st, str(live_st.get("last_error") or "")): return st, True
         return self._exec_edge_goal_retry_nav(rs, target_wp, timeout_s, label, mid_goal)
+
+    def _retry_edge_goal_live_map(self, rs: dict, target_wp: dict, st: str, timeout_s: float, label: str, mid_goal: bool = False):
+        if ring_entry_terminal(st):
+            return st, self._abort(rs, st, edge_retry_abort_msg(label, st, self.mgr), capture_snap=(st == "fault"))
+        return self._retry_edge_goal_live_map_checked(rs, target_wp, st, timeout_s, label, mid_goal)
 
     def _exec_edge_goal_retry_nav(self, rs: dict, target_wp: dict, timeout_s: float, label: str, mid_goal: bool):
         self.mgr.get_logger().info(f"[EDGE_REPLAN_ORIGINAL] Replanning route back to original {label} waypoint ({target_wp['x']:.2f},{target_wp['y']:.2f}) via live map")
@@ -244,12 +248,10 @@ class MissionPhasesMixin:
     def _retry_edge_fault(self, rs: dict, e_try: int, label: str, context: str) -> bool:
         if e_try == 0 and self._recover_disconnect(context, rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="edge"):
             return True
-        return self._abort(rs, "fault", f"Stopped during {label} ({edge_fault_reason(self.mgr)})", capture_snap=True)
+        return abort_or_pause_recovery_fail(self, rs, "edge", f"Cancelled {context}", f"Stopped during {label} ({edge_fault_reason(self.mgr)})") == "paused"
 
     def _finish_edge_goal_status(self, rs: dict, target_wp: dict, st: str, timeout_s: float, label: str, line_s, mid_goal: bool):
-        if st == "paused":
-            return ("paused", True) if self.resume_from_pause(rs, profile="edge") else ("cancelled", self._abort(rs, "cancelled", f"Cancelled during {label}"))
-        return self._retry_edge_goal_live_map(rs, target_wp, st, timeout_s, label, mid_goal=mid_goal) if edge_retry_status_needed(st, line_s) else (st, True)
+        return finish_edge_goal_status_impl(self, rs, target_wp, st, timeout_s, label, line_s, mid_goal)
 
     def _send_edge_goal_once(self, rs: dict, target_wp: dict, line_s, via_pts, timeout_s: float, mid_goal: bool, chain_wps) -> str:
         self.mgr.send_nav_goal(target_wp["x"], target_wp["y"], target_wp["yaw"], has_yaw=False, line_start=line_s, via_points=via_pts, mid_goal=mid_goal)

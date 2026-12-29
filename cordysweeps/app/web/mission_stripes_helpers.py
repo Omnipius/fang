@@ -165,16 +165,39 @@ def finalize_remap_save_impl(mgr, rs: dict, docked_ok: bool, dock_msg: str, dock
     rs["final_msg"] = f"Remap finished (not saved) and dock failed: {dock_msg}"
 
 
+def _record_dock_reengage_failed(mgr, rs: dict, remap_save_fn) -> None:
+    rs["fault_snapshot"], rs["final_state"] = mgr.capture_snapshot(), "error"
+    if rs.get("remap_mode"):
+        remap_save_fn(rs, docked_ok=False, dock_msg="unable to re-engage robot")
+    else:
+        rs["final_msg"] = "Clean finished but dock failed: unable to re-engage robot"
+
+
+def dock_cancelled_without_hazard(runner) -> bool:
+    from web.config import status_hazard_active
+    ce = getattr(runner, "cancel_ev", None)
+    return bool(ce is not None and ce.is_set() and not status_hazard_active(runner.mgr.latest_status))
+
+
+def record_dock_cancelled(mgr, rs: dict) -> None:
+    rs["final_state"], rs["final_msg"] = "cancelled", "Cancelled during return to dock"
+    if rs.get("remap_mode"):
+        _checkpoint_remap_safe(mgr)
+        rs["preserve_remap_stack"] = True
+        _disengage_remap_safe(mgr)
+        return
+    mgr.disengage()
+
+
 def ensure_dock_engaged_impl(runner, rs: dict, remap_save_fn) -> bool:
     if not runner.mgr.get_live_state(force=True)["status"].get("engaged"):
         runner._ensure_engaged(max_tries=2)
     if runner.mgr.latest_status.get("engaged"):
         return True
-    rs["fault_snapshot"], rs["final_state"] = runner.mgr.capture_snapshot(), "error"
-    if rs.get("remap_mode"):
-        remap_save_fn(rs, docked_ok=False, dock_msg="unable to re-engage robot")
-    else:
-        rs["final_msg"] = "Clean finished but dock failed: unable to re-engage robot"
+    if dock_cancelled_without_hazard(runner):
+        record_dock_cancelled(runner.mgr, rs)
+        return False
+    _record_dock_reengage_failed(runner.mgr, rs, remap_save_fn)
     return False
 
 
@@ -295,14 +318,14 @@ def check_stripe_pre_hazard(runner, rs: dict, cur: dict, zname: str) -> bool:
 
 
 def handle_stripe_rotate_fault_impl(runner, rs: dict, ctx: dict, zname: str) -> bool:
+    from web.mission_phases_helpers import abort_or_pause_recovery_fail
     if (haz := _stripe_hazard_reason(runner.mgr.latest_status)):
         return runner._abort(rs, "fault", f"Stopped during {zname} ({haz})", capture_snap=True)
     pre_snap = runner.mgr.capture_snapshot()
     if ctx["rec_tries"] < 2 and runner._recover_disconnect(f"aligning {zname} stripe {ctx['idx'] + 1}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="clean"):
         ctx["rec_tries"] += 1
         return True
-    rs["fault_snapshot"] = pre_snap
-    return runner._abort(rs, "fault", _stripe_post_recover_abort_msg(runner.mgr, zname))
+    return abort_or_pause_recovery_fail(runner, rs, "clean", f"Stopped during {zname} (cancelled)", _stripe_post_recover_abort_msg(runner.mgr, zname), pre_snap=pre_snap) == "paused"
 
 
 def _stripe_hazard_reason(status: dict) -> str:
@@ -312,14 +335,14 @@ def _stripe_hazard_reason(status: dict) -> str:
 
 
 def handle_stripe_fault_impl(runner, rs: dict, ctx: dict, zname: str) -> bool:
+    from web.mission_phases_helpers import abort_or_pause_recovery_fail
     if (haz := _stripe_hazard_reason(runner.mgr.latest_status)):
         return runner._abort(rs, "fault", f"Stopped during {zname} ({haz})", capture_snap=True)
     pre_snap = runner.mgr.capture_snapshot()
     if ctx["rec_tries"] < 2 and runner._recover_disconnect(f"cleaning {zname} stripe {ctx['idx'] + 1}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="clean"):
         ctx["rec_tries"] += 1
         return True
-    rs["fault_snapshot"] = pre_snap
-    return runner._abort(rs, "fault", _stripe_post_recover_abort_msg(runner.mgr, zname))
+    return abort_or_pause_recovery_fail(runner, rs, "clean", f"Stopped during {zname} (cancelled)", _stripe_post_recover_abort_msg(runner.mgr, zname), pre_snap=pre_snap) == "paused"
 
 
 def _furn_corner_fault_msg(mgr, zname: str, act: str) -> str:
@@ -363,12 +386,14 @@ def _furn_hazard_abort(runner, rs: dict, cur: dict, zname: str) -> bool:
 
 
 def _ensure_furn_engaged(runner, rs: dict, cur: dict, did_rc: bool, zname: str) -> tuple:
+    from web.mission_phases_helpers import abort_or_pause_recovery_fail
     if not _furn_hazard_abort(runner, rs, cur, zname):
         return None, False, False
     if cur.get("engaged"):
         return cur, did_rc, True
     if not runner._recover_disconnect(f"edging {zname} furniture", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="edge"):
-        return None, False, runner._abort(rs, "fault", _furn_offline_msg(runner.mgr, zname), capture_snap=True)
+        if abort_or_pause_recovery_fail(runner, rs, "edge", f"Cancelled edging {zname} furniture", _furn_offline_msg(runner.mgr, zname)) != "paused":
+            return None, False, False
     return runner.mgr.get_live_state(force=True)["status"], did_rc, True
 
 
@@ -381,14 +406,14 @@ def prepare_furn_step_impl(runner, rs: dict, wp: dict, zname: str) -> tuple:
 
 
 def ensure_stripe_engaged_impl(runner, rs: dict, cur: dict, idx: int, zname: str) -> bool:
-    from web.mission_phases_helpers import edge_fault_reason, pre_zone_hazard_reason
+    from web.mission_phases_helpers import abort_or_pause_recovery_fail, edge_fault_reason, pre_zone_hazard_reason
     if (haz := pre_zone_hazard_reason(cur)):
         return runner._abort(rs, "fault", f"Stopped during {zname} ({haz})", capture_snap=True)
     if cur.get("engaged"):
         return True
     if runner._recover_disconnect(f"cleaning {zname} stripe {idx + 1}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="clean"):
         return True
-    return runner._abort(rs, "fault", f"Stopped during {zname} ({edge_fault_reason(runner.mgr)})", capture_snap=True)
+    return abort_or_pause_recovery_fail(runner, rs, "clean", f"Stopped during {zname} (cancelled)", f"Stopped during {zname} ({edge_fault_reason(runner.mgr)})") == "paused"
 
 
 def _wrap_angle(a: float) -> float:

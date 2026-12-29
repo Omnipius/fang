@@ -212,6 +212,7 @@ dialog.modal-dlg[data-fallback-open="1"]{position:fixed;inset:0;margin:auto;heig
 #robot_modal[data-fallback-open="1"]{z-index:1110}
 #tuning_modal[data-fallback-open="1"]{z-index:1120}
 #ui_dialog[data-fallback-open="1"]{z-index:1130}
+dialog.modal-dlg[data-fallback-open="1"][inert]{filter:brightness(0.55)}
 body.fallback-modal-open::before{content:'';position:fixed;inset:0;background:rgba(0,0,0,0.6);z-index:1090}
 .modal-dlg::backdrop{background:rgba(0,0,0,0.6)}
 .small-dlg{width:min(380px,92vw)}

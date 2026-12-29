@@ -5427,6 +5427,19 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.match(stylesCss, /dialog\.modal-dlg\[data-fallback-open="1"\]\{position:fixed;inset:0;margin:auto/);
   assert.doesNotMatch(stylesCss, /dialog\.modal-dlg\[data-fallback-open="1"\][^}]*transform:/);
   assert.match(stylesCss, /body\.fallback-modal-open::before/);
+  assert.match(stylesCss, /dialog\.modal-dlg\[data-fallback-open="1"\]\[inert\]\{filter:brightness\(0\.55\)\}/);
+  // #sec_cal_adv toggle listener syncs C++ snippet tabindex; onRobotModalClose respects fallback-open state
+  const indexHtml = fs.readFileSync(path.join(path.dirname(appJsPath), 'index.html'), 'utf8');
+  assert.match(indexHtml, /<details id="sec_cal_adv" class="adv-box">/);
+  const rm = apCtx.getEl('robot_modal');
+  const rmAttrs = new Map([['data-fallback-open', '1']]);
+  rm.open = false; rm.getAttribute = (k) => rmAttrs.get(k);
+  const epBefore = vm.runInContext('robotModalEpoch', apCtx.sandbox);
+  apCtx.sandbox.onRobotModalClose();
+  assert.equal(vm.runInContext('robotModalEpoch', apCtx.sandbox), epBefore);
+  rmAttrs.delete('data-fallback-open');
+  apCtx.sandbox.onRobotModalClose();
+  assert.equal(vm.runInContext('robotModalEpoch', apCtx.sandbox), epBefore + 1);
   // renderCalibData keeps preserved status when auto_cal_active === true and preserveStatus: true
   apCtx.getEl('calib_status').innerText = 'Saved message';
   apCtx.sandbox.renderCalibData({ active: false, auto_cal_active: true, auto_cal: { message: 'Running' }, draft: {}, saved: {}, preview: {} }, { preserveStatus: true });

@@ -436,6 +436,7 @@ class EspTransportMixin:
         self._tier2_sensors_verified = bool(chg_ok and dig_ok); self._assert_tier2_auto_on()
     def _assert_tier2_auto_on(self):
         from driver.dock_controller_helpers import raise_if_uart_aborted; raise_if_uart_aborted(self)
+        if not getattr(self, "_tier2_sensors_verified", True): raise RuntimeError("Tier-2 handshake blocked: sensors unreadable")
         if "AUTO_ON" not in (ack := self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")): raise RuntimeError(f"Failed to re-enter #AUTO ON: {ack!r}")
     def _reconnect_bridge_tier2(self, saved_vac: bool, saved_brush: bool, saved_profile: str, saved_amcl: list, saved_side_brush: bool = False):
         self.auto_mode = False; self.rx_stop_ev.set(); self._close_sock_quiet()

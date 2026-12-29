@@ -27,12 +27,30 @@ def _reset_mission_overlays(mission) -> None:
     mission.active_phase = ""
     mission.wp_index = 0
     mission.wp_total = 0
+    if getattr(mission, "state", None) in ("fault", "error"):
+        mission.state = "idle"
+        mission.message = "Idle"
+
+
+def _mgr_is_running(mgr) -> bool:
+    return bool(callable(getattr(mgr, "is_running", None)) and mgr.is_running())
+
+
+def _reset_mgr_error_state(mgr) -> None:
+    mgr.error_state = None
+    mgr.last_motion_summary = None
+    if _mgr_is_running(mgr):
+        return
+    if getattr(mgr, "stack_mode", None) == "error":
+        mgr.stack_mode = "standby"
+    if getattr(mgr, "nav_state", None) == "error":
+        mgr.nav_state = "standby"
 
 
 def _reset_floor_overlays(mgr, mission=None, pose_path: str = None, bump_zones: bool = True) -> None:
     mgr.preview_gen = int(getattr(mgr, "preview_gen", 0)) + 1
     mgr.last_preview = {"waypoints": [], "segments": [], "stats": {}}
-    mgr.error_state = None
+    _reset_mgr_error_state(mgr)
     pose, known = load_persisted_pose(pose_path) if pose_path else ([0.0, 0.0, 0.0], False)
     mgr.last_amcl, mgr.has_known_pose = pose, known
     mgr._last_pose_save_ts, mgr._last_saved_pose = 0.0, None
@@ -272,13 +290,18 @@ def _snapshot_mission(mission):
         getattr(mission, "active_phase", ""),
         getattr(mission, "wp_index", 0),
         getattr(mission, "wp_total", 0),
+        getattr(mission, "state", "idle"),
+        getattr(mission, "message", "Idle"),
     )
 
 
 def _restore_mission(mission, msnap) -> None:
-    if mission is not None and msnap is not None:
-        (mission.active_tracker, mission.completed_zones, mission.active_zones,
-         mission.active_zone_id, mission.active_phase, mission.wp_index, mission.wp_total) = msnap
+    if mission is None or msnap is None:
+        return
+    (mission.active_tracker, mission.completed_zones, mission.active_zones,
+     mission.active_zone_id, mission.active_phase, mission.wp_index, mission.wp_total) = msnap[:7]
+    if len(msnap) > 8:
+        mission.state, mission.message = msnap[7], msnap[8]
 
 
 def _refresh_mqtt_quiet(mgr) -> None:
@@ -305,7 +328,18 @@ def _snapshot_mgr_floor(mgr, mission=None) -> tuple:
         getattr(mgr, "error_state", None), getattr(mgr, "keepout_sync_ok", True),
         getattr(mgr, "keepout_sync_msg", ""), getattr(mgr, "_keepout_sync_local_err", False), amcl, _snapshot_mission(mission),
         getattr(mgr, "_dock_snap_ext_pwr", None),
+        getattr(mgr, "stack_mode", None), getattr(mgr, "nav_state", None), getattr(mgr, "last_motion_summary", None),
     )
+
+
+def _restore_mgr_error_fields(mgr, snap: tuple) -> None:
+    if len(snap) <= 17:
+        return
+    if snap[15] is not None:
+        mgr.stack_mode = snap[15]
+    if snap[16] is not None:
+        mgr.nav_state = snap[16]
+    mgr.last_motion_summary = snap[17]
 
 
 def _restore_mgr_floor(mgr, snap: tuple, mission=None) -> None:
@@ -315,6 +349,7 @@ def _restore_mgr_floor(mgr, snap: tuple, mission=None) -> None:
      mgr.last_preview, mgr._last_pose_save_ts, mgr._last_saved_pose,
      prev_zv, mgr.error_state, ks_ok, ks_msg, ks_local_err, amcl, msnap) = snap[:14]
     mgr._dock_snap_ext_pwr = snap[14] if len(snap) > 14 else None
+    _restore_mgr_error_fields(mgr, snap)
     mgr._state_cache_val, mgr._state_cache_ts = None, 0.0
     set_keepout_sync_state(mgr, ks_ok, ks_msg, bool(ks_local_err))
     set_zones_mgr_and_bump(mgr, prev_zm, floor_val=prev_zv)
