@@ -4753,6 +4753,9 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   const explDiff = ivCtx.sandbox.diffRobotPayload({ model: 'neato_d3_d7', robot_backend: 'esp32_bridge' }, { model: 'neato_d8_d10', robot_backend: 'esp32_bridge' });
   assert.equal(explDiff.robot_backend, 'esp32_bridge');
   assert.equal(ivCtx.sandbox.effectiveNextBackend({ model: 'neato_d3_d7', robot_backend: 'esp32_bridge' }, { model: 'neato_d8_d10' }), 'ros2_cmd_vel');
+  assert.equal(ivCtx.sandbox.defaultRobotBackend('cordysweeps_bridge', 'generic_round'), 'esp32_bridge');
+  assert.equal(ivCtx.sandbox.defaultRobotBackend('rooted_bridge', 'generic_round'), 'esp32_bridge');
+  assert.equal(ivCtx.sandbox.defaultRobotBackend('tcp_bridge', 'generic_round'), 'esp32_bridge');
   // tuningFetchSeq drops stale open GET that resolves after newer resync GET
   const seqResolvers = [];
   const sqCtx = loadAppSandbox((url) => {

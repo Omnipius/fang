@@ -20,6 +20,15 @@ class _StubGoalStatus:
     STATUS_ABORTED = 6
 
 
+class _StubDataMsg:
+    def __init__(self, data=None):
+        self.data = data
+
+
+class _StubTrigger:
+    Request = object
+
+
 _ROS_MODULES = (
     "rclpy",
     "rclpy.action",
@@ -61,9 +70,10 @@ _ATTR_BINDINGS = (
     ("nav_msgs.msg", ("OccupancyGrid", "Odometry"), object),
     ("nav2_msgs.action", ("ComputePathToPose", "NavigateToPose"), object),
     ("nav2_msgs.srv", ("ClearEntireCostmap", "LoadMap"), object),
-    ("sensor_msgs.msg", ("LaserScan", "PointCloud2", "PointField"), object),
+    ("sensor_msgs.msg", ("LaserScan", "PointCloud2", "PointField", "Imu"), object),
     ("std_msgs.msg", ("String",), object),
-    ("std_srvs.srv", ("Trigger",), object),
+    ("std_msgs.msg", ("Bool", "Float32", "Int32"), _StubDataMsg),
+    ("std_srvs.srv", ("Trigger",), _StubTrigger),
     ("tf2_ros", ("Buffer", "TransformBroadcaster", "TransformListener"), object),
 )
 

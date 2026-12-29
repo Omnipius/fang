@@ -29,13 +29,20 @@ class DriverServicesMixin:
     def _brush_cmd_rpm(self) -> int:
         return int(self._preset_pair()[1])
 
+    def _apply_live_tool(self, attr: str, cmd: str, be_fn, val: int):
+        if not getattr(self, attr, False): return
+        if be_fn is not None: be_fn(True, val)
+        else: self._send_line(cmd)
+
     def _apply_live_preset(self, vac_pct: int, brush_rpm: int):
-        if not (getattr(self, "engaged", False) and getattr(self, "auto_mode", False)):
+        if not (getattr(self, "engaged", False) and getattr(self, "auto_mode", False)): return
+        be = getattr(self, "backend", None)
+        if getattr(be, "uses_nav2_controller", False):
+            self._apply_live_tool("vacuum_on", "", be.set_vacuum, vac_pct)
+            self._apply_live_tool("brush_on", "", be.set_brush, brush_rpm)
             return
-        if getattr(self, "vacuum_on", False):
-            self._send_line(f"#VAC {vac_pct}")
-        if getattr(self, "brush_on", False):
-            self._send_line(f"#BRUSH {brush_rpm}")
+        self._apply_live_tool("vacuum_on", f"#VAC {vac_pct}", None, vac_pct)
+        self._apply_live_tool("brush_on", f"#BRUSH {brush_rpm}", None, brush_rpm)
 
     def set_suction_preset(self, preset: str) -> dict:
         key = str(preset or "normal").strip().lower()
@@ -474,20 +481,19 @@ class DriverServicesMixin:
         self.get_logger().info(f"Post-undock wall check: {wcheck}")
         return True, f"Undocked to odom=({self.odom_x:.2f}, {self.odom_y:.2f}), ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V"
 
-    def srv_undock(self, req, res):
-        from driver.dock_controller_helpers import undock_abort_reason
-        if (reason := undock_abort_reason(self)):
-            res.success, res.message = False, reason; return res
+    def _run_undock_guarded(self, res):
         if hasattr(self, "cancel_active_goal"): self.cancel_active_goal()
         with self.ctrl_lock:
-            if (reason := undock_abort_reason(self)):
+            if (reason := __import__("driver.dock_controller_helpers", fromlist=["undock_abort_reason"]).undock_abort_reason(self)):
                 res.success, res.message = False, reason; return res
             self.busy_maneuver = "undock"
-            try:
-                res.success, res.message = self._run_undock_move()
-            except Exception as exc:
-                self.last_error = str(exc)
-                res.success, res.message = False, f"Undock error: {exc}"
-            finally:
-                self.busy_maneuver = None
+            try: res.success, res.message = self._run_undock_move()
+            except Exception as exc: self.last_error = str(exc); res.success, res.message = False, f"Undock error: {exc}"
+            finally: self.busy_maneuver = None
         return res
+
+    def srv_undock(self, req, res):
+        from driver.dock_controller_helpers import maybe_ros2_undock, undock_abort_reason
+        if maybe_ros2_undock(self, res): return res
+        if (reason := undock_abort_reason(self)): res.success, res.message = False, reason; return res
+        return self._run_undock_guarded(res)

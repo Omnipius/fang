@@ -240,6 +240,8 @@ class CordySweepsDriver(
             self.sub_ext_odom = self.create_subscription(Odometry, os.environ.get("NEATO_ROS2_ODOM_TOPIC", "/odom_raw"), self.backend.ingest_external_odom, 10, callback_group=self.cb_group)
             self.sub_ext_scan = self.create_subscription(LaserScan, os.environ.get("NEATO_ROS2_SCAN_TOPIC", "/scan_raw"), self.backend.ingest_external_scan, self._ext_scan_qos(), callback_group=self.cb_group)
             self._init_ros2_battery_sub()
+            from driver.robot_backend_ros2 import init_ros2_aux_interfaces
+            init_ros2_aux_interfaces(self, self.backend)
             self._init_follow_path_client()
             return
         self.pub_cmd_vel = None

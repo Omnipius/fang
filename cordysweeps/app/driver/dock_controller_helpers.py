@@ -159,8 +159,27 @@ def _undock_ready_err(owner) -> str:
     return "" if (owner.engaged and owner.auto_mode and owner.sock) else "Engage robot first"
 
 
+def maybe_ros2_undock(owner, res) -> bool:
+    from driver.robot_backend_ros2 import ros2_undock_service_configured
+    be = getattr(owner, "backend", None)
+    if not (be and getattr(be, "uses_nav2_controller", False) and ros2_undock_service_configured()):
+        return False
+    res.success, res.message = be.call_undock()
+    return True
+
+
+def maybe_ros2_dock(owner, res) -> bool:
+    from driver.robot_backend_ros2 import ros2_dock_service_configured
+    be = getattr(owner, "backend", None)
+    if not (be and getattr(be, "uses_nav2_controller", False) and ros2_dock_service_configured()):
+        return False
+    res.success, res.message = be.call_dock()
+    return True
+
+
 def undock_abort_reason(owner) -> str:
-    if getattr(getattr(owner, "backend", None), "uses_nav2_controller", False):
+    from driver.robot_backend_ros2 import ros2_undock_service_configured
+    if getattr(getattr(owner, "backend", None), "uses_nav2_controller", False) and not ros2_undock_service_configured():
         return "Undock not supported on ros2_cmd_vel backend"
     return "Wheel extended (pickup/drop) active" if getattr(owner, "wheel_drops", False) else _undock_ready_err(owner)
 
@@ -172,7 +191,8 @@ def _dock_unengaged_msg(owner) -> str:
 
 
 def dock_abort_if_unengaged(owner, res) -> bool:
-    if getattr(getattr(owner, "backend", None), "uses_nav2_controller", False):
+    from driver.robot_backend_ros2 import ros2_dock_service_configured
+    if getattr(getattr(owner, "backend", None), "uses_nav2_controller", False) and not ros2_dock_service_configured():
         res.success, res.message = False, "Dock not supported on ros2_cmd_vel backend"
         return True
     if (msg := _dock_unengaged_msg(owner)):

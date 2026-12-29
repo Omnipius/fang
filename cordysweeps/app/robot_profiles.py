@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Omnipius
 """Multi-robot profiles, vacuum model calibration presets, and per-robot tunable parameters."""
 
+from contextlib import contextmanager
 import copy
 from datetime import datetime, timezone
 import json
@@ -90,6 +91,13 @@ def _utc_now() -> str:
 
 def _robots_path(data_dir: str = None) -> str:
     return os.path.join(data_dir or get_data_dir(), "robots.json")
+
+
+@contextmanager
+def _robots_guard(data_dir: str = None):
+    from web.file_lock import interprocess_file_lock
+    with _ROBOTS_LOCK, interprocess_file_lock(_robots_path(data_dir) + ".lock"):
+        yield
 
 
 def _slugify(name: str) -> str:
@@ -227,11 +235,11 @@ def model_tuning_defaults(model: str = "neato_d3_d7") -> dict:
 
 def list_robots(data_dir: str = None) -> dict:
     """Return active robot id, all robot profiles, model presets, and tuning schema."""
-    with _ROBOTS_LOCK:
+    with _robots_guard(data_dir):
         _, data = _load_or_seed_locked(data_dir)
         return {"active_robot": _active_robot_entry(data)["id"], "robots": [_normalized_robot_snap(r) for r in data["robots"]], "models": model_preset_list(), "tuning_schema": copy.deepcopy(list(TUNING_SCHEMA))}
 def get_active_robot(data_dir: str = None, environ=None) -> dict:
-    with _ROBOTS_LOCK: return _normalized_robot_snap(_active_robot_entry(_load_or_seed_locked(data_dir)[1]), environ=environ)
+    with _robots_guard(data_dir): return _normalized_robot_snap(_active_robot_entry(_load_or_seed_locked(data_dir)[1]), environ=environ)
 def active_robot_env(data_dir: str = None) -> dict:
     """Return env var overrides for the active robot profile (empty if no robots.json)."""
     return build_robot_env(get_active_robot(data_dir)) if has_robots_file(data_dir) else {}
@@ -276,7 +284,7 @@ def create_robot(payload: dict, data_dir: str = None) -> dict:
     port = _validate_port(payload.get("port", 9100))
     sw = str(payload.get("bridge_switch_entity") or "").strip()[:120]
     default_floor = _opt_default_floor(payload, data_dir)
-    with _ROBOTS_LOCK:
+    with _robots_guard(data_dir):
         p, data = _load_or_seed_locked(data_dir)
         taken = {r.get("id") for r in data["robots"] if isinstance(r, dict)}
         entry = {
@@ -327,7 +335,7 @@ def validate_robot_update(robot_id: str, payload: dict, data_dir: str = None) ->
 
 
 def update_robot(robot_id: str, payload: dict, data_dir: str = None) -> dict:
-    with _ROBOTS_LOCK:
+    with _robots_guard(data_dir):
         p, data = _load_or_seed_locked(data_dir)
         r = _find_robot(data, robot_id)
         if r is None:
@@ -347,7 +355,7 @@ def _check_deletable(data: dict, robot_id: str) -> None:
 
 
 def delete_robot(robot_id: str, data_dir: str = None) -> dict:
-    with _ROBOTS_LOCK:
+    with _robots_guard(data_dir):
         p, data = _load_or_seed_locked(data_dir)
         _check_deletable(data, robot_id)
         before = len(data["robots"])
@@ -358,7 +366,7 @@ def delete_robot(robot_id: str, data_dir: str = None) -> dict:
 
 
 def activate_robot(robot_id: str, data_dir: str = None, persist_kin: bool = True) -> dict:
-    with _ROBOTS_LOCK:
+    with _robots_guard(data_dir):
         p, data = _load_or_seed_locked(data_dir)
         r = _find_robot(data, robot_id)
         if r is None: raise KeyError(f"Robot '{robot_id}' not found")
@@ -371,7 +379,7 @@ def activate_robot(robot_id: str, data_dir: str = None, persist_kin: bool = True
 
 
 def update_robot_tuning(robot_id: str, updates: dict, data_dir: str = None) -> dict:
-    with _ROBOTS_LOCK:
+    with _robots_guard(data_dir):
         p, data = _load_or_seed_locked(data_dir)
         r = _find_robot(data, robot_id)
         if r is None:
@@ -385,7 +393,7 @@ def update_robot_tuning(robot_id: str, updates: dict, data_dir: str = None) -> d
 
 
 def reset_robot_tuning(robot_id: str, key: str = None, data_dir: str = None) -> dict:
-    with _ROBOTS_LOCK:
+    with _robots_guard(data_dir):
         p, data = _load_or_seed_locked(data_dir)
         r = _find_robot(data, robot_id)
         if r is None:
@@ -405,7 +413,7 @@ def reset_robot_tuning(robot_id: str, key: str = None, data_dir: str = None) -> 
 
 
 def sync_active_robot_kinematics(saved_kin: dict, model: str = None, data_dir: str = None) -> dict:
-    with _ROBOTS_LOCK:
+    with _robots_guard(data_dir):
         p, data = _load_or_seed_locked(data_dir)
         r = _active_robot_entry(data)
         r["kinematics"] = copy.deepcopy(saved_kin)
@@ -429,16 +437,16 @@ def _save_and_sync_locked(p: str, data: dict, kin: dict, model: str = None, tuni
 
 
 def robot_exists(robot_id: str, data_dir: str = None) -> bool:
-    with _ROBOTS_LOCK: return _find_robot(_load_or_seed_locked(data_dir)[1], robot_id) is not None
+    with _robots_guard(data_dir): return _find_robot(_load_or_seed_locked(data_dir)[1], robot_id) is not None
 def is_active_robot_id(robot_id: str, data_dir: str = None) -> bool:
-    with _ROBOTS_LOCK: return _active_robot_entry(_load_or_seed_locked(data_dir)[1]).get("id") == robot_id
+    with _robots_guard(data_dir): return _active_robot_entry(_load_or_seed_locked(data_dir)[1]).get("id") == robot_id
 
 
 def apply_manual_kinematics(updates: dict, data_dir: str = None) -> dict:
     """Validate, persist, and sync manual calibration values to kinematics.json & active robot."""
     if not isinstance(updates, dict):
         raise ValueError("Calibration values object required")
-    with _ROBOTS_LOCK:
+    with _robots_guard(data_dir):
         p, data = _load_or_seed_locked(data_dir)
         norm = normalize_kin_updates(load_kin_for_dir(load_kinematics, data_dir), updates)
         norm["calibrated_at"] = _utc_now()
@@ -449,7 +457,7 @@ def apply_preset_kinematics(model: str, data_dir: str = None) -> tuple[str, dict
     """Load a supported vacuum model preset (kinematics + tuning) into kinematics.json and active robot."""
     mid = _require_model_id(model)
     preset = get_model_preset(mid)
-    with _ROBOTS_LOCK:
+    with _robots_guard(data_dir):
         p, data = _load_or_seed_locked(data_dir)
         kin = dict(preset["kinematics"])
         kin["calibrated_at"] = _utc_now()
@@ -459,7 +467,7 @@ def apply_preset_kinematics(model: str, data_dir: str = None) -> tuple[str, dict
 
 def reset_active_robot_kinematics_to_model(data_dir: str = None) -> tuple[str, dict]:
     """Reset kinematics.json and active robot profile to the active robot's model preset."""
-    with _ROBOTS_LOCK:
+    with _robots_guard(data_dir):
         p, data = _load_or_seed_locked(data_dir)
         mid = _normalize_model_id(_active_robot_entry(data).get("model", "neato_d3_d7"))
         kin = dict(get_model_preset(mid)["kinematics"])
@@ -482,7 +490,7 @@ def _load_robots_readonly(path: str):
 def clear_deleted_floor_refs(deleted_fid: str, fallback_fid: str, data_dir: str = None) -> int:
     """Re-point any robot profiles whose default_floor references a deleted floor."""
     if not has_robots_file(data_dir): return 0
-    with _ROBOTS_LOCK:
+    with _robots_guard(data_dir):
         p = _robots_path(data_dir); data = _load_robots_readonly(p)
         if data is None:
             import logging; logging.getLogger("robot_profiles").warning("Skipping deleted-floor ref cleanup: %s is corrupt or unreadable", p); return 0

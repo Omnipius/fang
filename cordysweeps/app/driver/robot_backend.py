@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Omnipius
-"""Pluggable robot hardware backends: ESP32 TCP:9100 bridge vs generic ROS 2 /cmd_vel."""
+"""Pluggable common robot hardware backend across TCP:9100 bridges and ROS 2 transports."""
 
 import math
 import os
@@ -9,6 +9,17 @@ import time
 from geometry_msgs.msg import Twist
 
 from driver.geom_utils import quat_to_yaw
+from driver.robot_backend_ros2 import (
+    _resample_scan_ray,  # noqa: F401
+    _safe_float as _safe_scan_float,
+    _scan_ray_index,  # noqa: F401
+    call_ros2_trigger_service,
+    publish_ros2_bool,
+    publish_ros2_float,
+    publish_ros2_motors_off,
+    resample_laser_scan as _resample_laser_scan,
+    ros2_aux_capabilities,
+)
 from launch_geom import publish_laser_tf_enabled
 
 
@@ -63,10 +74,17 @@ class RobotBackend:
         return dict(_DEFAULT_ESP_CAPS)
 
 
-class Esp32BridgeBackend(RobotBackend):
-    """Default backend wrapping the standalone ESP32 TCP:9100 serial-bridge protocol."""
+class CommonRobotBackend(RobotBackend):
+    """Unified multi-family robot backend base shared across TCP:9100 bridge and ROS 2 transports."""
+
+    transport = "bridge"
+
+
+class Esp32BridgeBackend(CommonRobotBackend):
+    """Default TCP:9100 bridge transport (ESP32 and standalone rooted Linux vacuum bridges)."""
 
     name = "esp32_bridge"
+    transport = "bridge"
     uses_nav2_controller = False
 
     def is_connected(self) -> bool:
@@ -137,64 +155,16 @@ class Esp32BridgeBackend(RobotBackend):
         return dict(getattr(self.driver, "bridge_caps", None) or _DEFAULT_ESP_CAPS)
 
 
-def _wrapped_angle_diff(angle_min: float, angle_inc: float, deg: int) -> float:
-    ang = math.radians(deg)
-    return ((ang - angle_min) if angle_inc > 0 else (angle_min - ang)) % (2.0 * math.pi)
+def _ros2_motor_default(driver, attr: str, fallback: int) -> int:
+    fn = getattr(driver, attr, None)
+    return int(fn()) if callable(fn) else int(fallback)
 
 
-def _scan_ray_index(n_rays: int, angle_min: float, angle_inc: float, deg: int) -> int:
-    step = abs(angle_inc)
-    diff = _wrapped_angle_diff(angle_min, angle_inc, deg)
-    idx = int(round(diff / step))
-    if idx == n_rays and abs(2.0 * math.pi - diff) <= 0.51 * step:
-        return 0
-    return idx if (0 <= idx < n_rays and abs(diff - idx * step) <= step) else -1
-
-
-def _resample_scan_ray(ranges_in: list, angle_min: float, angle_inc: float, deg: int, r_min: float, r_max: float) -> float:
-    idx = _scan_ray_index(len(ranges_in), angle_min, angle_inc, deg)
-    if idx < 0:
-        return float("inf")
-    val = _safe_scan_float(ranges_in[idx])
-    return val if (math.isfinite(val) and r_min <= val <= r_max) else float("inf")
-
-
-def _resample_valid_count(out: list) -> int:
-    return sum(map(math.isfinite, out))
-
-
-def _safe_scan_float(val) -> float:
-    if val is None or isinstance(val, bool):
-        return float("nan")
-    try:
-        return float(val)
-    except (TypeError, ValueError, OverflowError):
-        return float("nan")
-
-
-def _scan_msg_params(msg) -> tuple:
-    raw = getattr(msg, "ranges", None)
-    inc = getattr(msg, "angle_increment", 0.0)
-    amin = getattr(msg, "angle_min", 0.0)
-    return ([] if raw is None else list(raw)), _safe_scan_float(inc), _safe_scan_float(amin)
-
-
-def _scan_inc_invalid(raw: list, inc: float, amin: float) -> bool:
-    return not raw or not math.isfinite(inc) or not math.isfinite(amin) or abs(inc) < 1e-9
-
-
-def _resample_laser_scan(msg, r_min: float, r_max: float) -> tuple[list, int]:
-    raw, inc, amin = _scan_msg_params(msg)
-    if _scan_inc_invalid(raw, inc, amin):
-        return [float("inf")] * 360, 0
-    out = [_resample_scan_ray(raw, amin, inc, deg, r_min, r_max) for deg in range(360)]
-    return out, _resample_valid_count(out)
-
-
-class StandardRos2Backend(RobotBackend):
-    """Generic ROS 2 backend publishing /cmd_vel and consuming external /odom and /scan."""
+class StandardRos2Backend(CommonRobotBackend):
+    """Generic ROS 2 transport publishing /cmd_vel and optional motor/sensor/dock interfaces."""
 
     name = "ros2_cmd_vel"
+    transport = "ros2_cmd_vel"
     uses_nav2_controller = True
 
     def is_connected(self) -> bool:
@@ -230,6 +200,7 @@ class StandardRos2Backend(RobotBackend):
         d = self.driver
         self._cancel_driver_goal(d)
         self._publish_twist(0.0, 0.0)
+        publish_ros2_motors_off(d)
         d.engaged = d.auto_mode = d.vacuum_on = d.brush_on = d.side_brush_on = False
         return True, "Disengaged ROS 2 backend"
 
@@ -237,6 +208,7 @@ class StandardRos2Backend(RobotBackend):
         d = self.driver
         self._cancel_driver_goal(d)
         self._publish_twist(0.0, 0.0)
+        publish_ros2_motors_off(d)
         d.vacuum_on = d.brush_on = d.side_brush_on = False
         return True, "Stopped ROS 2 /cmd_vel robot"
 
@@ -262,19 +234,39 @@ class StandardRos2Backend(RobotBackend):
         setattr(self.driver, attr, bool(on))
         return True, (f"{label} ON" if on else f"{label} OFF")
 
+    def _ros2_motor_val(self, on: bool, raw: int, attr: str, fallback: int) -> float:
+        if not on:
+            return 0.0
+        return float(raw if int(raw) > 0 else _ros2_motor_default(self.driver, attr, fallback))
+
     def set_vacuum(self, on: bool, pct: int = 0) -> tuple[bool, str]:
-        return self._set_flag_tool("vacuum_on", on, "Vacuum")
+        ok, msg = self._set_flag_tool("vacuum_on", on, "Vacuum")
+        if ok:
+            publish_ros2_float(self.driver, "pub_ros2_vacuum", self._ros2_motor_val(on, pct, "_vac_cmd_pct", 65))
+        return ok, msg
 
     def set_brush(self, on: bool, rpm: int = 0) -> tuple[bool, str]:
-        return self._set_flag_tool("brush_on", on, "Brush")
+        ok, msg = self._set_flag_tool("brush_on", on, "Brush")
+        if ok:
+            publish_ros2_float(self.driver, "pub_ros2_brush", self._ros2_motor_val(on, rpm, "_brush_cmd_rpm", 1200))
+        return ok, msg
 
     def set_side_brush(self, on: bool) -> tuple[bool, str]:
         if on and not getattr(self.driver, "side_brush_enabled", False):
             return True, "Side brush disabled in config"
-        return self._set_flag_tool("side_brush_on", on, "Side brush")
+        ok, msg = self._set_flag_tool("side_brush_on", on, "Side brush")
+        if ok:
+            publish_ros2_bool(self.driver, "pub_ros2_side_brush", bool(on))
+        return ok, msg
+
+    def call_dock(self) -> tuple[bool, str]:
+        return call_ros2_trigger_service(getattr(self.driver, "cli_ros2_dock", None), "Dock")
+
+    def call_undock(self) -> tuple[bool, str]:
+        return call_ros2_trigger_service(getattr(self.driver, "cli_ros2_undock", None), "Undock")
 
     def capabilities(self) -> dict:
-        return {**_ROS2_CAPS, "side_brush": bool(getattr(self.driver, "side_brush_enabled", False))}
+        return {**_ROS2_CAPS, **ros2_aux_capabilities(self.driver)}
 
     @staticmethod
     def _valid_quat(ori) -> bool:
@@ -428,8 +420,8 @@ class StandardRos2Backend(RobotBackend):
 FangEsp32Backend = Esp32BridgeBackend
 
 
-def create_robot_backend(driver, backend_name: str = None) -> RobotBackend:
-    """Instantiate Esp32BridgeBackend (or legacy fang_esp32 alias) or StandardRos2Backend."""
+def create_robot_backend(driver, backend_name: str = None) -> CommonRobotBackend:
+    """Instantiate CommonRobotBackend configured for TCP:9100 bridge or ROS 2 transport."""
     raw = os.environ.get("NEATO_ROBOT_BACKEND", "esp32_bridge") if backend_name is None else backend_name
     norm = str(raw).strip().lower()
     return StandardRos2Backend(driver) if norm == "ros2_cmd_vel" else Esp32BridgeBackend(driver)

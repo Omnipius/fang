@@ -24,7 +24,7 @@ let calibManualDirty = false, calibModelDirty = false, tuningModelDefaults = {},
 let tuningModalEpoch = 0, tuningBusy = false, robotModalEpoch = 0, defaultFloorReqSeq = 0;
 let autoCalActive = false, robotsLoadSeq = 0, tuningRobotId = '', tuningBusyEpoch = 0, tuningOpsInFlight = 0, tuningWriteSeq = 0, tuningCommitEpoch = 0, tuningGlobalResetEpoch = 0, tuningFetchSeq = 0, lastTuningCommit = null, tuningLoaded = false, robotActionsBusy = false, calibBlockedHintShown = false, deleteOpInFlight = false, robotModalWasD8 = false;
 const tuningResetEpoch = {};
-const ROBOT_BACKEND_OPTS = [{ id: 'esp32_bridge', label: 'ESP32 Bridge (TCP:9100)' }, { id: 'ros2_cmd_vel', label: 'ROS 2 /cmd_vel' }];
+const ROBOT_BACKEND_OPTS = [{ id: 'esp32_bridge', label: 'CordySweeps Bridge (TCP:9100 — ESP32 / Rooted Vacuum)' }, { id: 'ros2_cmd_vel', label: 'ROS 2 Common Transport (/cmd_vel + topics)' }];
 let robotsLoaded = false, defaultFloorInFlight = false, calibPreserveStatus = false, robotsLoadErr = '', robotsRetryAfter = 0, robotsLoadPromise = null, activeRobotsLoadSeq = 0, robotsCommittedSeq = 0, lastTuningOpenFailEp = -1, calibReturnFocusEl = null;
 let calibManualEditSeq = 0, calibModelEditSeq = 0, apiRetryInFlight = false;
 const MANUAL_KIN_LABELS = {
@@ -4181,7 +4181,7 @@ function fillRobotInputVals(active) {
 }
 function defaultRobotBackend(raw, model = '') {
   const low = String(raw || '').trim().toLowerCase();
-  if (low === 'fang_esp32' || low === 'esp32_bridge') return 'esp32_bridge';
+  if (low === 'fang_esp32' || low === 'esp32_bridge' || low === 'cordysweeps_bridge' || low === 'tcp_bridge' || low === 'rooted_bridge') return 'esp32_bridge';
   if (low === 'ros2_cmd_vel') return 'ros2_cmd_vel';
   return String(model || '').trim().toLowerCase() === 'neato_d8_d10' ? 'ros2_cmd_vel' : 'esp32_bridge';
 }

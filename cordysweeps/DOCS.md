@@ -83,7 +83,7 @@ Ensure Nav2/cleaning is idle, open the Ingress UI, and run **Calibrate** (4-step
 | `lds_max_range_m` | `5.05` | Maximum valid LIDAR range (m) |
 | `terrain_tilt_thresh_deg` | `3.5` | Minimum sustained tilt (deg) before terrain hazard recovery triggers |
 | `cliff_sensor_mm` | `80.0` | Drop-sensor threshold (mm) triggering brake/retract and cliff exclusion |
-| `robot_backend` | `esp32_bridge` | Default transport backend: `esp32_bridge` (standalone TCP:9100 bridge), `ros2_cmd_vel` (generic ROS 2 `/cmd_vel`), or legacy `fang_esp32` alias. Each robot profile may also set its own `robot_backend` (auto-selected as `ros2_cmd_vel` for `neato_d8_d10`). |
+| `robot_backend` | `esp32_bridge` | Common backend transport: `esp32_bridge` (CordySweeps TCP:9100 Bridge Protocol v3 for ESP32 or rooted Linux vacuums; aliases `cordysweeps_bridge`, `tcp_bridge`, `rooted_bridge`, `fang_esp32`) or `ros2_cmd_vel` (ROS 2 `/cmd_vel` + optional motor/sensor/dock interfaces). Auto-selected as `ros2_cmd_vel` for `neato_d8_d10`. |
 | `chassis_shape` | `d_shape` | Footprint shape: `d_shape`, `round`, or `rect` |
 | `chassis_radius_m` | `0.168` | Outer chassis radius (m) when `chassis_shape` is `round` |
 | `brush_offset_x_m` | `0.105` | Forward offset (m) of main brush bar from `base_link` (`0.0` for center brush) |
@@ -96,7 +96,8 @@ Ensure Nav2/cleaning is idle, open the Ingress UI, and run **Calibrate** (4-step
 - **Multi-floor:** Manage floors directly in the Web UI (**Robot -> Floor -> + Add / Rename / Delete**) or via the Home Assistant MQTT `Floor` `select` entity. Each floor isolates its own map, zones, dividers, and dock calibration under `/data/floors/<floor_id>/`.
 - **Standalone / Non-HAOS Docker:** Set `MQTT_HOST`, `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD`, and optional `MQTT_TLS=true` / `MQTT_CA_CERTS`. When `SUPERVISOR_TOKEN` is unset, recharge polling queries `GetCharger` directly over TCP; set `NEATO_ESPHOME_HTTP_SWITCH=1` to enable legacy ESPHome port-80 HTTP switch toggling.
 - **Standby TCP Telemetry & Multi-Robot Env Overrides:** Set `NEATO_STANDBY_TCP_POLL=1` to opt into standby TCP `GetCharger` polling on standalone Docker (`0` to disable; auto-enabled on HAOS when `bridge_switch_entity` is empty). Global `NEATO_HA_*_ENTITY` overrides apply only to the `default` profile; non-default robot profiles should configure `bridge_switch_entity` per profile.
-- **Generic ROS 2 (`ros2_cmd_vel`):** Optional env vars `NEATO_ROS2_CMD_VEL_TOPIC`, `NEATO_ROS2_ODOM_TOPIC`, `NEATO_ROS2_SCAN_TOPIC`, `NEATO_ROS2_BATTERY_TOPIC`, `NEATO_PUBLISH_ODOM_TF=false`, `NEATO_PUBLISH_LASER_TF=false`, and `NEATO_EXPLORE_MAX_S`.
+- **Rooted Linux Vacuums (zero-Valetudo TCP:9100 Bridge):** Run [`firmware/rooted_vacuum_bridge/cordysweeps_linux_bridge.py`](../firmware/rooted_vacuum_bridge/README.md) on rooted Linux vacuums (Roborock, Dreame, Xiaomi, Ecovacs, custom SBCs) using `--adapter sysfs --hw-cmd <shim>` (or `--adapter sim` for dry-runs), then select **CordySweeps Bridge (TCP:9100 — ESP32 / Rooted Vacuum)** in the Web UI with `bridge_switch_entity: ""`.
+- **Generic ROS 2 (`ros2_cmd_vel`):** Optional env vars `NEATO_ROS2_CMD_VEL_TOPIC`, `NEATO_ROS2_ODOM_TOPIC`, `NEATO_ROS2_SCAN_TOPIC`, `NEATO_ROS2_BATTERY_TOPIC`, `NEATO_ROS2_VACUUM_TOPIC`, `NEATO_ROS2_BRUSH_TOPIC`, `NEATO_ROS2_SIDE_BRUSH_TOPIC`, `NEATO_ROS2_BUMPER_TOPIC`, `NEATO_ROS2_CLIFF_TOPIC`, `NEATO_ROS2_WHEEL_DROP_TOPIC`, `NEATO_ROS2_IMU_TOPIC`, `NEATO_ROS2_BRUSH_RPM_TOPIC`, `NEATO_ROS2_DOCK_SERVICE`, `NEATO_ROS2_UNDOCK_SERVICE`, `NEATO_PUBLISH_ODOM_TF=false`, `NEATO_PUBLISH_LASER_TF=false`, and `NEATO_EXPLORE_MAX_S`.
 
 ## Attribution & License
 

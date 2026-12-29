@@ -483,10 +483,9 @@ class DockControllerMixin:
         return docked, f"Dock contact ext_pwr={self.ext_pwr} vext={self.vext_v:.2f}V ({self.dock_result}), attempts={attempts_used}, amcl={self.amcl_pose}, odom=({self.odom_x:.2f},{self.odom_y:.2f})"
 
     def srv_dock(self, req, res):
-        if dock_abort_if_unengaged(self, res):
-            return res
-        self.cancel_active_goal()
-        self.goal_cancel_ev.clear()
+        from driver.dock_controller_helpers import maybe_ros2_dock
+        if maybe_ros2_dock(self, res) or dock_abort_if_unengaged(self, res): return res
+        self.cancel_active_goal(); self.goal_cancel_ev.clear()
         with self.ctrl_lock:
             self.busy_maneuver = "dock_nav"
             try:

@@ -342,6 +342,9 @@ class RoutesControlHandlerTests(unittest.TestCase):
             self.assertEqual(asyncio.run(rch.h_diag_run(_FakeReq(app=app, match_info={"id": "ok"}))).status, 200)
             self.assertEqual(asyncio.run(rch.h_diag_run(_FakeReq(app=app, match_info={"id": "miss"}))).status, 404)
             self.assertTrue(_resp_json(asyncio.run(rch.h_stop(_FakeReq(app=app, body={"dock": True}))))["docking"])
+            cur_t, _h, _ev = rc.current_dock_job()
+            if cur_t is not None:
+                cur_t.join(timeout=5.0)
             self.assertTrue(_resp_json(asyncio.run(rch.h_initialpose(_FakeReq(app=app, body={"x": 1.0, "y": 2.0}))))["success"])
             self.assertTrue(_resp_json(asyncio.run(rch.h_nav(_FakeReq(app=app, body={"x": 1.0, "y": 2.0, "yaw": 0.5}))))["success"])
             mgr.nav_state = "idle"

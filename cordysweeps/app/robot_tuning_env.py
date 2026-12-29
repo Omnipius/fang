@@ -87,13 +87,14 @@ def apply_env_shape_defaults(out: dict, raw_shape: str) -> None:
 
 
 _VALID_ROBOT_BACKENDS = frozenset(("esp32_bridge", "ros2_cmd_vel"))
+_BRIDGE_BACKEND_ALIASES = frozenset(("fang_esp32", "cordysweeps_bridge", "tcp_bridge", "rooted_bridge"))
 
 
 def _canon_backend_token(raw) -> str:
     if not isinstance(raw, str):
         return ""
     tok = raw.strip().lower()
-    if tok == "fang_esp32":
+    if tok in _BRIDGE_BACKEND_ALIASES:
         return "esp32_bridge"
     return tok if tok in _VALID_ROBOT_BACKENDS else ""
 

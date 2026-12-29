@@ -194,10 +194,16 @@ def do_uart_recover(mgr) -> dict:
 
 
 def dock_backend_blocked_err(mgr=None):
+    from driver.robot_backend_ros2 import ros2_dock_service_configured
+    if _is_ros2_cmd_vel_backend(mgr) and ros2_dock_service_configured():
+        return None
     return backend_op_blocked_err("Dock", mgr=mgr)
 
 
 def undock_backend_blocked_err(mgr=None):
+    from driver.robot_backend_ros2 import ros2_undock_service_configured
+    if _is_ros2_cmd_vel_backend(mgr) and ros2_undock_service_configured():
+        return None
     return backend_op_blocked_err("Undock", mgr=mgr)
 
 
