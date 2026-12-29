@@ -2645,7 +2645,8 @@ inline void handle_dock_power_check(esphome::uart::UARTComponent *uart) {
 inline void maybe_stop_clean_motors_on_pwr() {
   if (ctrl_mode == MODE_DOCK_BACK) return;
   if (!(ext_pwr == 1 || vext_v >= 10.0f)) return;
-  if (ctrl_mode != MODE_IDLE && !(ctrl_mode == MODE_MOVE && move_dir > 0.0f)) {
+  bool dock_forward_undock = (ctrl_mode == MODE_MOVE && move_dir > 0.0f);
+  if (!dock_forward_undock && (ctrl_mode != MODE_IDLE || wheels_moving)) {
     ctrl_mode = MODE_IDLE;
     path_len = 0;
     path_idx = 0;
@@ -4888,6 +4889,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (sscanf(line.c_str() + 5, "%f %f", &v, &w) == 2 &&
         std::isfinite(v) && std::isfinite(w)) {
       if ((v != 0.0f || w != 0.0f) && reject_if_analog_refresh_pending()) return;
+      if ((v != 0.0f || w != 0.0f) && is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
       if (v >= 0.0f) last_reverse_ms = 0;
       vel_target_v = v;
       vel_target_w = w;
@@ -4912,6 +4914,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     int touch = 0;
     if (sscanf(line.c_str() + 6, "%f %f %d", &dist_mm, &spd_mms, &touch) >= 1 &&
         std::isfinite(dist_mm) && std::isfinite(spd_mms)) {
+      if (dist_mm <= 0.0f && is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
       uint32_t now = esphome::millis();
       if (dist_mm >= 0.0f) last_reverse_ms = 0;
       move_start_ox = odom_x;
@@ -4938,6 +4941,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   if (starts_with(line, "#ROTATE_REL ")) {
     if (reject_if_cliff_hold()) return;
     if (reject_if_analog_refresh_pending()) return;
+    if (is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
     float dyaw = 0.0f;
     if (sscanf(line.c_str() + 12, "%f", &dyaw) == 1 && std::isfinite(dyaw)) {
       uint32_t now = esphome::millis();
@@ -4965,6 +4969,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   if (starts_with(line, "#ROTATE ")) {
     if (reject_if_cliff_hold()) return;
     if (reject_if_analog_refresh_pending()) return;
+    if (is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
     float yaw = 0.0f;
     if (sscanf(line.c_str() + 8, "%f", &yaw) == 1 && std::isfinite(yaw)) {
       uint32_t now = esphome::millis();

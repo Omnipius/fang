@@ -98,5 +98,33 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         sensors = (root / "20_uart_and_sensors.h").read_text(encoding="utf-8")
         motion = (root / "35_motion_control.h").read_text(encoding="utf-8")
         self.assertIn('if (is_docked_power()) { emit_frame("#E BLOCKED docked\\x1A"); return; }', proto)
-        self.assertIn("if (ctrl_mode != MODE_IDLE && !(ctrl_mode == MODE_MOVE && move_dir > 0.0f))", sensors)
+        self.assertIn("if ((v != 0.0f || w != 0.0f) && is_docked_power())", proto)
+        self.assertIn("if (dist_mm <= 0.0f && is_docked_power())", proto)
+        self.assertGreaterEqual(proto.count('if (is_docked_power()) { emit_frame("#E BLOCKED docked\\x1A"); return; }'), 3)
+        self.assertIn("if (!dock_forward_undock && (ctrl_mode != MODE_IDLE || wheels_moving))", sensors)
         self.assertIn("if (is_docked_power() && !dock_drive_allowed)", motion)
+
+    def test_teardown_failed_mapping_preserves_rx_stop_ev_and_handles_blocked_event(self):
+        from driver.frame_events import FrameEventsMixin
+        from driver.mapping_lifecycle_helpers import teardown_failed_mapping
+        ev = threading.Event()
+        fake_t = SimpleNamespace(is_alive=lambda: True, join=MagicMock())
+        ctrl = SimpleNamespace(
+            passive_mapping=True, sock=None, rx_stop_ev=ev, rx_thread=fake_t,
+            _close_sock_quiet=MagicMock(),
+        )
+        teardown_failed_mapping(ctrl, disconnect=False, force_passive=True)
+        self.assertFalse(ev.is_set())
+        ctrl._close_sock_quiet.assert_called_once()
+        fake_t.join.assert_called_once()
+        fe = FrameEventsMixin.__new__(FrameEventsMixin)
+        fe.vacuum_on = fe.brush_on = fe.side_brush_on = True
+        fe.ext_pwr, fe.last_error = 0, ""
+        fe.motion_tracker = SimpleNamespace(record_event=lambda *_a, **_kw: None)
+        fe.get_logger = lambda: MagicMock()
+        fe._wake_motion_interlock = MagicMock()
+        fe._dispatch_event_frame("BLOCKED docked")
+        self.assertEqual(fe.ext_pwr, 1)
+        self.assertFalse(fe.vacuum_on or fe.brush_on or fe.side_brush_on)
+        self.assertIn("docked", fe.last_error)
+        fe._wake_motion_interlock.assert_called_once()

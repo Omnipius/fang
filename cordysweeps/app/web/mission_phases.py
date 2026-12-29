@@ -153,9 +153,12 @@ class MissionPhasesMixin:
     def _resolve_pre_zone_cur(self, rs: dict, cur: dict, zname: str, is_stale: bool):
         if not self._ensure_pre_zone_engaged(rs, cur, zname, is_stale=is_stale): return None
         if not is_stale: return cur
+        from web.mission_phase_helpers import fresh_pre_zone_err
         from web.mission_phases_helpers import _runner_live_snapshot
         cur, still_stale = _runner_live_snapshot(self)
-        return None if (still_stale and not self._abort(rs, "fault", f"Stopped before {zname} (stale live state)")) else cur
+        if (err := fresh_pre_zone_err(cur, still_stale, zname)):
+            rs["fault_snapshot"] = self.mgr.capture_snapshot(); self._abort(rs, "fault", err); return None
+        return cur
 
     def _pre_zone_prepare(self, rs: dict, zp: dict, z_idx: int) -> tuple:
         from web.mission_phases_helpers import _runner_live_snapshot

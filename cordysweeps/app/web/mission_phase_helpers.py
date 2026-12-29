@@ -237,3 +237,12 @@ def undock_skip_for_status(mgr, st: dict) -> bool:
     from web.standby_helpers import _is_ros2_cmd_vel_backend
     return (not _ext_power_active(st)) or (_is_ros2_cmd_vel_backend(mgr) and not ros2_undock_service_configured())
 
+
+def fresh_pre_zone_err(cur: dict, still_stale: bool, zname: str) -> str:
+    from web.mission_phases_helpers import pre_zone_hazard_reason
+    if still_stale:
+        return f"Stopped before {zname} (stale live state)"
+    if (haz := pre_zone_hazard_reason(cur)):
+        return f"Stopped before {zname} ({haz})"
+    return "" if cur.get("engaged") else f"Stopped before {zname} (disengaged)"
+

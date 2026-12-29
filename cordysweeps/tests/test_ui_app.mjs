@@ -5530,21 +5530,42 @@ test('Failed map image load retries after throttle window and clears on recovery
   footVal = 'Status poll error: temporary';
   ctx.sandbox.clearRecoveredPollErr();
   assert.equal(footVal, vm.runInContext('MAP_LOAD_ERR_MSG', ctx.sandbox));
-  vm.runInContext(`mapLoadFailed = false;`, ctx.sandbox);
-  for (const stale of ['Startup failed: down', 'Floor list refresh failed: 500', 'Floor asset reload failed: 500', 'Switched to up, but reloading map/zones failed: 500. Retrying.']) {
+  vm.runInContext(`mapLoadFailed = false; metaLoaded = false; zonesLoaded = true; floorsLoaded = true; startupLoadError = 'down'; pollLoadError = '';`, ctx.sandbox);
+  footVal = 'Startup failed: down';
+  ctx.sandbox.clearRecoveredPollErr();
+  assert.equal(footVal, 'Startup failed: down');
+  vm.runInContext(`metaLoaded = true;`, ctx.sandbox);
+  ctx.sandbox.clearRecoveredPollErr();
+  assert.equal(footVal, vm.runInContext('DEFAULT_FOOT_HINT', ctx.sandbox));
+  vm.runInContext(`pollLoadError = '';`, ctx.sandbox);
+  footVal = 'Floor list refresh failed: 500';
+  ctx.sandbox.clearRecoveredPollErr();
+  assert.equal(footVal, 'Floor list refresh failed: 500');
+  vm.runInContext(`pollLoadError = 'Floor list refresh failed: 500';`, ctx.sandbox);
+  ctx.sandbox.clearRecoveredPollErr();
+  assert.equal(footVal, vm.runInContext('DEFAULT_FOOT_HINT', ctx.sandbox));
+  for (const stale of ['Floor asset reload failed: 500', 'Switched to up, but reloading map/zones failed: 500. Retrying.']) {
     footVal = stale;
     ctx.sandbox.clearRecoveredPollErr();
     assert.equal(footVal, vm.runInContext('DEFAULT_FOOT_HINT', ctx.sandbox));
   }
-  // Mapping & live_obs refreshes skip while mapLoadInFlight is true, and finishSyncedState preserves lastLiveEnvVer
-  vm.runInContext(`st = { stack_mode: 'mapping', mission: {}, status: { live_env_version: 9 } }; mapLoadInFlight = true; mapLayers.live_obs = true; lastLiveEnvVer = 2; lastMapRefresh = 0;`, ctx.sandbox);
-  assert.equal(await ctx.sandbox.syncMapFromPoll(9, 10000), false);
+  // Mapping & live_obs refreshes skip while mapLoadInFlight is within stall window, and recover after timeout
+  const nowTs = Date.now();
+  vm.runInContext(`st = { stack_mode: 'mapping', mission: {}, status: { live_env_version: 9 } }; mapLoadInFlight = true; mapLoadStartedAt = ${nowTs}; mapLayers.live_obs = true; lastLiveEnvVer = 2; lastMapRefresh = 0;`, ctx.sandbox);
+  assert.equal(await ctx.sandbox.syncMapFromPoll(9, nowTs + 5000), false);
   vm.runInContext(`st.stack_mode = 'standby';`, ctx.sandbox);
-  assert.equal(await ctx.sandbox.syncMapFromPoll(9, 10000), false);
+  assert.equal(await ctx.sandbox.syncMapFromPoll(9, nowTs + 5000), false);
   await ctx.sandbox.finishSyncedState(vm.runInContext('pollEpoch', ctx.sandbox));
   assert.equal(vm.runInContext('lastLiveEnvVer', ctx.sandbox), 2);
+  assert.equal(vm.runInContext(`isMapLoadBusy(${nowTs + 16000})`, ctx.sandbox), false);
+  assert.equal(await ctx.sandbox.syncMapFromPoll(9, nowTs + 16000), true);
+  // setMode('nav') writes #foot exactly once with unified hint
+  footWrites = 0; footVal = 'Initial';
+  ctx.sandbox.setMode('nav');
+  assert.equal(footWrites, 1);
+  assert.equal(footVal, vm.runInContext('NAV_MODE_HINT', ctx.sandbox));
   // refreshMapImgAt records timestamp so immediate failure waits 3s
-  vm.runInContext(`mapLoadInFlight = false; lastMapRefresh = 0;`, ctx.sandbox);
+  vm.runInContext(`mapLoadInFlight = false; mapLoadStartedAt = 0; lastMapRefresh = 0;`, ctx.sandbox);
   ctx.sandbox.refreshMapImgAt('api/map.png?t=50000', 50000);
   assert.equal(vm.runInContext('lastMapRefresh', ctx.sandbox), 50000);
 });

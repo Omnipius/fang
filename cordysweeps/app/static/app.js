@@ -6,7 +6,7 @@ let lastMapRefresh = 0, lastStackMode = 'standby', zoomFactor = 1.0, baseDispW =
 let lastCleanedVer = -1, lastLiveEnvVer = -1, manualPreview = false, pollInFlight = false;
 let pollTimer = null, accumulatedPath = [], simPath = null, calibTimer = null;
 let animPose = null, animFrom = null, targetPose = null, animStartTs = 0, animRafId = 0;
-let mapLoadSeq = 0, mapLoadFailed = false, mapLoadInFlight = false, cleanedLoadSeq = 0, metaLoadSeq = 0, zonesLoadSeq = 0, floorsLoadSeq = 0, calibLoadSeq = 0, drawEpoch = 0, busyIds = new Set(), activeCalibFlag = false;
+let mapLoadSeq = 0, mapLoadFailed = false, mapLoadInFlight = false, mapLoadStartedAt = 0, cleanedLoadSeq = 0, metaLoadSeq = 0, zonesLoadSeq = 0, floorsLoadSeq = 0, calibLoadSeq = 0, drawEpoch = 0, busyIds = new Set(), activeCalibFlag = false;
 let dragVertexIdx = -1, panState = null, pinchStartDist = 0, pinchStartZoom = 1, pinchAnchor = null, touchPinching = false, suppressClickOnce = false, suppressClickUntil = 0;
 let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '', lastPreviewGen = -1, overlayZonesVer = -1;
 let viewRotated = false, activeDialogPromise = null, toastTimer = null, lastSrKey = '';
@@ -48,6 +48,8 @@ const activePointers = new Map(), zoneOpsInFlight = new Set();
 const ANIM_DUR_MS = 220, LAYER_PREFS_KEY = 'neato_nav2_layers_v2', UI_PREFS_KEY = 'neato_nav2_ui_v1';
 const DEFAULT_FOOT_HINT = 'Click the map to select zones, draw keep-out areas, set robot pose, or set a navigation goal.';
 const MAP_LOAD_ERR_MSG = 'Map image failed to load; retrying on next refresh.';
+const NAV_MODE_HINT = 'Click anywhere on the floor to send the robot there.';
+const MAP_INFLIGHT_STALL_MS = 15000;
 const ROOM_PALETTE = ['#38bdf8', '#a855f7', '#22c55e', '#f59e0b', '#ef4444', '#14b8a6', '#f472b6', '#eab308'];
 const TOP_SERVER_LAYERS = new Set(['legs', 'live_obs']);
 const MAP_LAYER_IDS = [
@@ -335,7 +337,7 @@ function loadBufferedImg(url, seqRef, onReady, onErr) {
 }
 function activeModeFootHint() {
   if (mode === 'set_pose') return SET_POSE_HINT;
-  if (mode === 'nav') return 'Click anywhere on the floor to send the robot there.';
+  if (mode === 'nav') return NAV_MODE_HINT;
   return isDrawMode(mode) ? modeHintText(mode) : DEFAULT_FOOT_HINT;
 }
 function restoreFootAfterRecovery(pred) {
@@ -343,26 +345,30 @@ function restoreFootAfterRecovery(pred) {
   if (!el || !pred(el.innerText || '')) return;
   setFoot(mapLoadFailed ? MAP_LOAD_ERR_MSG : activeModeFootHint());
 }
-const TRANSIENT_POLL_FOOT_PREFIXES = [
-  'Status poll error:', 'Startup failed: ',
-  'Floor list refresh failed:', 'Floor asset reload failed:',
-];
-function isTransientPollFootErr(txt) {
-  if (TRANSIENT_POLL_FOOT_PREFIXES.some((p) => txt.startsWith(p))) return true;
+function isRecoveredPollFootErr(txt, hadPollErr) {
+  if (txt.startsWith('Status poll error:') || txt.startsWith('Floor asset reload failed:')) return true;
+  if (txt.startsWith('Startup failed: ')) return startupDataReady() && !startupLoadError;
+  if (txt.startsWith('Floor list refresh failed:')) return !!hadPollErr;
   return txt.startsWith('Switched to ') && txt.includes('reloading map/zones failed:');
+}
+function isMapLoadBusy(now) {
+  if (!mapLoadInFlight) return false;
+  if (!mapLoadStartedAt) return true;
+  return (now - mapLoadStartedAt) <= MAP_INFLIGHT_STALL_MS;
 }
 function refreshMapImgAt(url, now = Date.now()) {
   lastMapRefresh = now;
-  refreshMapImg(url);
+  refreshMapImg(url, now);
 }
-function refreshMapImg(url) {
+function refreshMapImg(url, reqTs = 0) {
   const mySeq = ++mapLoadSeq;
   mapLoadInFlight = true;
+  mapLoadStartedAt = reqTs || Date.now();
   loadBufferedImg(url, { ok: () => mySeq === mapLoadSeq }, (img) => {
-    mapLoadInFlight = false; mapLoadFailed = false; mapImg = img;
+    mapLoadInFlight = false; mapLoadStartedAt = 0; mapLoadFailed = false; mapImg = img;
     restoreFootAfterRecovery((t) => t === MAP_LOAD_ERR_MSG);
   }, () => {
-    mapLoadInFlight = false; mapLoadFailed = true;
+    mapLoadInFlight = false; mapLoadStartedAt = 0; mapLoadFailed = true;
     setFoot(MAP_LOAD_ERR_MSG);
   });
 }
@@ -1332,6 +1338,7 @@ function applyFloorsResponse(sel, res) {
   appendChildren(sel, opts);
   floorsLoaded = true;
   if (metaLoaded && zonesLoaded) { startupLoadError = ''; syncApiBanner(); }
+  restoreFootAfterRecovery((t) => t.startsWith('Floor list refresh failed:'));
   syncFloorDeleteButton();
   renderRobotControls();
 }
@@ -1395,7 +1402,7 @@ function resetFloorUiState() {
   if (animRafId) { cancelAnimationFrame(animRafId); animRafId = 0; }
   lastMapRefresh = 0;
   animPose = null; animFrom = null; targetPose = null; lastPoseFixSeq = -1;
-  lastCleanedVer = -1; mapLoadFailed = false; mapLoadInFlight = false; mapImg = new Image(); cleanedImg = new Image();
+  lastCleanedVer = -1; mapLoadFailed = false; mapLoadInFlight = false; mapLoadStartedAt = 0; mapImg = new Image(); cleanedImg = new Image();
   restoreFootAfterRecovery((t) => t === MAP_LOAD_ERR_MSG);
   if (cv && cv.width && cv.height) ctx.clearRect(0, 0, cv.width, cv.height);
   clearPreviewStats();
@@ -1686,13 +1693,13 @@ async function refreshExitedMappingMap(now, expectedEp) {
   return true;
 }
 function shouldRefreshMappingMap(now) {
-  return !mapLoadInFlight && isMappingStackMode(st.stack_mode) && (now - lastMapRefresh) > 2000;
+  return !isMapLoadBusy(now) && isMappingStackMode(st.stack_mode) && (now - lastMapRefresh) > 2000;
 }
-function shouldRefreshLiveObsMap(envVer) {
-  return !mapLoadInFlight && envVer !== lastLiveEnvVer && lastLiveEnvVer >= 0 && mapLayers.live_obs;
+function shouldRefreshLiveObsMap(envVer, now = Date.now()) {
+  return !isMapLoadBusy(now) && envVer !== lastLiveEnvVer && lastLiveEnvVer >= 0 && mapLayers.live_obs;
 }
 function shouldRetryMapImg(now) {
-  return mapLoadFailed && !mapLoadInFlight && (now - lastMapRefresh) > 3000;
+  return mapLoadFailed && !isMapLoadBusy(now) && (now - lastMapRefresh) > 3000;
 }
 async function syncMapFromPoll(envVer, now, expectedEp) {
   if (shouldRefreshMappingMap(now)) {
@@ -1702,7 +1709,7 @@ async function syncMapFromPoll(envVer, now, expectedEp) {
   if (exitedMappingStack()) {
     return refreshExitedMappingMap(now, expectedEp);
   }
-  if (shouldRefreshLiveObsMap(envVer)) {
+  if (shouldRefreshLiveObsMap(envVer, now)) {
     refreshMapImgAt(buildMapUrl('e=' + envVer + '_' + now), now);
     return true;
   }
@@ -1881,10 +1888,11 @@ function applyDirtyFloorTelemetry() {
   }
 }
 function clearRecoveredPollErr() {
+  const hadPollErr = !!pollLoadError;
   clearStartupErrIfReady();
   pollLoadError = '';
   syncApiBanner();
-  restoreFootAfterRecovery(isTransientPollFootErr);
+  restoreFootAfterRecovery((t) => isRecoveredPollFootErr(t, hadPollErr));
 }
 async function applySyncedState(ep, dEp = cleanDispatchEpoch) {
   if (ep !== pollEpoch) return;
@@ -1998,7 +2006,7 @@ function clearModeButtons() {
   });
 }
 function modeHintText(m) {
-  if (m === 'nav') return 'Click anywhere on the floor to send the robot to that spot';
+  if (m === 'nav') return NAV_MODE_HINT;
   if (m === 'draw_divider') return 'Click 2+ points wall-to-wall to split a room (Save Divider / Enter)';
   if (m === 'draw_bo') return 'Click brush-off corners (vacuum & nav stay ON, 3+ points; drag vertices to adjust)';
   return 'Click corners on map (3+ points; drag vertices to adjust)';
@@ -2019,7 +2027,7 @@ function updateDrawbarUI(m) {
   saveBtn.style.display = '';
   saveBtn.innerText = isDiv ? 'Save Divider' : 'Save Zone';
   syncDrawButtons();
-  if (isDraw || m === 'nav') setFoot(hint);
+  if (isDraw) setFoot(hint);
 }
 function canRestoreDrawbarFocus() {
   const ae = document.activeElement;
@@ -2031,7 +2039,7 @@ function restoreDrawbarFocus(m, prevMode, fromDrawbar) {
   }
 }
 function applyModeHint(m) {
-  const hints = { select: DEFAULT_FOOT_HINT, set_pose: SET_POSE_HINT, nav: 'Click anywhere on the floor to send the robot there.' };
+  const hints = { select: DEFAULT_FOOT_HINT, set_pose: SET_POSE_HINT, nav: NAV_MODE_HINT };
   if (hints[m]) { setFoot(hints[m]); return; }
   if (isDrawMode(m)) cv?.focus?.();
 }

@@ -363,7 +363,7 @@ def reconnect_session_busy(ctrl) -> bool:
 def _set_rx_stop_if_disconnect(ctrl, disconnect: bool) -> None:
     if disconnect:
         invalidate_passive_reconnect(ctrl)
-    if (rx_ev := getattr(ctrl, "rx_stop_ev", None)) is not None:
+    if disconnect and (rx_ev := getattr(ctrl, "rx_stop_ev", None)) is not None:
         rx_ev.set()
 
 

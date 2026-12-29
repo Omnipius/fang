@@ -316,15 +316,16 @@ def _nav_idle_busy_locked(mgr, mission) -> bool:
 
 
 def _nav_idle_can_stop_locked(mgr, mission) -> bool:
-    if _nav_idle_busy_locked(mgr, mission) or not live_disengaged_fresh(mgr): return False
+    eng = bool((getattr(mgr, "latest_status", None) or {}).get("engaged"))
+    if _nav_idle_busy_locked(mgr, mission) or eng: return False
     return getattr(mgr, "nav_state", "") != "navigating" and (time.monotonic() - mgr.last_activity_ts) > 120.0
 
 
 def _check_nav_idle_timeout(mgr, mission):
     from web.routes_map import _MAPPING_OP_LOCK
-    if not _MAPPING_OP_LOCK.acquire(blocking=False):
-        return
+    if not _MAPPING_OP_LOCK.acquire(blocking=False): return
     try:
+        if not live_disengaged_fresh(mgr): return
         with _BRIDGE_OP_LOCK:
             if not _nav_idle_can_stop_locked(mgr, mission):
                 return

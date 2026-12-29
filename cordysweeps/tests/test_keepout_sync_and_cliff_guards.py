@@ -490,7 +490,7 @@ class KeepoutSyncAndCliffGuardsTests(unittest.TestCase):
         self.assertTrue(sh._standby_op_busy(SimpleNamespace(_nav_starting_cnt=1), check_map_lock=False))
         fs_res = rch._stop_dock_result({"success": True, "message": "Bridge asleep", "disengaged": True}, {"success": False, "message": "cal busy"}, running=True)
         self.assertEqual((fs_res["success"], fs_res["docking"], fs_res["dock_error"]), (True, False, "cal busy"))
-        wd_mgr = SimpleNamespace(last_activity_ts=0.0, nav_state="idle", _nav_starting_cnt=0, _undock_cnt=0, docking_active=False, stop_stack=MagicMock(), get_logger=lambda: MagicMock())
+        wd_mgr = SimpleNamespace(last_activity_ts=0.0, nav_state="idle", _nav_starting_cnt=0, _undock_cnt=0, docking_active=False, stop_stack=MagicMock(), get_logger=lambda: MagicMock(), get_live_state=lambda force=True: {"status": {"engaged": False}, "stale": False})
         rc_mod._check_nav_idle_timeout(wd_mgr, SimpleNamespace(get_status=lambda: {"state": "paused"}))
         wd_mgr.stop_stack.assert_not_called()
         self.assertIn("setting pose", rc_mod.nav_busy_msg({"mgr": SimpleNamespace(_nav_starting_cnt=0, _undock_cnt=0, stack_mode="mapping", docking_active=False, calibrator=None), "mission": SimpleNamespace(get_status=lambda: {"state": "idle"}), "calibrator": None}, action="setting pose"))

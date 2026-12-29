@@ -340,7 +340,20 @@ class FrameEventsMixin:
         if callable(log_fn):
             log_fn().warning(f"[{ev}] Bridge reported {ev}")
 
+    def _handle_blocked_ev(self, ev: str) -> bool:
+        if not ev.startswith("BLOCKED "):
+            return False
+        reason = ev[8:].strip() or "interlock"
+        self.vacuum_on = self.brush_on = self.side_brush_on = False
+        if reason == "docked":
+            self.ext_pwr = 1
+        self.last_error = f"Motion blocked ({reason})"
+        self._wake_motion_interlock()
+        return True
+
     def _handle_cliff_meta_ev(self, ev: str):
+        if FrameEventsMixin._handle_blocked_ev(self, ev):
+            return
         if ev in ("CLIFF_HOLD", "AUX_FULL"):
             FrameEventsMixin._warn_bridge_meta(self, ev)
             return

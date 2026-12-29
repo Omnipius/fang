@@ -393,7 +393,7 @@ class MissionDockAndRecoveryGuardsTests(unittest.TestCase):
         )
         mission = SimpleNamespace(get_status=lambda: {"state": "idle"})
         routes_control._idle_watchdog_tick(mgr, mission)
-        self.assertFalse(routes_control._nav_idle_can_stop_locked(mgr, mission))
+        routes_control._check_nav_idle_timeout(mgr, mission)
         mgr.stack_mode = "mapping"
         self.assertEqual(routes_control._mapping_idle_ready_locked(mgr), (False, None))
         mgr.stop_stack.assert_not_called(); mgr.stop_mapping.assert_not_called()
@@ -415,3 +415,30 @@ class MissionDockAndRecoveryGuardsTests(unittest.TestCase):
         mp._abort = lambda _rs, _st, _msg: False
         self.assertEqual(mp._pre_zone_prepare({}, {"zone_id": "z1", "zone_name": "Den"}, 0), (None, False))
         mp._ensure_engaged.assert_called_once()
+        # _resolve_pre_zone_cur aborts if fresh post-stale snapshot reports hazard or disengaged
+        mp2 = MissionPhasesMixin.__new__(MissionPhasesMixin)
+        mp2.mgr = SimpleNamespace(capture_snapshot=lambda: {"s": 1}, get_live_state=lambda force=True: {"status": {"engaged": True, "cliff_active": True}, "stale": False})
+        mp2._ensure_pre_zone_engaged = lambda *_a, **_kw: True
+        mp2._abort = MagicMock(return_value=False)
+        self.assertIsNone(mp2._resolve_pre_zone_cur({}, {"engaged": True}, "Den", True))
+        mp2._abort.assert_called_once()
+        mp2.mgr.get_live_state = lambda force=True: {"status": {"engaged": False}, "stale": False}
+        self.assertIsNone(mp2._resolve_pre_zone_cur({}, {"engaged": True}, "Den", True))
+        self.assertEqual(mp2._abort.call_count, 2)
+        # _check_nav_idle_timeout checks live_disengaged_fresh before acquiring _BRIDGE_OP_LOCK
+        lock_state = {"held": False}
+        class SpyLock:
+            def __enter__(self): lock_state["held"] = True; return self
+            def __exit__(self, *_a): lock_state["held"] = False
+        seen_held = []
+        mgr_idle = SimpleNamespace(
+            latest_status={"engaged": False}, nav_state="idle", last_activity_ts=0.0,
+            get_live_state=lambda force=True: (seen_held.append(lock_state["held"]), {"status": {"engaged": False}, "stale": False})[1],
+            stop_stack=MagicMock(), get_logger=lambda: MagicMock(),
+        )
+        from unittest.mock import patch
+        with patch.object(routes_control, "_BRIDGE_OP_LOCK", SpyLock()), \
+             patch.object(routes_control, "_nav_idle_busy_locked", return_value=False):
+            routes_control._check_nav_idle_timeout(mgr_idle, mission)
+        self.assertEqual(seen_held, [False])
+        mgr_idle.stop_stack.assert_called_once()
