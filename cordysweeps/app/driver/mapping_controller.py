@@ -105,16 +105,16 @@ class MappingControllerMixin:
 
     def _finish_passive_handshake(self) -> bool:
         pong = self._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")
-        if "#PONG" not in pong or self.rx_stop_ev.is_set():
+        if "#PONG" not in pong or not self._reconnect_safe_to_engage():
             return False
         ack = self._handshake_cmd("#PASSIVE ON", wait_s=2.0, expect="#ACK PASSIVE_ON")
-        return "PASSIVE_ON" in ack and not self.rx_stop_ev.is_set()
+        return "PASSIVE_ON" in ack and self._reconnect_safe_to_engage()
 
     def _try_reconnect_passive_inner(self) -> bool:
         if hasattr(self, "_accumulate_slam_odom_before_reset"):
             self._accumulate_slam_odom_before_reset(zero_odom=True)
         s = self._open_bridge_socket(hot_reconnect=True)
-        if self.rx_stop_ev.is_set():
+        if not self._reconnect_safe_to_engage():
             s.close()
             return False
         start_rx_thread(self, s)
@@ -126,7 +126,7 @@ class MappingControllerMixin:
 
     def _reconnect_passive_mapping_once(self) -> bool:
         with self.ctrl_lock:
-            if self.rx_stop_ev.is_set():
+            if not self._reconnect_safe_to_engage():
                 return False
             try:
                 return self._try_reconnect_passive_inner()
@@ -218,7 +218,7 @@ class MappingControllerMixin:
             raise RuntimeError(f"Failed to enter #PASSIVE ON: {ack!r}")
         self.passive_mapping = True; self.scan_ev.clear(); self._capture_dock_calib_on_start()
         from driver.dock_controller_helpers import dock_hazard_active
-        if dock_hazard_active(self): raise RuntimeError("Mapping blocked by safety hazard")
+        if dock_hazard_active(self): self.passive_mapping = False; raise RuntimeError("Mapping blocked by safety hazard")
         self._send_line("Clean House")
         return {"success": True, "mode": "stock_clean", "slam_active": self.is_slam_active(), "message": "Mapping started (stock Clean House + slam_toolbox)"}
 

@@ -58,10 +58,9 @@ class PathEventsMixin:
 
     def _ev_abort_status(self):
         if self.wheel_drops or getattr(self, "cliff_active", False):
-            self._stop_all_motion()
-            return GoalStatus.STATUS_ABORTED
-        self._stop_motion_for_cancel()
-        return GoalStatus.STATUS_CANCELED
+            self._stop_all_motion(); return GoalStatus.STATUS_ABORTED
+        if not getattr(self, "engaged", True): return GoalStatus.STATUS_ABORTED
+        self._stop_motion_for_cancel(); return GoalStatus.STATUS_CANCELED
 
     def _roam_check_due(self, ps: dict, now_m: float, last_t: float) -> bool:
         silent = (not self.uart_fault_ev.is_set()) and last_t > 0 and (now_m - last_t) > 7.5

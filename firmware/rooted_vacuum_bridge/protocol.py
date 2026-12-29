@@ -80,9 +80,8 @@ class BridgeProtocolSession:
         self.mode = 0
         self.wp_idx = -1
         self._scan_seq = 0
-        self._cliff_hold = False
-        self._cliff_reported = False
-        self._wheel_drop_hold = False
+        self._cliff_hold = self._cliff_reported = False
+        self._wheel_drop_hold = self._wheel_drop_reported = False
         self._hw_disc_emitted = False
         self._active_motors = set()
         self._wheels_active = False
@@ -143,8 +142,7 @@ class BridgeProtocolSession:
         return bool(self._active_motors or self._wheels_active or self._motion is not None)
 
     def on_client_connected(self) -> None:
-        self._hw_disc_emitted = False
-        self._cliff_reported = False
+        self._hw_disc_emitted = self._cliff_reported = self._wheel_drop_reported = False
 
     def on_disconnect(self) -> None:
         self.auto_mode = False
@@ -193,9 +191,8 @@ class BridgeProtocolSession:
         sensors = self.adapter.read_sensors()
         events = []
         self._sync_bumper_hazard(sensors, events)
-        if self._sync_single_hazard(sensors, "cliff", "_cliff_hold", "#E CLIFF front 0", events):
-            self._cliff_reported = True
-        self._sync_single_hazard(sensors, "wheel_drops", "_wheel_drop_hold", "#E WHEEL_DROP", events)
+        if self._sync_single_hazard(sensors, "cliff", "_cliff_hold", "#E CLIFF front 0", events): self._cliff_reported = True
+        if self._sync_single_hazard(sensors, "wheel_drops", "_wheel_drop_hold", "#E WHEEL_DROP", events): self._wheel_drop_reported = True
         self._sync_dock_power_interlock(events)
         return events
 
@@ -239,15 +236,17 @@ class BridgeProtocolSession:
         if ev == "#E CLIFF front 0": self._cliff_reported = True
         return ev
 
+    def _check_wheel_drop_hazard(self, sensors: dict) -> str:
+        ev = self._check_new_or_held_hazard(sensors, "wheel_drops", "_wheel_drop_hold", "#E WHEEL_DROP", "#E WHEEL_DROP")
+        if ev == "#E WHEEL_DROP": self._wheel_drop_reported = True
+        return ev
+
     def _hazard_active(self) -> str:
         if not self.adapter.is_healthy():
             self._halt_on_hazard()
             return "#E HW_DISCONNECTED"
         sensors = self.adapter.read_sensors()
-        return (
-            self._check_cliff_hazard(sensors)
-            or self._check_new_or_held_hazard(sensors, "wheel_drops", "_wheel_drop_hold", "#E WHEEL_DROP", "#E WHEEL_DROP")
-        )
+        return self._check_cliff_hazard(sensors) or self._check_wheel_drop_hazard(sensors)
 
     def _dispatch_prefix_cmd(self, line: str) -> list:
         for pfx, fn in self._prefix_handlers:
@@ -267,19 +266,19 @@ class BridgeProtocolSession:
     def _cmd_lds_on(self) -> list: self.adapter.set_lidar_running(True); return ["#ACK LDS_ON"]
     def _cmd_lds_off(self) -> list: self.adapter.set_lidar_running(False); return ["#ACK LDS_OFF"]
 
-    def _cmd_auto_on(self) -> list:
-        self.auto_mode = True
-        if self._cliff_hold and not self._cliff_reported: self._cliff_reported = True; return ["#ACK AUTO_ON", "#E CLIFF front 0"]
-        return ["#ACK AUTO_ON"]
+    def _unreported_hazards(self) -> list:
+        ev = []
+        if self._cliff_hold and not self._cliff_reported: self._cliff_reported = True; ev.append("#E CLIFF front 0")
+        if self._wheel_drop_hold and not self._wheel_drop_reported: self._wheel_drop_reported = True; ev.append("#E WHEEL_DROP")
+        return ev
 
-    def _cmd_auto_off(self) -> list:
-        self.on_disconnect()
-        return ["#ACK AUTO_OFF"]
+    def _cmd_auto_on(self) -> list:
+        self.auto_mode = True; return ["#ACK AUTO_ON"] + self._unreported_hazards()
+
+    def _cmd_auto_off(self) -> list: self.on_disconnect(); return ["#ACK AUTO_OFF"]
 
     def _cmd_passive_on(self) -> list:
-        self.passive_mode = True
-        if self._cliff_hold and not self._cliff_reported: self._cliff_reported = True; return ["#ACK PASSIVE_ON", "#E CLIFF front 0"]
-        return ["#ACK PASSIVE_ON"]
+        self.passive_mode = True; return ["#ACK PASSIVE_ON"] + self._unreported_hazards()
 
     def _cmd_passive_off(self) -> list:
         self.passive_mode = False
@@ -294,7 +293,7 @@ class BridgeProtocolSession:
         return ["#ACK STOP_WHEELS"]
 
     def _cmd_clear_err(self) -> list:
-        self._cliff_hold = self._cliff_reported = self._wheel_drop_hold = self._hw_disc_emitted = False
+        self._cliff_hold = self._cliff_reported = self._wheel_drop_hold = self._wheel_drop_reported = self._hw_disc_emitted = False
         self.adapter.clear_error(); return ["#ACK CLEAR_ERR"]
 
     def _cmd_uart_recover(self) -> list:

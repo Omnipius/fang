@@ -86,9 +86,9 @@ class MissionPhasesMixin:
     def _exec_quick_edge_wp(self, wpt: dict, tracker, vacuum: bool, brush: bool) -> str:
         act = wpt.get("action")
         if act == "rotate":
-            return quick_wp_call_status(self.cancel_ev, self.mgr.call_driver("POST", "/internal/rotate", {"yaw": wpt["yaw"], "wait_scan": True}, timeout=28.0))
+            return quick_wp_call_status(self.cancel_ev, self.mgr.call_driver("POST", "/internal/rotate", {"yaw": wpt["yaw"], "wait_scan": True}, timeout=28.0), getattr(self, "pause_ev", None))
         if act == "reverse":
-            return quick_wp_call_status(self.cancel_ev, self.mgr.call_driver("POST", "/internal/move", reverse_payload(wpt), timeout=15.0))
+            return quick_wp_call_status(self.cancel_ev, self.mgr.call_driver("POST", "/internal/move", reverse_payload(wpt), timeout=15.0), getattr(self, "pause_ev", None))
         return self._exec_quick_edge_drive_wp(wpt, tracker, vacuum, brush)
 
     def _abort(self, rs: dict, state: str, msg: str, capture_snap: bool = False) -> bool:

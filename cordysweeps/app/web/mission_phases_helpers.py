@@ -109,12 +109,14 @@ def cancel_or_ok(cancel_ev) -> str:
 def res_is_fault(res) -> bool:
     if not isinstance(res, dict):
         return False
-    return res.get("status") == "fault" or (res.get("success") is False and "status" not in res)
+    return res.get("status") in ("fault", "cancelled") or (res.get("success") is False and "status" not in res)
 
 
-def quick_wp_call_status(cancel_ev, res) -> str:
+def quick_wp_call_status(cancel_ev, res, pause_ev=None) -> str:
     if cancel_ev.is_set():
         return "cancelled"
+    if pause_ev is not None and pause_ev.is_set():
+        return "paused"
     return "fault" if res_is_fault(res) else "ok"
 
 
@@ -261,6 +263,8 @@ def call_loop_done_if_ok(st: str, on_loop_done, fl: list) -> None:
 def step_quick_wp_checked(runner, fl: list, wi: int, zname: str, tracker, vacuum: bool, brush: bool) -> tuple:
     if runner.cancel_ev.is_set():
         return "cancelled", wi
+    if (pe := getattr(runner, "pause_ev", None)) is not None and pe.is_set():
+        return "paused", wi
     return runner._step_quick_edge_item(fl, wi, zname, tracker, vacuum, brush)
 
 

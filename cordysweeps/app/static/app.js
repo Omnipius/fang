@@ -3679,14 +3679,23 @@ function setElInert(el, active) {
 }
 function setFallbackModalInert(active) {
   document.body?.classList?.toggle?.('fallback-modal-open', active);
-  for (const el of (document.querySelectorAll?.('header, main') || [])) setElInert(el, active);
+  for (const el of (document.querySelectorAll?.('header, main, #api_banner, #err_banner') || [])) setElInert(el, active);
 }
 function isFallbackCalibOpen() {
   return document.getElementById('calib_modal')?.getAttribute?.('data-fallback-open') === '1';
 }
+function fallbackToastCloseBtn() {
+  const box = document.getElementById('toast_box');
+  if (!box || box.hidden || box.parentElement !== document.body) return null;
+  const btn = document.getElementById('btn_toast_close');
+  return isFocusableEl(btn) ? btn : null;
+}
 function fallbackFocusableEls(dlg) {
-  const els = Array.from(dlg?.querySelectorAll?.('button,input,select,textarea,a[href],[tabindex]:not([tabindex="-1"])') || []);
-  return els.filter(isFocusableEl);
+  const els = Array.from(dlg?.querySelectorAll?.('button,input,select,textarea,a[href],summary,[tabindex]:not([tabindex="-1"])') || []);
+  const out = els.filter(isFocusableEl);
+  const tbtn = fallbackToastCloseBtn();
+  if (tbtn && !out.includes(tbtn)) out.push(tbtn);
+  return out;
 }
 function fallbackTabTarget(ev, els, inside) {
   const first = els[0], last = els[els.length - 1], act = document.activeElement;
@@ -3696,7 +3705,8 @@ function fallbackTabTarget(ev, els, inside) {
 function trapFallbackModalTab(ev, dlg) {
   const els = fallbackFocusableEls(dlg);
   if (!els.length) { ev.preventDefault?.(); return; }
-  const target = fallbackTabTarget(ev, els, !!dlg?.contains?.(document.activeElement));
+  const act = document.activeElement;
+  const target = fallbackTabTarget(ev, els, els.includes(act) || !!dlg?.contains?.(act));
   if (target) { ev.preventDefault?.(); target.focus?.(); }
 }
 function showCalibDialog(dlg) {

@@ -92,3 +92,46 @@ class MissionPauseAndFaultPropagationTests(unittest.TestCase):
         mc._send_line = lambda *_a: self.fail("must not send Clean House on cliff")
         with self.assertRaises(RuntimeError):
             mc._start_stock_mapping()
+
+    def test_passive_hazard_reconnect_disconnect_status_and_driver_cancel(self):
+        import driver.path_events as pe_mod
+        from driver.mapping_controller import MappingControllerMixin
+        from web.mission_phases_helpers import corner_recovery_status, quick_wp_call_status, step_quick_wp_checked
+        from web.mission_stripes import MissionStripesMixin
+        mc = MappingControllerMixin.__new__(MappingControllerMixin)
+        mc.ctrl_lock, mc.rx_stop_ev, mc.scan_ev = threading.Lock(), threading.Event(), threading.Event()
+        mc.wheel_drops, mc.cliff_active, mc.last_error, mc.passive_mapping = False, True, "", False
+        mc._handshake_cmd = lambda *_a, **_kw: "#ACK PASSIVE_ON"
+        mc._capture_dock_calib_on_start = lambda: None
+        mc._send_line = lambda *_a: self.fail("must not send Clean House on cliff")
+        with self.assertRaises(RuntimeError):
+            mc._start_stock_mapping()
+        self.assertFalse(mc.passive_mapping)
+        self.assertFalse(mc._reconnect_passive_mapping_once())
+        mc.cliff_active, mc.last_error = False, "Cliff hazard"
+        self.assertFalse(mc._reconnect_passive_mapping_once())
+        pe = pe_mod.PathEventsMixin()
+        pe.engaged, pe.wheel_drops, pe.cliff_active, pe.goal_cancel_ev = False, False, False, threading.Event()
+        pe.goal_cancel_ev.set()
+        pe._stop_motion_for_cancel = lambda: None
+        with patch.object(pe_mod, "GoalStatus", SimpleNamespace(STATUS_ABORTED=6, STATUS_CANCELED=5)):
+            self.assertEqual(pe._send_fail_status(), 6)
+            pe.engaged = True
+            self.assertEqual(pe._send_fail_status(), 5)
+        pause_ev = threading.Event(); pause_ev.set()
+        r_p = SimpleNamespace(cancel_ev=threading.Event(), pause_ev=pause_ev, _step_quick_edge_item=lambda *_a: self.fail("must not step while paused"))
+        self.assertEqual(step_quick_wp_checked(r_p, [], 0, "Den", None, True, True), ("paused", 0))
+        self.assertEqual(quick_wp_call_status(threading.Event(), {"success": False, "status": "cancelled"}, pause_ev), "paused")
+        drv_cxl = {"success": False, "status": "cancelled"}
+        self.assertEqual(quick_wp_call_status(threading.Event(), drv_cxl), "fault")
+        self.assertEqual(corner_recovery_status(threading.Event(), drv_cxl), "fault")
+        rec = []
+        ms = MissionStripesMixin.__new__(MissionStripesMixin)
+        ms._skip_orphan_stripe_rotate = lambda *_a: False
+        ms._keep_motors_after_rotate = lambda *_a: True
+        ms._record_tracker_from_status = lambda *_a: None
+        ms._post_rotate_stop_check = lambda *_a: None
+        ms._handle_stripe_rotate_fault = lambda *_a: (rec.append(True), False)[1]
+        ms.mgr = SimpleNamespace(call_driver=lambda *_a, **_kw: drv_cxl, get_live_state=lambda **_kw: {"status": {}})
+        self.assertFalse(ms._exec_stripe_rotate({"tracker": None}, {"idx": 0}, [{}], {"yaw": 0.0}, {}, "Den"))
+        self.assertEqual(rec, [True])

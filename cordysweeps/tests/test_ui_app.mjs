@@ -5279,15 +5279,30 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   const tb = apCtx.getEl('toast_box');
   tb.parentElement = apCtx.sandbox.document.body;
   assert.equal(apCtx.sandbox.toastHostEl(), apCtx.sandbox.document.body);
-  // trapFallbackModalTab wraps Shift+Tab from first element to last element
+  // trapFallbackModalTab wraps Shift+Tab from first element to last element and includes summary & visible toast close button
   let tabWrapped = false;
+  let capturedSel = '';
   const lastBtn = apCtx.getEl('btn_calib_cancel');
-  dlg.querySelectorAll = () => [ccBtn, lastBtn];
+  const tClose = apCtx.getEl('btn_toast_close');
+  tb.hidden = false; tb.parentElement = apCtx.sandbox.document.body;
+  tClose.disabled = false; tClose.hidden = false; tClose.style = {}; tClose.parentElement = tb;
+  dlg.querySelectorAll = (sel) => { capturedSel = sel; return [ccBtn, lastBtn]; };
   dlg.contains = () => true;
+  const focEls = apCtx.sandbox.fallbackFocusableEls(dlg);
+  assert.match(capturedSel, /\bsummary\b/);
+  assert.ok(focEls.includes(tClose));
   apCtx.sandbox.document.activeElement = ccBtn;
-  lastBtn.focus = () => { tabWrapped = true; };
+  tClose.focus = () => { tabWrapped = true; };
   apCtx.sandbox.trapFallbackModalTab({ key: 'Tab', shiftKey: true, preventDefault: () => {} }, dlg);
   assert.equal(tabWrapped, true);
+  // setFallbackModalInert includes #api_banner and #err_banner
+  const inertSeen = [];
+  const origQsa = apCtx.sandbox.document.querySelectorAll;
+  apCtx.sandbox.document.querySelectorAll = (sel) => { inertSeen.push(sel); return []; };
+  apCtx.sandbox.setFallbackModalInert(true);
+  apCtx.sandbox.document.querySelectorAll = origQsa;
+  assert.match(inertSeen[0], /#api_banner/);
+  assert.match(inertSeen[0], /#err_banner/);
   apCtx.sandbox.hideCalibDialog(dlg);
   assert.deepEqual(removedAttrs, ['data-fallback-open', 'role', 'aria-modal']);
   assert.equal(dlg.style.display, 'none');
