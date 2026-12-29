@@ -73,6 +73,8 @@ def _handle_get(node, path: str, query: str = ""):
 
 
 def _uart_recover_resp(node) -> dict:
+    if getattr(getattr(node, "backend", None), "uses_nav2_controller", False):
+        return {"success": False, "message": "UART recovery is not supported on ros2_cmd_vel backend"}
     ok = node._recover_uart_link(request_esp=True)
     return {
         "success": bool(ok), "uart_recoveries": node.uart_recoveries,

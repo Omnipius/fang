@@ -359,6 +359,7 @@
     <div class="form-stack">
       <label class="menu-field">Name<input id="rd_name" type="text" class="dlg-input" placeholder="Upstairs Vacuum" required></label>
       <label class="menu-field">Model Preset<select id="rd_model"></select></label>
+      <label class="menu-field">Transport Backend<select id="rd_backend"><option value="esp32_bridge">ESP32 Bridge (TCP:9100)</option><option value="ros2_cmd_vel">ROS 2 /cmd_vel</option></select></label>
       <label class="menu-field">Host / IP<input id="rd_host" type="text" class="dlg-input" placeholder="neato-vacuum.local" required></label>
       <label class="menu-field">Port<input id="rd_port" type="number" min="1" max="65535" value="9100" required></label>
       <label class="menu-field">Bridge Switch Entity (optional)<input id="rd_switch" type="text" class="dlg-input" placeholder="switch.neato_vacuum_nav2_bridge"></label>

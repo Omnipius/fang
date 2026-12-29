@@ -879,6 +879,7 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   raw_clean_motor_mask = 0;
   clear_aux();
   rear_clear_until_ms = 0;
+  rear_clear_recovery_cmd.clear();
   analog_refresh_pending = false;
   side_graze_until_ms = 0;
   retract_hold_until_ms = 0;
@@ -1190,6 +1191,7 @@ inline void reset_auto_state() {
   side_graze_emit_ms = 0;
   last_reverse_ms = 0;
   rear_clear_until_ms = 0;
+  rear_clear_recovery_cmd.clear();
   rear_clear_cooldown_ms = 0;
   forward_snag_cooldown_ms = 0;
   drop_clear_is_fwd = true;

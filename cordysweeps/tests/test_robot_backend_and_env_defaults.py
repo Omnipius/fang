@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Omnipius
 """Tests for per-robot backend selection, env shape defaults, and upfront ros2_cmd_vel guards."""
 
+import json
 import os
 import tempfile
 import unittest
@@ -15,10 +16,13 @@ install_ros_stubs()
 import robot_profiles as rp
 import robot_profiles_helpers as rph
 import robot_tuning_env as rte
+from driver.esp_transport import EspTransportMixin
+from driver.internal_http import _uart_recover_resp
 from driver.mapping_lifecycle_helpers import dry_run_mapping_status
 from kinematics_calibrator import KinematicsCalibrator
 from kinematics_calibrator_helpers import apply_env_kinematics_defaults
 from web import routes_control_helpers as rch
+from web import routes_robots as rr
 from web import standby_helpers as sh
 from web.mapping_mixin import MappingManagerMixin
 
@@ -29,24 +33,28 @@ class RobotBackendAndEnvDefaultsTests(unittest.TestCase):
         self.assertEqual(KinematicsCalibrator._resolve_stop_dist(3, 3), 3)
         self.assertEqual(KinematicsCalibrator._resolve_stop_dist(3, None), 1)
 
-    def test_ros2_cmd_vel_blocks_mapping_and_autocal_upfront(self):
+    def test_ros2_cmd_vel_blocks_mapping_autocal_and_uart_recover(self):
         mgr = object.__new__(MappingManagerMixin)
         mgr.is_running = MagicMock(return_value=True)
         mgr.stop_stack = MagicMock()
         mgr._spawn_stack_if_idle = MagicMock()
         with patch("web.standby_helpers._is_ros2_cmd_vel_backend", return_value=True):
-            res = mgr.start_mapping(mode="manual")
-            self.assertFalse(res["success"])
+            self.assertFalse(mgr.start_mapping(mode="manual")["success"])
             mgr.stop_stack.assert_not_called()
             mgr._spawn_stack_if_idle.assert_not_called()
             cal_res = rch._do_auto_cal_start_locked(mgr, None, None)
-            self.assertFalse(cal_res["success"])
-            self.assertEqual(cal_res["_status"], 409)
-        dry = dry_run_mapping_status(SimpleNamespace(uses_nav2_controller=True, is_slam_active=lambda: True))
-        self.assertFalse(dry["success"])
-        self.assertFalse(dry["slam_active"])
-        dry_ok = dry_run_mapping_status(SimpleNamespace(uses_nav2_controller=False, is_slam_active=lambda: True))
+            self.assertEqual((cal_res["success"], cal_res["_status"]), (False, 409))
+            rec_res = sh.do_uart_recover(mgr)
+            self.assertEqual((rec_res["success"], rec_res["_status"]), (False, 409))
+        dry_blocked = dry_run_mapping_status(SimpleNamespace(backend=SimpleNamespace(uses_nav2_controller=True), is_slam_active=lambda: True))
+        self.assertEqual((dry_blocked["success"], dry_blocked["slam_active"]), (False, False))
+        dry_ok = dry_run_mapping_status(SimpleNamespace(backend=SimpleNamespace(uses_nav2_controller=False), is_slam_active=lambda: True))
         self.assertTrue(dry_ok["success"])
+        tx = SimpleNamespace(backend=SimpleNamespace(uses_nav2_controller=True), last_error="", _wait_uart_tier1=MagicMock())
+        self.assertFalse(EspTransportMixin._recover_uart_link(tx, request_esp=True))
+        self.assertIn("ros2_cmd_vel", tx.last_error)
+        tx._wait_uart_tier1.assert_not_called()
+        self.assertFalse(_uart_recover_resp(tx)["success"])
 
     def test_env_round_shape_defaults_and_run_sh_d3_guards(self):
         k_round = {"chassis_shape": "d_shape", "wheel_base_m": 0.2555, "wall_sensor": "right", "brush_width_m": 0.28, "blind_sectors_deg": [[248, 258]]}
@@ -57,15 +65,15 @@ class RobotBackendAndEnvDefaultsTests(unittest.TestCase):
         with open(os.path.join(os.path.dirname(__file__), "..", "run.sh"), encoding="utf-8") as f:
             run_sh = f.read()
         self.assertIn('if [ -z "${_CS_NORM}" ] || [ "${_CS_NORM}" = "d_shape" ]; then', run_sh)
-        self.assertIn("(.wheel_base_m | tonumber) != 0.255", run_sh)
-        self.assertIn("(.chassis_radius_m | tonumber) != 0.168", run_sh)
-        self.assertIn("(.brush_offset_x_m | tonumber) != 0.105", run_sh)
-        self.assertIn("(.brush_width_m | tonumber) != 0.28", run_sh)
-        self.assertIn('(.wall_sensor | tostring | ascii_downcase) != "right"', run_sh)
+        self.assertIn("(.wheel_base_m | tonumber?) as $n | if $n != null and $n != 0.255", run_sh)
+        self.assertIn("(.chassis_radius_m | tonumber?) as $n | if $n != null and $n != 0.168", run_sh)
+        self.assertIn("(.brush_offset_x_m | tonumber?) as $n | if $n != null and $n != 0.105", run_sh)
+        self.assertIn("(.brush_width_m | tonumber?) as $n | if $n != null and $n != 0.28", run_sh)
+        self.assertIn('gsub("^\\\\s+|\\\\s+$"; "") | ascii_downcase', run_sh)
 
     def test_per_robot_backend_validation_env_and_active_lookup(self):
         with tempfile.TemporaryDirectory() as tmp:
-            r_d8 = rp.create_robot({"name": "D8 Bot", "model": "neato_d8_d10"}, data_dir=tmp)
+            r_d8 = rp.create_robot({"name": "D8 Bot", "model": "neato_d8_d10", "robot_backend": "   "}, data_dir=tmp)
             self.assertEqual(r_d8["robot_backend"], "ros2_cmd_vel")
             r_d3 = rp.create_robot({"name": "D3 Bot", "model": "neato_d3_d7", "robot_backend": "fang_esp32"}, data_dir=tmp)
             self.assertEqual(r_d3["robot_backend"], "esp32_bridge")
@@ -75,16 +83,34 @@ class RobotBackendAndEnvDefaultsTests(unittest.TestCase):
                 rte.validate_robot_backend("invalid_backend")
             with self.assertRaises(ValueError):
                 rte.validate_robot_backend(123)
-            self.assertEqual(rte.validate_robot_backend(""), "esp32_bridge")
+            self.assertEqual(rte.validate_robot_backend("", "neato_d8_d10"), "ros2_cmd_vel")
             rp.activate_robot(r_d8["id"], data_dir=tmp, persist_kin=False)
+            self.assertEqual(rp.update_robot(r_d8["id"], {"robot_backend": ""}, data_dir=tmp)["robot_backend"], "ros2_cmd_vel")
             with patch.dict(os.environ, {"NEATO_ROBOT_BACKEND": "esp32_bridge"}, clear=False):
                 self.assertEqual(rte.active_robot_backend(data_dir=tmp), "ros2_cmd_vel")
-            updated = rp.update_robot(r_d8["id"], {"model": "neato_d3_d7"}, data_dir=tmp)
-            self.assertEqual(updated["robot_backend"], "esp32_bridge")
-            re_d8 = rp.update_robot(r_d8["id"], {"model": "neato_d8_d10"}, data_dir=tmp)
-            self.assertEqual(re_d8["robot_backend"], "ros2_cmd_vel")
+            self.assertEqual(rp.update_robot(r_d8["id"], {"model": "neato_d3_d7"}, data_dir=tmp)["robot_backend"], "esp32_bridge")
+            self.assertEqual(rp.update_robot(r_d8["id"], {"model": "neato_d8_d10", "robot_backend": "   "}, data_dir=tmp)["robot_backend"], "ros2_cmd_vel")
             with patch("robot_tuning_env.active_robot_backend", return_value="ros2_cmd_vel"):
                 self.assertTrue(sh._is_ros2_cmd_vel_backend())
+
+    def test_preset_sync_standby_reset_and_caller_environ(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rp.create_robot({"name": "Default", "model": "neato_d3_d7"}, data_dir=tmp)
+            rp.apply_preset_kinematics("neato_d8_d10", data_dir=tmp)
+            self.assertEqual(rp.get_active_robot(data_dir=tmp)["robot_backend"], "ros2_cmd_vel")
+            rp.apply_preset_kinematics("neato_d3_d7", data_dir=tmp)
+            self.assertEqual(rp.get_active_robot(data_dir=tmp)["robot_backend"], "esp32_bridge")
+            rpath = os.path.join(tmp, "robots.json")
+            with open(rpath, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            raw["robots"][0].pop("robot_backend", None)
+            with open(rpath, "w", encoding="utf-8") as f:
+                json.dump(raw, f)
+            with patch.dict(os.environ, {"NEATO_ROBOT_BACKEND": "esp32_bridge"}, clear=False):
+                self.assertEqual(rte.active_robot_backend(data_dir=tmp, environ={"NEATO_ROBOT_BACKEND": "ros2_cmd_vel"}), "ros2_cmd_vel")
+        mgr = SimpleNamespace(_robot_target_synced=True, robot_host="h", robot_port=9100, bridge_switch_entity="", robot_backend="esp32_bridge", _standby_gen=0, last_known_fuel_pct=88.0, last_known_raw_fuel_pct=90.0, last_known_ext_pwr=1, last_known_charging=1, _ha_standby_ts=1.0, _tcp_standby_ts=1.0, _dock_snap_ext_pwr=1, standby_fuel_live=True, robot_name="Bot", suction_preset="normal")
+        rr._sync_active_mgr_fields(mgr, None, {"name": "Bot", "host": "h", "port": 9100, "bridge_switch_entity": "", "model": "neato_d8_d10", "robot_backend": "ros2_cmd_vel", "tuning": {}})
+        self.assertEqual((mgr.robot_backend, mgr.last_known_fuel_pct, mgr.standby_fuel_live), ("ros2_cmd_vel", None, False))
 
 
 if __name__ == "__main__":

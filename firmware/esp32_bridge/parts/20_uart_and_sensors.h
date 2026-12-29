@@ -803,10 +803,11 @@ inline void parse_accel(const std::string &payload) {
   }
 }
 
-inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::string &payload) {
-  analog_refresh_pending = false;
+inline bool parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::string &payload) {
   uint32_t now_ms = esphome::millis();
   bool cliff_tripped = false;
+  bool seen_left_drop = false;
+  bool seen_right_drop = false;
   const char *p = payload.c_str();
   while (*p) {
     const char *nl = strchr(p, '\n');
@@ -831,19 +832,28 @@ inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::
                (ll > 13 && strncmp(lp, "LeftDropInMM,", 13) == 0)) {
       size_t off = (strncmp(lp, "LeftDropInMM,", 13) == 0) ? 13 : (strncmp(lp, "DropSensorLeft,mm,", 18) == 0 ? 18 : 19);
       float v = 0.0f;
-      if (!cliff_tripped && parse_finite_float(lp + off, v)) cliff_tripped = handle_cliff_sensor(uart, 'L', v, now_ms);
+      if (parse_finite_float(lp + off, v)) {
+        seen_left_drop = true;
+        if (!cliff_tripped) cliff_tripped = handle_cliff_sensor(uart, 'L', v, now_ms);
+      }
     } else if ((ll > 19 && strncmp(lp, "DropSensorRight,mm,", 19) == 0) ||
                (ll > 20 && strncmp(lp, "DropSensorRightInMM,", 20) == 0) ||
                (ll > 14 && strncmp(lp, "RightDropInMM,", 14) == 0)) {
       size_t off = (strncmp(lp, "RightDropInMM,", 14) == 0) ? 14 : (strncmp(lp, "DropSensorRight,mm,", 19) == 0 ? 19 : 20);
       float v = 0.0f;
-      if (!cliff_tripped && parse_finite_float(lp + off, v)) cliff_tripped = handle_cliff_sensor(uart, 'R', v, now_ms);
+      if (parse_finite_float(lp + off, v)) {
+        seen_right_drop = true;
+        if (!cliff_tripped) cliff_tripped = handle_cliff_sensor(uart, 'R', v, now_ms);
+      }
     }
     if (!nl) break;
     p = nl + 1;
   }
+  bool both_drops_seen = seen_left_drop && seen_right_drop;
+  if (both_drops_seen) analog_refresh_pending = false;
   maybe_stop_clean_motors_on_pwr();
   handle_dock_power_check(uart);
+  return both_drops_seen;
 }
 
 inline void clear_lds_scan_cache() {
@@ -1506,9 +1516,9 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
       payload.find("LeftDropInMM") != std::string::npos ||
       payload.find("WallSensor") != std::string::npos) {
     uart_bad_resp_streak = 0;
-    last_analog_ms = esphome::millis();
+    bool both_drops_seen = parse_analog_sensors(uart, payload);
     fast_cycles_since_analog = 0;
-    parse_analog_sensors(uart, payload);
+    last_analog_ms = (analog_refresh_pending && !both_drops_seen) ? 0 : esphome::millis();
     if (wait_state == WAIT_ANALOG) wait_state = WAIT_NONE;
     return;
   }

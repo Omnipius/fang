@@ -154,6 +154,12 @@ def _is_ros2_cmd_vel_backend() -> bool:
     return active_robot_backend() == "ros2_cmd_vel"
 
 
+def do_uart_recover(mgr) -> dict:
+    if _is_ros2_cmd_vel_backend():
+        return {"success": False, "message": "UART recovery is not supported on ros2_cmd_vel backend", "_status": 409}
+    return mgr.call_driver("POST", "/internal/uart_recover", {}, 35.0)
+
+
 def _default_tcp_standby(sw: str) -> bool:
     from web.config import SUPERVISOR_TOKEN
     return bool(SUPERVISOR_TOKEN) and sw == ""

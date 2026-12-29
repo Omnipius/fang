@@ -490,7 +490,7 @@ async def h_undock(request):
     from web.routes_control import run_reserved_bridge_op; c = _ctx(request); return await run_reserved_bridge_op(c, "undock", lambda: c["mgr"].call_driver("POST", "/internal/undock", None, 35.0))
 
 
-async def h_uart_recover(request): return await json_bg(_ctx(request)["mgr"].call_driver, "POST", "/internal/uart_recover", {}, 35.0)
+async def h_uart_recover(request): from web.standby_helpers import do_uart_recover; return await json_bg(do_uart_recover, _ctx(request)["mgr"])
 async def h_error_clear(request): c = _ctx(request); return await json_bg(c["clear_errors"], c["mgr"], c["mission"])
 async def h_calibration(request):
     from web.routes_robots import calibration_status_with_auto; c = _ctx(request); return await json_bg(calibration_status_with_auto, c["mgr"], c["calibrator"])

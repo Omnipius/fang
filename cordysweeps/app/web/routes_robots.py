@@ -88,23 +88,24 @@ def _reset_standby_cache(mgr) -> None:
     mgr.standby_fuel_live = False
 
 
-def _target_changed(mgr, host, port, sw) -> bool:
-    if not getattr(mgr, "_robot_target_synced", False):
-        return False
-    return (getattr(mgr, "robot_host", None), getattr(mgr, "robot_port", None), getattr(mgr, "bridge_switch_entity", None)) != (host, port, sw)
+def _target_changed(mgr, host, port, sw, backend) -> bool:
+    if not getattr(mgr, "_robot_target_synced", False): return False
+    return (getattr(mgr, "robot_host", None), getattr(mgr, "robot_port", None), getattr(mgr, "bridge_switch_entity", None), getattr(mgr, "robot_backend", None)) != (host, port, sw, backend)
+
+
+def _resolved_robot_target(mgr, robot: dict) -> tuple:
+    from robot_tuning_env import normalize_robot_backend
+    return (robot.get("host", getattr(mgr, "robot_host", "")), safe_robot_port(robot.get("port"), safe_robot_port(getattr(mgr, "robot_port", 9100))), str(robot.get("bridge_switch_entity") or "").strip(), normalize_robot_backend(robot.get("robot_backend"), robot.get("model", "")))
 
 
 def _sync_active_mgr_fields(mgr, calibrator, robot: dict, clear_draft: bool = False) -> None:
     _sync_calibrator_target(calibrator, robot, clear_draft=clear_draft)
-    if not isinstance(robot, dict):
-        return
-    host, port, sw = robot.get("host", getattr(mgr, "robot_host", "")), safe_robot_port(robot.get("port"), safe_robot_port(getattr(mgr, "robot_port", 9100))), str(robot.get("bridge_switch_entity") or "").strip()
-    if _target_changed(mgr, host, port, sw):
-        _reset_standby_cache(mgr)
-    mgr.robot_host, mgr.robot_port, mgr.bridge_switch_entity, mgr._robot_target_synced = host, port, sw, True
+    if mgr is None or not isinstance(robot, dict): return
     from robot_profiles_helpers import sync_mqtt_robot_name
-    sync_mqtt_robot_name(mgr, robot.get("name"))
-    _forward_suction_preset(mgr, (robot.get("tuning") or {}).get("suction_preset"))
+    host, port, sw, backend = _resolved_robot_target(mgr, robot)
+    if _target_changed(mgr, host, port, sw, backend): _reset_standby_cache(mgr)
+    mgr.robot_host, mgr.robot_port, mgr.bridge_switch_entity, mgr.robot_backend, mgr._robot_target_synced = host, port, sw, backend, True
+    sync_mqtt_robot_name(mgr, robot.get("name")); _forward_suction_preset(mgr, (robot.get("tuning") or {}).get("suction_preset"))
 
 
 def _calib_write_busy_msg(mgr, mission, calibrator) -> str:
@@ -436,10 +437,7 @@ def _calib_manual_locked(mgr, mission, calibrator, body: dict) -> dict:
 def _calib_preset_locked(mgr, mission, calibrator, model: str) -> tuple:
     def _do():
         mid, saved = apply_preset_kinematics(model)
-        active = get_active_robot()
-        if calibrator is not None and isinstance(active, dict):
-            _apply_cal_target_fields(calibrator, active, clear_draft=False)
-        _forward_suction_preset(mgr, (active.get("tuning") or {}).get("suction_preset"))
+        _sync_active_mgr_fields(mgr, calibrator, get_active_robot(), clear_draft=False)
         return mid, saved
     return _run_calib_write_locked(mgr, mission, calibrator, _do, clear_draft=True, clear_msg="Loaded model preset defaults")
 

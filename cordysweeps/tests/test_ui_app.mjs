@@ -4661,4 +4661,38 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.equal(tcCtx.getEl('tuning_status').innerText, 'Fresh open');
   tcCtx.sandbox.clearTuningCommitForRobot('bot_a');
   assert.equal(vm.runInContext('lastTuningCommit', tcCtx.sandbox), null);
+  // HTTP 200 { success: false } and empty {} keep tuningLoaded false and do not wipe model defaults
+  tcCtx.sandbox.applyOpenedTuning({ success: false, message: 'Missing' }, { id: 'bot_a', tuning: {} });
+  assert.equal(vm.runInContext('tuningLoaded', tcCtx.sandbox), false);
+  tcCtx.sandbox.applyFreshOpenedTuning({}, { id: 'bot_a', tuning: {} }, 0);
+  assert.equal(vm.runInContext('tuningLoaded', tcCtx.sandbox), false);
+  // In-flight pre-reset tuning PATCH is invalidated by clearTuningCommitForRobot
+  let resolveLateSave;
+  const ivCtx = loadAppSandbox((url, opt) => {
+    if (url.endsWith('/tuning') && opt?.method === 'PATCH') return new Promise((r) => { resolveLateSave = r; });
+    if (url.endsWith('/tuning')) return Promise.resolve({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.2 }, model_defaults: { max_linear_vel: 0.2 } }) });
+    if (url === 'api/robots') return Promise.resolve({ ok: true, json: async () => ({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d3_d7', robot_backend: 'esp32_bridge', tuning: { max_linear_vel: 0.2 } }], models: [{ id: 'neato_d3_d7', label: 'D3' }, { id: 'neato_d8_d10', label: 'D8' }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }) });
+    return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
+  });
+  await ivCtx.sandbox.openTuningModal();
+  ivCtx.getEl('tn_max_linear_vel').value = '0.33';
+  const lateP = ivCtx.sandbox.saveTuningModal();
+  ivCtx.sandbox.closeTuningModal();
+  ivCtx.sandbox.clearTuningCommitForRobot('bot_a');
+  await ivCtx.sandbox.openTuningModal();
+  ivCtx.getEl('tuning_status').innerText = 'Preset loaded';
+  resolveLateSave({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.33 } }) });
+  await lateP;
+  assert.equal(ivCtx.getEl('tuning_status').innerText, 'Preset loaded');
+  assert.equal(vm.runInContext('lastTuningCommit', ivCtx.sandbox), null);
+  // Robot modal backend selector, warning copy, and clearTuningCommitForRobot on uncommitted active mismatch
+  ivCtx.sandbox.openRobotModal(true);
+  assert.equal(ivCtx.getEl('rd_backend').value, 'esp32_bridge');
+  ivCtx.getEl('rd_model').value = 'neato_d8_d10';
+  ivCtx.sandbox.onRobotModelSelectChange();
+  assert.equal(ivCtx.getEl('rd_backend').value, 'ros2_cmd_vel');
+  assert.match(ivCtx.sandbox.modelPresetResetMsg({ model: 'neato_d3_d7' }, { model: 'neato_d8_d10' }), /transport backend/);
+  vm.runInContext('recordTuningCommit("bot_a", { max_linear_vel: 0.28 }, "Saved")', ivCtx.sandbox);
+  ivCtx.sandbox.applyRobotSaveRes({ success: true, active_robot: 'other_bot', robots: [] }, 'bot_a', 0, true);
+  assert.equal(vm.runInContext('lastTuningCommit', ivCtx.sandbox), null);
 });

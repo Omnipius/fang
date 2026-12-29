@@ -18,7 +18,7 @@ from robot_profiles_helpers import (
     require_model_id, save_kin_for_dir, validate_default_floor,
     validate_robot_host, validate_robot_name, validate_robot_port,
 )
-from robot_tuning_env import normalize_robot_backend, resolve_create_robot_backend, sync_backend_on_model_change, validate_robot_backend
+from robot_tuning_env import apply_backend_meta_update, normalize_robot_backend, resolve_create_robot_backend, sync_backend_on_model_change
 from web.paths import get_active_floor_id, get_data_dir
 
 _ROBOTS_LOCK = threading.Lock()
@@ -214,8 +214,8 @@ def _load_or_seed_locked(data_dir: str = None) -> tuple[str, dict]:
     return p, data
 
 
-def _normalized_robot_snap(r: dict) -> dict:
-    snap = copy.deepcopy(r); snap["robot_backend"] = normalize_robot_backend(snap.get("robot_backend"), snap.get("model", ""))
+def _normalized_robot_snap(r: dict, environ=None) -> dict:
+    snap = copy.deepcopy(r); snap["robot_backend"] = normalize_robot_backend(snap.get("robot_backend"), snap.get("model", ""), environ=environ)
     snap["tuning"] = normalize_tuning(snap.get("tuning"), snap.get("model", "neato_d3_d7"))
     return snap
 
@@ -230,8 +230,8 @@ def list_robots(data_dir: str = None) -> dict:
     with _ROBOTS_LOCK:
         _, data = _load_or_seed_locked(data_dir)
         return {"active_robot": _active_robot_entry(data)["id"], "robots": [_normalized_robot_snap(r) for r in data["robots"]], "models": model_preset_list(), "tuning_schema": copy.deepcopy(list(TUNING_SCHEMA))}
-def get_active_robot(data_dir: str = None) -> dict:
-    with _ROBOTS_LOCK: return _normalized_robot_snap(_active_robot_entry(_load_or_seed_locked(data_dir)[1]))
+def get_active_robot(data_dir: str = None, environ=None) -> dict:
+    with _ROBOTS_LOCK: return _normalized_robot_snap(_active_robot_entry(_load_or_seed_locked(data_dir)[1]), environ=environ)
 def active_robot_env(data_dir: str = None) -> dict:
     """Return env var overrides for the active robot profile (empty if unavailable)."""
     try: return build_robot_env(get_active_robot(data_dir)) if has_robots_file(data_dir) else {}
@@ -294,7 +294,7 @@ def create_robot(payload: dict, data_dir: str = None) -> dict:
         return _normalized_robot_snap(entry)
 
 
-_META_SETTERS = {"name": _validate_name, "model": _require_model_id, "robot_backend": validate_robot_backend, "host": _validate_host, "port": _validate_port, "bridge_switch_entity": lambda v: str(v or "").strip()[:120]}
+_META_SETTERS = {"name": _validate_name, "model": _require_model_id, "host": _validate_host, "port": _validate_port, "bridge_switch_entity": lambda v: str(v or "").strip()[:120]}
 
 
 def _apply_floor_meta_update(r: dict, payload: dict, data_dir: str = None) -> None:
@@ -311,6 +311,7 @@ def _apply_robot_meta_updates(r: dict, payload: dict, data_dir: str = None) -> b
         if k in payload:
             r[k] = fn(payload[k])
     _apply_floor_meta_update(r, payload, data_dir)
+    apply_backend_meta_update(r, payload)
     return _sync_model_preset_on_change(r, prev_model, payload)
 
 
@@ -422,8 +423,9 @@ def sync_active_robot_kinematics(saved_kin: dict, model: str = None, data_dir: s
 def _save_and_sync_locked(p: str, data: dict, kin: dict, model: str = None, tuning: dict = None, data_dir: str = None) -> dict:
     from robot_profiles_helpers import write_robots_and_kinematics
     r = _active_robot_entry(data)
+    prev_model = r.get("model", "")
     r["kinematics"], r["updated_at"] = copy.deepcopy(kin), _utc_now()
-    if model and model in VACUUM_MODEL_PRESETS: r["model"] = model
+    if model and model in VACUUM_MODEL_PRESETS: r["model"] = model; sync_backend_on_model_change(r, prev_model, model, {})
     if isinstance(tuning, dict): r["tuning"] = copy.deepcopy(tuning)
     saved = write_robots_and_kinematics(_atomic_write, save_kinematics, p, data, kin, data_dir)
     r["kinematics"] = copy.deepcopy(saved)

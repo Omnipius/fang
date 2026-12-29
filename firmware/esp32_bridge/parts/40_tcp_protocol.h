@@ -264,7 +264,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     edge_hold_rem_m = 0.0f;
     rotating_in_place = false;
     pending_motor_update = false;
-    rear_clear_until_ms = 0;
+    rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear(); analog_refresh_pending = false;
     clear_aux_wheel_cmds();
     lds_post_stop_scans = 0;
     lds_axis_prev_valid = false;
@@ -275,7 +275,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (line == "#STOP") {
     last_motion_ms = esphome::millis();
-    rear_clear_until_ms = 0;
+    rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear(); analog_refresh_pending = false;
     send_safe_stop(uart);
     emit_frame("#ACK STOP\x1A");
     return;
@@ -335,7 +335,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       side_graze_until_ms = 0;
       move_allow_rear_touch = false;
       pending_stop_wheels = false;
-      rear_clear_until_ms = 0;
+      rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear(); analog_refresh_pending = false;
       retract_hold_until_ms = 0;
       cliff_retract_hold_until_ms = 0;
       clear_aux_wheel_cmds();
@@ -363,7 +363,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       side_graze_until_ms = 0;
       move_allow_rear_touch = false;
       pending_stop_wheels = false;
-      rear_clear_until_ms = 0;
+      rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear(); analog_refresh_pending = false;
       retract_hold_until_ms = 0;
       cliff_retract_hold_until_ms = 0;
       clear_aux_wheel_cmds();
@@ -391,7 +391,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       ctrl_mode = MODE_MOVE;
       side_graze_until_ms = 0;
       pending_stop_wheels = false;
-      rear_clear_until_ms = 0;
+      rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear(); analog_refresh_pending = false;
       retract_hold_until_ms = 0;
       cliff_retract_hold_until_ms = 0;
       clear_aux_wheel_cmds();
@@ -417,7 +417,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       side_graze_until_ms = 0;
       move_allow_rear_touch = false;
       pending_stop_wheels = false;
-      rear_clear_until_ms = 0;
+      rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear(); analog_refresh_pending = false;
       retract_hold_until_ms = 0;
       cliff_retract_hold_until_ms = 0;
       clear_aux_wheel_cmds();
@@ -443,7 +443,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       side_graze_until_ms = 0;
       move_allow_rear_touch = false;
       pending_stop_wheels = false;
-      rear_clear_until_ms = 0;
+      rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear(); analog_refresh_pending = false;
       retract_hold_until_ms = 0;
       cliff_retract_hold_until_ms = 0;
       clear_aux_wheel_cmds();
@@ -482,7 +482,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       side_graze_until_ms = 0;
       move_allow_rear_touch = false;
       pending_stop_wheels = false;
-      rear_clear_until_ms = 0;
+      rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear(); analog_refresh_pending = false;
       retract_hold_until_ms = 0;
       cliff_retract_hold_until_ms = 0;
       clear_aux_wheel_cmds();
@@ -740,7 +740,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     vac_rearm_cnt = 0;
     brush_rearm_cnt = 0;
     side_brush_rearm_cnt = 0;
-    rear_clear_until_ms = 0;
+    rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear(); analog_refresh_pending = false;
     clear_aux();
     write_uart_line(uart, line);
     return;
@@ -764,7 +764,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (activates && reject_if_cliff_hold()) {
       if (!managed_mode) flush_standalone_rejected_stops(uart, final_off_mask, has_wheel_cmd && !wheel_nz && !cliff_retr);
       if (managed_wheel_stop && !cliff_retr) {
-        rear_clear_until_ms = 0;
+        rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear(); analog_refresh_pending = false;
         clear_aux_wheel_cmds();
         if (auto_mode) reset_auto_motion_for_raw_wheels();
         pending_stop_wheels = true;
@@ -773,7 +773,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     }
     if (managed_mode && ((final_on_mask & RAW_CLEAN_SIDE) != 0) && !cap_side_brush) {
       if (managed_wheel_stop && !cliff_retr) {
-        rear_clear_until_ms = 0;
+        rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear(); analog_refresh_pending = false;
         clear_aux_wheel_cmds();
         if (auto_mode) reset_auto_motion_for_raw_wheels();
         pending_stop_wheels = true;
@@ -784,7 +784,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (activates && (wheel_drops || raw_wheel_drop || is_docked_power())) {
       if (!managed_mode) flush_standalone_rejected_stops(uart, final_off_mask, has_wheel_cmd && !wheel_nz && !cliff_retr);
       if (managed_wheel_stop && !cliff_retr) {
-        rear_clear_until_ms = 0;
+        rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear(); analog_refresh_pending = false;
         clear_aux_wheel_cmds();
         if (auto_mode) reset_auto_motion_for_raw_wheels();
         pending_stop_wheels = true;
@@ -800,13 +800,13 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
         return;
       }
       if (is_wheel_stop && cliff_retr) {
-        rear_clear_until_ms = 0;
+        rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear(); analog_refresh_pending = false;
         clear_aux_wheel_cmds();
         if (auto_mode) reset_auto_motion_for_raw_wheels();
         return;
       }
       if (has_wheel_cmd) {
-        rear_clear_until_ms = 0;
+        rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear(); analog_refresh_pending = false;
         retract_hold_until_ms = 0;
         if (!cliff_hold_active(now_sm)) cliff_retract_hold_until_ms = 0;
         clear_aux_wheel_cmds();
@@ -838,12 +838,12 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       return;
     }
     if (is_wheel_stop && cliff_retr) {
-      rear_clear_until_ms = 0;
+      rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear(); analog_refresh_pending = false;
       clear_aux_wheel_cmds();
       return;
     }
     if (has_wheel_cmd) {
-      rear_clear_until_ms = 0;
+      rear_clear_until_ms = 0; rear_clear_recovery_cmd.clear(); analog_refresh_pending = false;
       retract_hold_until_ms = 0;
       if (!cliff_hold_active(now_sm)) cliff_retract_hold_until_ms = 0;
       clear_aux_wheel_cmds();

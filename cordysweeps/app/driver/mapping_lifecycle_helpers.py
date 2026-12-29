@@ -237,7 +237,7 @@ def send_mapping_teardown(ctrl) -> None:
 
 
 def dry_run_mapping_status(ctrl) -> dict:
-    if getattr(ctrl, "uses_nav2_controller", False):
+    if getattr(getattr(ctrl, "backend", None), "uses_nav2_controller", False):
         return {"success": False, "slam_active": False, "message": "Mapping is not supported on ros2_cmd_vel backend"}
     slam_ok = bool(ctrl.is_slam_active())
     return {"success": slam_ok, "slam_active": slam_ok, "message": "Mapping stack active (dry run)" if slam_ok else "slam_toolbox not active yet"}

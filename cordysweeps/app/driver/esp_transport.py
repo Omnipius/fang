@@ -467,32 +467,23 @@ class EspTransportMixin:
         self._auto_relocalize_if_drifted(force_global=False)
         self._clear_costmaps()
 
-    def _recover_uart_link(self, request_esp: bool = False) -> bool:
-        """Gracefully recover mainboard UART sync via Tier-1 ESP resync or Tier-2 bridge reconnect."""
-        self.get_logger().warning("[UART_RECOVER] Starting Tier-1 in-bridge UART recovery")
-        self.uart_fault_active = True
-        if self._wait_uart_tier1(request_esp):
-            self.uart_fault_active = False
-            self.uart_fault_ev.clear()
-            self.stalled_ev.clear()
-            self._wait_fresh_scan(timeout=4.0)
-            self._auto_relocalize_if_drifted(force_global=False)
-            self._clear_costmaps()
-            self.get_logger().info("[UART_RECOVER] Tier-1 recovery succeeded")
-            return True
-        if self.goal_cancel_ev.is_set():
-            self.uart_fault_active = False; self.vacuum_on = self.brush_on = self.side_brush_on = False
-            self.uart_fault_ev.clear()
-            return False
+    def _recover_uart_tier2(self) -> bool:
         self.get_logger().warning("[UART_RECOVER] Tier-1 failed; starting Tier-2 bridge reconnect")
         saved = (bool(self.vacuum_on), bool(self.brush_on), str(self.motion_profile or "transit"), list(self.amcl_pose), bool(getattr(self, "side_brush_on", False)))
         with self.ctrl_lock:
             try:
-                self._reconnect_bridge_tier2(*saved)
-                self.get_logger().info("[UART_RECOVER] Tier-2 reconnect succeeded")
-                return True
+                self._reconnect_bridge_tier2(*saved); self.get_logger().info("[UART_RECOVER] Tier-2 reconnect succeeded"); return True
             except Exception as exc:
-                self.last_error = f"UART link unrecoverable: {exc}"
-                self.get_logger().error(self.last_error)
-                self._handle_disconnect()
-                return False
+                self.last_error = f"UART link unrecoverable: {exc}"; self.get_logger().error(self.last_error); self._handle_disconnect(); return False
+    def _recover_uart_link(self, request_esp: bool = False) -> bool:
+        """Gracefully recover mainboard UART sync via Tier-1 ESP resync or Tier-2 bridge reconnect."""
+        if getattr(getattr(self, "backend", None), "uses_nav2_controller", False):
+            self.last_error = "UART recovery is not supported on ros2_cmd_vel backend"; return False
+        self.get_logger().warning("[UART_RECOVER] Starting Tier-1 in-bridge UART recovery"); self.uart_fault_active = True
+        if self._wait_uart_tier1(request_esp):
+            self.uart_fault_active = False; self.uart_fault_ev.clear(); self.stalled_ev.clear()
+            self._wait_fresh_scan(timeout=4.0); self._auto_relocalize_if_drifted(force_global=False); self._clear_costmaps()
+            self.get_logger().info("[UART_RECOVER] Tier-1 recovery succeeded"); return True
+        if self.goal_cancel_ev.is_set():
+            self.uart_fault_active = False; self.vacuum_on = self.brush_on = self.side_brush_on = False; self.uart_fault_ev.clear(); return False
+        return self._recover_uart_tier2()

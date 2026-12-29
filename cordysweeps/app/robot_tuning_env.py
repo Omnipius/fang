@@ -117,10 +117,10 @@ def _is_blank_backend(raw) -> bool:
     return raw is None or (isinstance(raw, str) and not raw.strip())
 
 
-def validate_robot_backend(raw) -> str:
+def validate_robot_backend(raw, model: str = "") -> str:
     """Validate an explicit robot_backend value for API creation or updates."""
     if _is_blank_backend(raw):
-        return normalize_robot_backend(None)
+        return normalize_robot_backend(None, model)
     if not isinstance(raw, str):
         raise ValueError("robot_backend must be 'esp32_bridge' or 'ros2_cmd_vel'")
     tok = _canon_backend_token(raw)
@@ -132,14 +132,20 @@ def validate_robot_backend(raw) -> str:
 def resolve_create_robot_backend(payload: dict, model: str) -> str:
     """Resolve robot_backend for create_robot from explicit payload or model/env default."""
     raw = payload.get("robot_backend")
-    if "robot_backend" in payload and raw not in (None, ""):
-        return validate_robot_backend(raw)
+    if "robot_backend" in payload and not _is_blank_backend(raw):
+        return validate_robot_backend(raw, model)
     return normalize_robot_backend(None, model)
+
+
+def apply_backend_meta_update(r: dict, payload: dict) -> None:
+    """Apply an explicit robot_backend update using the robot's effective model fallback."""
+    if "robot_backend" in payload:
+        r["robot_backend"] = validate_robot_backend(payload["robot_backend"], r.get("model", ""))
 
 
 def sync_backend_on_model_change(r: dict, prev_model: str, new_model: str, payload: dict) -> None:
     """Auto-align robot_backend when switching to/from neato_d8_d10 unless explicitly set."""
-    if "robot_backend" in payload and payload.get("robot_backend") not in (None, ""):
+    if "robot_backend" in payload and not _is_blank_backend(payload.get("robot_backend")):
         return
     if new_model == "neato_d8_d10":
         r["robot_backend"] = "ros2_cmd_vel"
@@ -153,7 +159,7 @@ def active_robot_backend(data_dir: str = None, environ=None) -> str:
     if has_robots_file(data_dir):
         try:
             from robot_profiles import get_active_robot
-            r = get_active_robot(data_dir)
+            r = get_active_robot(data_dir, environ=environ)
             return normalize_robot_backend(r.get("robot_backend"), r.get("model", ""), environ=environ)
         except Exception:
             pass
