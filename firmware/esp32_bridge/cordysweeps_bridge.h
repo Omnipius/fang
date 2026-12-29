@@ -2557,7 +2557,7 @@ inline void parse_charger(esphome::uart::UARTComponent *uart, const std::string 
   }
   if (raw_vext >= 0.0f || raw_ext >= 0) auto_power_polled = true;
   if (!analog_seen) {
-    if (raw_vext >= 0.0f) {
+    if (raw_vext >= 0.0f && raw_vext <= 100.0f) {
       apply_vext_hysteresis(raw_vext, raw_ext);
     } else if (raw_ext >= 0) {
       ext_pwr = (raw_ext == 1) ? 1 : 0;
@@ -2640,10 +2640,10 @@ inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::
     while (ll > 0 && (*lp == '\r' || *lp == ' ')) { lp++; ll--; }
     if (ll > 19 && strncmp(lp, "ExternalVoltage,mV,", 19) == 0) {
       float mv = 0.0f;
-      if (parse_finite_float(lp + 19, mv)) { apply_vext_hysteresis(mv * 0.001f); analog_seen = true; auto_power_polled = true; }
+      if (parse_finite_float(lp + 19, mv) && mv >= 0.0f && mv <= 100000.0f) { apply_vext_hysteresis(mv * 0.001f); analog_seen = true; auto_power_polled = true; }
     } else if (ll > 20 && strncmp(lp, "ExternalVoltageInmV,", 20) == 0) {
       float mv = 0.0f;
-      if (parse_finite_float(lp + 20, mv)) { apply_vext_hysteresis(mv * 0.001f); analog_seen = true; auto_power_polled = true; }
+      if (parse_finite_float(lp + 20, mv) && mv >= 0.0f && mv <= 100000.0f) { apply_vext_hysteresis(mv * 0.001f); analog_seen = true; auto_power_polled = true; }
     } else if (ll > 14 && strncmp(lp, "WallSensor,mm,", 14) == 0) {
       float v = 0.0f;
       if (parse_finite_float(lp + 14, v)) { wall_sensor_mm = v; wall_sensor_ms = now_ms; if (wall_sensor_side != 0) cap_wall_sensor = true; }
@@ -2792,35 +2792,41 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
     float px = (px_raw + py_raw * u) * inv_s;
     float py = (py_raw - px_raw * u) * inv_s;
     float by_body = py + laser_y_offset;
+    bool in_round_w = (!chassis_is_round) || (fabsf(by_body) <= (eff_hw - 0.005f));
     float eff_px = px;
     bool eff_fwd = (px > fb_x_min);
     if (chassis_is_round) {
       float bx_body = px + laser_x_offset;
-      float arc_x = sqrtf(fmaxf(0.0f, eff_hw * eff_hw - by_body * by_body));
+      float arc_x = in_round_w ? sqrtf(fmaxf(0.0f, eff_hw * eff_hw - by_body * by_body)) : 0.0f;
       eff_px = t_front + (bx_body - arc_x);
-      eff_fwd = (bx_body > 0.0f && eff_px > fb_x_min);
+      eff_fwd = (in_round_w && bx_body > 0.0f && eff_px > fb_x_min);
     }
+    const float x_chk = chassis_is_round ? eff_px : px;
+    const bool x_ok = (!chassis_is_round) || eff_fwd;
     if (fabsf(by_body) <= (eff_hw - 0.005f) && eff_fwd && eff_px < lds_scan_front_box_sym) {
       lds_scan_front_box_sym = eff_px;
     }
     float ry_pt = -side_s * (py + laser_y_offset);
-    float fb_wall_max = (px > fmaxf(0.06f, t_front - 0.105f)) ? (eff_hw - 0.022f) : (eff_hw - 0.004f);
+    float fb_wall_max = (x_chk > fmaxf(0.06f, t_front - 0.105f)) ? (eff_hw - 0.022f) : (eff_hw - 0.004f);
     if (eff_fwd && ry_pt <= fb_wall_max && ry_pt >= -(eff_hw + 0.010f)) {
       if (eff_px < lds_scan_front_box_nofit) lds_scan_front_box_nofit = eff_px;
+    }
+    float fit_wall_max = (chassis_is_round && lds_edge_fit_valid) ? (eff_hw - 0.005f) : fb_wall_max;
+    if (eff_fwd && ry_pt <= fit_wall_max && ry_pt >= -(eff_hw + 0.010f)) {
       bool on_side_wall = (lds_edge_fit_valid && wall_sensor_side != 0 && ry_pt > 0.05f &&
                            (ry_pt >= (lds_edge_fit_ry_zero + lds_edge_fit_slope * px) - 0.025f));
       if (!on_side_wall && eff_px < lds_scan_front_box_fit) lds_scan_front_box_fit = eff_px;
     }
-    if (wall_sensor_side != 0 && px >= intr_x_min && px <= intr_x_max &&
+    if (wall_sensor_side != 0 && x_ok && x_chk >= intr_x_min && x_chk <= intr_x_max &&
         ry_pt >= (eff_hw - 0.045f) && ry_pt <= (eff_hw - 0.002f)) {
       if (ry_pt <= (eff_hw - 0.004f)) lds_scan_fr_intrude_nofit++;
       if (lds_edge_fit_valid && ry_pt < (lds_edge_fit_ry_zero + lds_edge_fit_slope * px) - 0.022f) {
         lds_scan_fr_intrude_fit++;
       }
     }
-    if (wall_sensor_side != 0 && px >= step_x_min && px <= step_x_max &&
+    if (wall_sensor_side != 0 && x_ok && x_chk >= step_x_min && x_chk <= step_x_max &&
         ry_pt >= (eff_hw - 0.065f) && ry_pt <= (eff_hw + 0.012f)) {
-      if (!lds_scan_fr_step_nofit && px <= close_x_max && ry_pt <= (eff_hw - 0.004f)) {
+      if (!lds_scan_fr_step_nofit && x_chk <= close_x_max && ry_pt <= (eff_hw - 0.004f)) {
         step_hits_nofit++;
         if (step_hits_nofit >= 2) lds_scan_fr_step_nofit = true;
       }
@@ -3135,7 +3141,7 @@ inline void sniff_standalone_interlocks(esphome::uart::UARTComponent *uart, cons
   } else if (seen_left && seen_right) {
     raw_wheel_drop = false; wheel_drops = false;
   }
-  if (raw_vext >= 0.0f) {
+  if (raw_vext >= 0.0f && raw_vext <= 100.0f) {
     apply_vext_hysteresis(raw_vext, raw_ext);
   } else if (raw_ext >= 0) {
     ext_pwr = (raw_ext == 1) ? 1 : 0;

@@ -97,21 +97,24 @@ class DriverServicesMixin:
         self._set_fuel_value(ordered[len(ordered) // 2] if len(ordered) >= 3 else raw_fuel)
 
     def _ext_pwr_from_vext(self, vext_v: float, kv: dict):
-        if vext_v >= 10.0:
-            return 1
-        if vext_v < 5.0:
-            return 0
-        return int(kv["ExtPwrPresent"]) if "ExtPwrPresent" in kv else getattr(self, "ext_pwr", 0)
+        from battery_cal import parse_ext_pwr_flag
+        if vext_v >= 10.0: return 1
+        if vext_v < 5.0: return 0
+        flag = parse_ext_pwr_flag(kv.get("ExtPwrPresent"))
+        return getattr(self, "ext_pwr", 0) if flag is None else flag
+
+    def _apply_power_kv(self, kv: dict):
+        from battery_cal import parse_ext_pwr_flag, parse_vext_volts
+        vext = parse_vext_volts(kv.get("VExtV"))
+        if vext is not None: self.vext_v, self.ext_pwr = vext, self._ext_pwr_from_vext(vext, kv)
+        elif (flag := parse_ext_pwr_flag(kv.get("ExtPwrPresent"))) is not None: self.ext_pwr = flag
 
     def _apply_charging_kv(self, kv: dict):
-        if self.ext_pwr == 0:
-            self.charging_active = False
-        elif "ChargingActive" in kv:
-            self.charging_active = bool(int(float(kv["ChargingActive"])))
+        if self.ext_pwr == 0: self.charging_active = False
+        elif "ChargingActive" in kv: self.charging_active = bool(int(float(kv["ChargingActive"])))
     def _apply_charger_kv(self, kv: dict):
         if "FuelPercent" in kv: self._record_raw_fuel(float(kv["FuelPercent"]))
-        if "VExtV" in kv: self.vext_v, self.ext_pwr = float(kv["VExtV"]), self._ext_pwr_from_vext(float(kv["VExtV"]), kv)
-        elif "ExtPwrPresent" in kv: self.ext_pwr = int(kv["ExtPwrPresent"])
+        self._apply_power_kv(kv)
         self._apply_charging_kv(kv)
 
     def _compose_slam_offset_fields(self):

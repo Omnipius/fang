@@ -46,8 +46,9 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
     def test_standby_nav_disengage_stop_and_pose_commit_guards(self):
         idle_ms = SimpleNamespace(get_status=lambda: {"state": "idle"})
         sb_nav = SimpleNamespace(is_running=lambda: False, nav_state="standby", _nav_goal_gen=0, calibrator=None, stack_mode="standby", _nav_starting_cnt=0, _undock_cnt=0, docking_active=False)
-        self.assertEqual(bog.try_begin_nav_goal({"mgr": sb_nav, "mission": idle_ms, "calibrator": None}), (None, 0, None))
+        self.assertEqual(bog.try_begin_nav_goal({"mgr": sb_nav, "mission": idle_ms, "calibrator": None}), (None, -1, None))
         self.assertEqual(sb_nav.nav_state, "standby")
+        self.assertEqual(rch._nav_goal_locked({"mgr": sb_nav, "mission": idle_ms, "calibrator": None}, 1.0, 2.0, 0.0, False)["message"], "Connect bridge first")
         nav_stop_m = SimpleNamespace(is_running=lambda: False, nav_state="navigating", _nav_goal_gen=1, call_driver=MagicMock())
         self.assertFalse(nm.Nav2Manager.send_nav_goal(nav_stop_m, 1.0, 2.0, _nav_token=("standby", 1))["success"])
         self.assertEqual(nav_stop_m.nav_state, "standby")
@@ -56,7 +57,13 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         dis_mgr.disengage.assert_not_called()
         self.assertFalse(bog.disengage_result(False)["success"])
         self.assertFalse(bog.stop_disengage_result({"success": False, "bridge_switch_off_ok": False})["success"])
+        self.assertFalse(bog.estop_result({"success": False, "bridge_switch_off_ok": False})["success"])
         self.assertEqual(rch._stop_with_failsafe(SimpleNamespace(is_running=lambda: False), MagicMock(), MagicMock(), False)["message"], "Already stopped (standby)")
+        dock_spy = MagicMock()
+        fail_stop_mgr = SimpleNamespace(is_running=lambda: True, call_driver=lambda *_a, **_kw: {"success": False}, disengage=lambda: {"success": True, "bridge_switch_off_ok": True})
+        fail_stop_res = rch._stop_with_failsafe(fail_stop_mgr, MagicMock(), dock_spy, True)
+        self.assertTrue(fail_stop_res["disengaged"])
+        dock_spy.assert_not_called()
         ip_commits = []
         ip_mgr = SimpleNamespace(is_running=lambda: True, call_driver=lambda *_a, **_kw: {"success": False, "message": "rejected"}, _apply_initial_pose_sync=lambda *a: ip_commits.append(a))
         self.assertFalse(nm.Nav2Manager.publish_initial_pose(ip_mgr, 1.0, 2.0, 0.3)["success"])
@@ -71,8 +78,8 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         t = threading.Thread(target=_worker, daemon=True)
         t.start()
         with rc._DOCK_LOCK:
-            prev_t, prev_h = rc._DOCK_THREAD[0], rc._DOCK_HOLDER[0]
-            rc._DOCK_THREAD[0], rc._DOCK_HOLDER[0] = t, holder
+            prev_st = list(rc._DOCK_STATE)
+            rc._DOCK_STATE[:] = [t, holder, threading.Event()]
         try:
             mgr = SimpleNamespace(_nav_starting_cnt=0, _undock_cnt=0, docking_active=True, calibrator=None, stack_mode="nav", nav_state="idle")
             mission = SimpleNamespace(_starting=False, get_status=lambda: {"state": "idle"})
@@ -81,11 +88,16 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
             res = rc._start_dock_job(mgr, mission, "test", blocking=True)
             timer.join()
             self.assertEqual(res["message"], "existing done")
+            with rc._DOCK_LOCK:
+                cancel_ev = threading.Event()
+                cancel_ev.set()
+                rc._DOCK_STATE[:] = [t, holder, cancel_ev]
+            self.assertEqual(bog.reserve_dock_slot(mgr, mission)[2]["_status"], 409)
         finally:
             gate.set()
             t.join(timeout=2.0)
             with rc._DOCK_LOCK:
-                rc._DOCK_THREAD[0], rc._DOCK_HOLDER[0] = prev_t, prev_h
+                rc._DOCK_STATE[:] = prev_st
         ev = threading.Event()
         ev.set()
         t0 = time.monotonic()
@@ -101,11 +113,24 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
             rph.apply_env_shape_sensor_defaults(out)
         self.assertEqual((out["lds_lat_offset_m"], out["blind_sectors_deg"], out["laser_x_offset"]), (0.0, [], 0.0))
         raw_d = {"chassis_shape": "d_shape"}
-        rph.sync_unset_shape_lat_offset(raw_d, raw_d)
-        self.assertEqual(raw_d["lds_lat_offset_m"], 0.0135)
+        d_out = {"chassis_shape": "d_shape", "blind_sectors_deg": []}
+        rph.sync_unset_shape_lat_offset(d_out, raw_d)
+        self.assertEqual((d_out["lds_lat_offset_m"], d_out["blind_sectors_deg"]), (0.0135, [[248, 258], [294, 302]]))
+        rd_out = {"chassis_shape": "round", "d_half_w": 0.19, "chassis_radius_m": 0.175}
+        rph.prepare_kin_shape_transition(rd_out, "round", {"d_half_w": 0.19})
+        self.assertEqual(rd_out["chassis_radius_m"], 0.19)
+        self.assertTrue(rph._multi_robot_non_default({"active_robot": "upstairs", "robots": [{"id": "upstairs"}]}))
+        import battery_cal as bc_mod
+        self.assertIsNone(bc_mod.parse_vext_volts("nan"))
+        self.assertIsNone(bc_mod.parse_vext_volts("-1.0"))
+        self.assertEqual(bc_mod.parse_ext_pwr_flag("1.0"), 1)
+        self.assertIsNone(bc_mod.parse_ext_pwr_flag("bad"))
         tr_out = {"chassis_shape": "round", "corner_r": 0.17, "lds_lat_offset_m": 0.0135, "blind_sectors_deg": [[248, 258]]}
         rph.prepare_kin_shape_transition(tr_out, "d_shape", {"chassis_shape": "round"})
         self.assertEqual((tr_out["lds_lat_offset_m"], tr_out["blind_sectors_deg"]), (0.0, []))
+        tr_back = {"chassis_shape": "d_shape", "corner_r": 0.17, "lds_lat_offset_m": 0.0, "blind_sectors_deg": []}
+        rph.prepare_kin_shape_transition(tr_back, "round", {"chassis_shape": "d_shape"})
+        self.assertEqual((tr_back["lds_lat_offset_m"], tr_back["blind_sectors_deg"]), (0.0135, [[248, 258], [294, 302]]))
         self.assertAlmostEqual(sh._parse_raw_vext("4.97"), 4.97, places=4)
         self.assertIsNone(sh._parse_raw_vext("bad"))
         self.assertIsNone(sh._parse_raw_vext("-1.0"))

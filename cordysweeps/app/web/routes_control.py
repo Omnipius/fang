@@ -64,17 +64,15 @@ def build_mqtt_state(mgr, mission) -> dict:
 
 
 _DOCK_LOCK = threading.Lock()
-_DOCK_THREAD = [None]
-_DOCK_HOLDER = [None]
-_DOCK_CANCEL_EV = threading.Event()
+_DOCK_STATE = [None, None, None]
 _INDEX_HTML_CACHE = [None]
 
 
 def current_dock_job() -> tuple:
-    """Return (thread, result_holder) for the active dock thread, or (None, None)."""
+    """Return (thread, result_holder, cancel_ev) for the active dock thread, or (None, None, None)."""
     with _DOCK_LOCK:
-        cur_t = _DOCK_THREAD[0]
-        return (cur_t, _DOCK_HOLDER[0]) if (cur_t is not None and cur_t.is_alive()) else (None, None)
+        cur_t, cur_h, cur_ev = _DOCK_STATE
+        return (cur_t, cur_h, cur_ev) if (cur_t is not None and cur_t.is_alive()) else (None, None, None)
 
 
 def is_dock_job_running() -> bool:
@@ -83,9 +81,13 @@ def is_dock_job_running() -> bool:
 
 
 def cancel_dock_job() -> bool:
-    """Signal the active dock job to abort and return whether a dock thread was alive."""
-    _DOCK_CANCEL_EV.set()
-    return is_dock_job_running()
+    """Signal the active dock job's own cancel event and return whether it was alive."""
+    with _DOCK_LOCK:
+        cur_t, _cur_h, cur_ev = _DOCK_STATE
+        alive = cur_t is not None and cur_t.is_alive()
+        if alive and cur_ev is not None:
+            cur_ev.set()
+        return alive
 
 
 def _calib_nav_busy(ctx: dict, mgr) -> bool:
@@ -227,13 +229,12 @@ def _run_dock_job(mgr, mission, context: str, result_holder: list = None, cancel
 
 def _acquire_dock_thread(mgr, mission, context: str):
     with _DOCK_LOCK:
-        cur_t = _DOCK_THREAD[0]
+        cur_t, cur_h, _cur_ev = _DOCK_STATE
         if cur_t is not None and cur_t.is_alive():
-            return cur_t, _DOCK_HOLDER[0], True
-        _DOCK_CANCEL_EV.clear()
-        holder = []
-        wait_t = threading.Thread(target=_run_dock_job, args=(mgr, mission, context, holder, _DOCK_CANCEL_EV), daemon=True)
-        _DOCK_THREAD[0], _DOCK_HOLDER[0] = wait_t, holder
+            return cur_t, cur_h, True
+        holder, job_ev = [], threading.Event()
+        wait_t = threading.Thread(target=_run_dock_job, args=(mgr, mission, context, holder, job_ev), daemon=True)
+        _DOCK_STATE[:] = [wait_t, holder, job_ev]
         wait_t.start()
         return wait_t, holder, False
 
@@ -282,13 +283,14 @@ def _start_dock_job(mgr, mission, context: str, blocking: bool = False):
 
 
 def _do_estop(mgr, mission) -> dict:
+    from web.bridge_op_guards import estop_result
     cancel_dock_job()
     mission.cancel()
     estop_halt_motors(mgr)
     res = mgr.disengage()
     if mgr.mqtt_bridge:
         mgr.mqtt_bridge.publish_state()
-    return {"success": True, "message": "E-Stop active — motors halted & bridge asleep", "disengage": res}
+    return estop_result(res)
 
 
 def make_mqtt_handlers(mgr, mission):

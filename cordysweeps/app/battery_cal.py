@@ -151,3 +151,24 @@ def calibrate_battery_pct(
     if not _battery_inputs_finite(raw, eff_empty, eff_full):
         return 0.0
     return _eval_battery_pct(raw, eff_empty, eff_full, prof)
+
+
+def parse_vext_volts(raw):
+    """Parse finite external charger voltage in [0.0, 100.0] V, else None."""
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if (math.isfinite(val) and 0.0 <= val <= 100.0) else None
+
+
+_EXT_PWR_TRUE = frozenset(("1", "1.0", "true", "on"))
+_EXT_PWR_FALSE = frozenset(("0", "0.0", "false", "off"))
+
+
+def parse_ext_pwr_flag(raw):
+    """Parse ExtPwrPresent cleanly across int/float/bool strings, returning 1, 0, or None."""
+    low = str("" if raw is None else raw).strip().lower()
+    if low in _EXT_PWR_TRUE:
+        return 1
+    return 0 if low in _EXT_PWR_FALSE else None

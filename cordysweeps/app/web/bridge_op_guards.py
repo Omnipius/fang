@@ -153,6 +153,34 @@ def standby_stop_result(dock_was_active: bool) -> dict:
     return {"success": True, "message": "Dock cancelled (standby)" if dock_was_active else "Already stopped (standby)"}
 
 
+def estop_result(res) -> dict:
+    sw_ok = bool(isinstance(res, dict) and res.get("bridge_switch_off_ok", res.get("success", True)))
+    msg = "E-Stop active — motors halted & bridge asleep" if sw_ok else "E-Stop active — motors halted, but failed to turn off bridge switch"
+    return {"success": sw_ok, "bridge_switch_off_ok": sw_ok, "message": msg, "disengage": res}
+
+
+def stop_result_blocks_dock(res) -> bool:
+    return isinstance(res, dict) and (res.get("success") is False or bool(res.get("disengaged")))
+
+
+def _stop_running_res(start_dock_fn, mgr, mission, res, dock_after: bool) -> dict:
+    if dock_after and stop_result_blocks_dock(res):
+        return res
+    from web.routes_control_helpers import _maybe_start_stop_dock
+    return _maybe_start_stop_dock(start_dock_fn, mgr, mission, res, dock_after, was_running=True)
+
+
+def stop_with_failsafe_core(mgr, mission, start_dock_fn, dock_after: bool, stop_driver_fn) -> dict:
+    from web.routes_control import cancel_dock_job
+    dock_was_active = False if dock_after else cancel_dock_job()
+    mission.cancel()
+    if not mgr.is_running():
+        from web.routes_control_helpers import _maybe_start_stop_dock
+        base = {"success": True, "message": "Returning to dock..."}
+        return _maybe_start_stop_dock(start_dock_fn, mgr, mission, base, True, was_running=False) if dock_after else standby_stop_result(dock_was_active)
+    return _stop_running_res(start_dock_fn, mgr, mission, stop_driver_fn(mgr), dock_after)
+
+
 def stop_disengage_result(dres) -> dict:
     sw_ok = bool(isinstance(dres, dict) and dres.get("bridge_switch_off_ok", dres.get("success", True)))
     msg = "Stop RPC failed; bridge safely put to sleep" if sw_ok else "Stop RPC failed and bridge switch off failed"
@@ -177,12 +205,12 @@ def _mark_nav_goal_locked(mgr) -> tuple:
 def try_begin_nav_goal(ctx: dict) -> tuple:
     """Atomically check nav conflicts and mark nav_state='navigating' with a generation token."""
     with BRIDGE_OP_LOCK:
+        if (busy := bridge_op_busy_msg_locked(ctx, action="navigating", check_map_lock=True, block_nav=False)) is not None:
+            return None, 0, busy
         mgr = ctx["mgr"]
         fn = getattr(mgr, "is_running", None)
         if callable(fn) and not fn():
-            return None, 0, None
-        if (busy := bridge_op_busy_msg_locked(ctx, action="navigating", check_map_lock=True, block_nav=False)) is not None:
-            return None, 0, busy
+            return None, -1, None
         prev, gen = _mark_nav_goal_locked(mgr)
         return prev, gen, None
 
@@ -222,6 +250,12 @@ def _dock_map_or_cal_busy(mgr, mission):
     return _calib_or_map_busy_msg(ctx, mgr, "docking")
 
 
+def _existing_dock_outcome(cur_t, cur_h, cur_ev) -> tuple:
+    if cur_ev is not None and cur_ev.is_set():
+        return False, None, {"success": False, "message": "Previous dock is cancelling; retry in a moment", "_status": 409}
+    return False, (cur_t, cur_h), None
+
+
 def reserve_dock_slot(mgr, mission) -> tuple:
     """Atomically validate dock conflicts and reserve mgr.docking_active under BRIDGE_OP_LOCK."""
     from web.routes_control import current_dock_job
@@ -230,9 +264,9 @@ def reserve_dock_slot(mgr, mission) -> tuple:
             return False, None, {"success": False, "message": busy, "_status": 409}
         if getattr(mission, "_starting", False) is True:
             return False, None, {"success": False, "message": "Wait for cleaning mission startup to finish before docking", "_status": 409}
-        existing = current_dock_job()
-        if existing[0] is not None:
-            return False, existing, None
+        cur_t, cur_h, cur_ev = current_dock_job()
+        if cur_t is not None:
+            return _existing_dock_outcome(cur_t, cur_h, cur_ev)
         if getattr(mgr, "docking_active", False) is True:
             return False, None, {"success": False, "message": "Dock already in progress", "_status": 409}
         bump_bridge_cnt(mgr, "_dock_cnt", 1)

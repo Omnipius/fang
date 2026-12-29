@@ -96,7 +96,7 @@ Ensure Nav2/cleaning is idle, open the Ingress UI, and run **Calibrate** (4-step
 
 - **Multi-floor:** Manage floors directly in the Web UI (**Robot -> Floor -> + Add / Rename / Delete**) or via the Home Assistant MQTT `Floor` `select` entity. Each floor isolates its own map, zones, dividers, and dock calibration under `/data/floors/<floor_id>/`.
 - **Standalone / Non-HAOS Docker:** Set `MQTT_HOST`, `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD`, and optional `MQTT_TLS=true` / `MQTT_CA_CERTS`. When `SUPERVISOR_TOKEN` is unset, recharge polling queries `GetCharger` directly over TCP; set `NEATO_ESPHOME_HTTP_SWITCH=1` to enable legacy ESPHome port-80 HTTP switch toggling.
-- **Standby TCP Telemetry & Multi-Robot Env Overrides:** Set `NEATO_STANDBY_TCP_POLL=1` to opt into standby TCP `GetCharger` polling on standalone Docker (`0` to disable; auto-enabled on HAOS when `bridge_switch_entity` is empty). Global `NEATO_HA_*_ENTITY` overrides apply to single-robot setups or the `default` profile; for multi-robot HA setups, configure `bridge_switch_entity` per robot profile.
+- **Standby TCP Telemetry & Multi-Robot Env Overrides:** Set `NEATO_STANDBY_TCP_POLL=1` to opt into standby TCP `GetCharger` polling on standalone Docker (`0` to disable; auto-enabled on HAOS when `bridge_switch_entity` is empty). Global `NEATO_HA_*_ENTITY` overrides apply only to the `default` profile; non-default robot profiles should configure `bridge_switch_entity` per profile.
 - **Generic ROS 2 (`ros2_cmd_vel`):** Optional env vars `NEATO_ROS2_CMD_VEL_TOPIC`, `NEATO_ROS2_ODOM_TOPIC`, `NEATO_ROS2_SCAN_TOPIC`, `NEATO_ROS2_BATTERY_TOPIC`, `NEATO_PUBLISH_ODOM_TF=false`, `NEATO_PUBLISH_LASER_TF=false`, and `NEATO_EXPLORE_MAX_S`.
 
 ## Attribution & License

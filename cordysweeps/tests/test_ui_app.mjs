@@ -4312,5 +4312,14 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.match(getEl('btn_calib').title, /floor reload or delete/i);
   assert.equal(getEl('btn_floor_add').disabled, true);
   assert.equal(sandbox.deleteActionBlocked(), true);
-  vm.runInContext('floorReloadDirty = false;', sandbox);
+  assert.equal(getEl('btn_robot_del').disabled, true);
+  assert.equal(getEl('floor_select').disabled, true);
+  vm.runInContext('floorReloadDirty = false; st = { stack_mode: "standby", nav_state: "standby", bridge_switch_dirty: true, mission: { state: "idle" }, status: { engaged: false } };', sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_disengage').disabled, false);
+  assert.match(getEl('btn_disengage').title, /retry turning off/i);
+  sandbox.resetRobotTelemetryState();
+  assert.equal(vm.runInContext('st.bridge_switch_dirty', sandbox), false);
+  assert.equal(sandbox.handleStopDockError({ docking: false, dock_error: 'busy', message: 'Stopped' }, false), true);
+  assert.match(getEl('foot').innerText, /Stopped — busy/);
 });

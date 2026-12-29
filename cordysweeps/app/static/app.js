@@ -509,7 +509,8 @@ function handleCallApiFail(url, r, silentToast) {
 }
 function handleStopDockError(r, silentToast) {
   if (!r || r.docking !== false || !r.dock_error) return false;
-  const msg = r.disengaged && r.message ? `${r.message} — ${r.dock_error}` : r.dock_error;
+  const hasPrefix = r.message && !r.message.includes(r.dock_error);
+  const msg = hasPrefix ? `${r.message} — ${r.dock_error}` : r.dock_error;
   setFoot(msg);
   if (!silentToast) showToast(msg);
   return true;
@@ -855,7 +856,7 @@ function syncRobotActionButtons() {
   syncRobotAddBtn();
 }
 function syncFloorSelectLock(flags) {
-  const busy = floorSwitchInFlight || deleteOpInFlight || flags.active || flags.stopping || flags.inMap || flags.docking || flags.calibOn || flags.navigating || bridgeOpBusy();
+  const busy = floorSwitchInFlight || floorReloadDirty || deleteOpInFlight || flags.active || flags.stopping || flags.inMap || flags.docking || flags.calibOn || flags.navigating || bridgeOpBusy();
   robotActionsBusy = busy;
   setFloorSelectDisabled(busy);
   const rSel = document.getElementById('robot_select');
@@ -874,7 +875,7 @@ function sleepBridgeBlocked(inMap, flags) {
 }
 function canSleepIdleBridge(engaged, inMap, flags) {
   if (sleepBridgeBlocked(inMap, flags)) return false;
-  return engaged || isCalibStackAwake();
+  return engaged || isCalibStackAwake() || !!st.bridge_switch_dirty;
 }
 function engageBtnTitle(engaged, blocked) {
   if (engaged) return 'Bridge is already connected';
@@ -886,6 +887,7 @@ function undockBtnTitle(s, engaged, blocked) {
   return isRobotDocked(s) ? 'Drive straight off the charging dock' : 'Robot is not on the dock';
 }
 function disengageBtnTitle(canSleep, inMap, flags) {
+  if (canSleep && st.bridge_switch_dirty && !st.status?.engaged) return 'Retry turning off the bridge switch';
   if (canSleep) return 'Release Test Mode and return Nav2 to low-CPU standby';
   return sleepBridgeBlocked(inMap, flags) ? busyLockMsg('sleeping bridge') : 'Bridge is already in standby';
 }
@@ -1619,8 +1621,8 @@ async function loadMissingFloorAssets(switched, newEpoch) {
   if (!(await ensureFloorStep(!metaLoaded, loadMeta, newEpoch))) return false;
   return ensureFloorStep(!zonesLoaded, refreshZones, newEpoch);
 }
-async function reloadActiveFloorFromPoll() {
-  const switched = !floorReloadDirty;
+async function reloadActiveFloorFromPoll(afl = '') {
+  const switched = !floorReloadDirty || (!!afl && afl !== activeFloorId);
   if (switched) resetFloorUiState();
   const newEpoch = pollEpoch;
   floorReloadDirty = true;
@@ -1635,7 +1637,7 @@ function floorReloadNeeded(afl) {
   return floorReloadDirty || (!!afl && !!lastActiveFloor && afl !== lastActiveFloor);
 }
 async function commitReloadedFloor(afl) {
-  const newEpoch = await reloadActiveFloorFromPoll();
+  const newEpoch = await reloadActiveFloorFromPoll(afl);
   if (newEpoch === null || newEpoch !== pollEpoch) return null;
   if (afl) lastActiveFloor = afl;
   return newEpoch;
@@ -3791,7 +3793,7 @@ function resetRobotTelemetryState() {
     error_state: null, last_motion: null, last_known_fuel_pct: null, last_known_raw_fuel_pct: null,
     last_known_ext_pwr: null, last_known_charging: null, standby_fuel_live: false,
     nav_state: 'standby', stack_mode: 'standby', docking_active: false, calib_active: false,
-    keepout_sync: { ok: true, message: '' }, nav_starting: false, undock_active: false,
+    keepout_sync: { ok: true, message: '' }, nav_starting: false, undock_active: false, bridge_switch_dirty: false,
     status: {}, mission: { state: 'idle', message: '', actual_path: [] },
   });
   activeCalibFlag = false;

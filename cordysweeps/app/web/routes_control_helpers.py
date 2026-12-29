@@ -245,7 +245,7 @@ def build_state_payload(mgr, mission, since_path_idx: int = None) -> dict:
         "keepout_sync": live["keepout_sync"], "error_state": mgr.error_state,
         "last_motion": mgr.last_motion_summary,
         "preview": _slim_preview(mgr.last_preview) if show_prev else None,
-        "last_known_fuel_pct": last_fuel, "last_known_ext_pwr": _ep, "last_known_charging": getattr(mgr, "last_known_charging", None), "last_known_raw_fuel_pct": getattr(mgr, "last_known_raw_fuel_pct", None), "standby_fuel_live": bool(getattr(mgr, "standby_fuel_live", False)),
+        "last_known_fuel_pct": last_fuel, "last_known_ext_pwr": _ep, "last_known_charging": getattr(mgr, "last_known_charging", None), "last_known_raw_fuel_pct": getattr(mgr, "last_known_raw_fuel_pct", None), "standby_fuel_live": bool(getattr(mgr, "standby_fuel_live", False)), "bridge_switch_dirty": bool(getattr(mgr, "_bridge_switch_dirty", False)),
     }
 
 
@@ -418,12 +418,8 @@ def _call_stop_driver_safe(mgr) -> dict:
     res = mgr.call_driver("POST", "/internal/stop", None, 5.0)
     return stop_disengage_result(mgr.disengage()) if (mgr.is_running() and not (isinstance(res, dict) and res.get("success", False))) else res
 def _stop_with_failsafe(mgr, mission, start_dock_fn, dock_after: bool) -> dict:
-    from web.bridge_op_guards import standby_stop_result
-    from web.routes_control import cancel_dock_job
-    dock_was_active = cancel_dock_job(); mission.cancel(); was_running = mgr.is_running()
-    if not was_running and not dock_after: return standby_stop_result(dock_was_active)
-    if dock_after and not was_running: return _maybe_start_stop_dock(start_dock_fn, mgr, mission, {"success": True, "message": "Returning to dock..."}, True, was_running=False)
-    return _maybe_start_stop_dock(start_dock_fn, mgr, mission, _call_stop_driver_safe(mgr), dock_after, was_running=was_running)
+    from web.bridge_op_guards import stop_with_failsafe_core
+    return stop_with_failsafe_core(mgr, mission, start_dock_fn, dock_after, _call_stop_driver_safe)
 async def h_stop(request):
     from web.routes_map_helpers import read_strict_json_bool
     dock_after, err = await read_strict_json_bool(request, "dock", False)
@@ -455,7 +451,8 @@ def _parse_pose_req(d, req_xy: bool):
 def _nav_goal_locked(ctx: dict, x: float, y: float, yaw: float, has_yaw: bool) -> dict:
     from web.bridge_op_guards import try_begin_nav_goal
     prev, gen, busy = try_begin_nav_goal(ctx)
-    return {"success": False, "message": busy, "_status": 409} if busy is not None else ctx["mgr"].send_nav_goal(x, y, yaw, has_yaw, _nav_token=(prev, gen) if gen else None)
+    if busy is not None: return {"success": False, "message": busy, "_status": 409}
+    return {"success": False, "message": "Connect bridge first"} if gen < 0 else ctx["mgr"].send_nav_goal(x, y, yaw, has_yaw, _nav_token=(prev, gen))
 async def h_nav(request):
     from web.routes_control import nav_busy_msg; ctx = _ctx(request)
     if (busy := nav_busy_msg(ctx)) is not None: return web.json_response({"success": False, "message": busy}, status=409)

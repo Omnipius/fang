@@ -236,26 +236,50 @@ def _shape_lat_default(shape: str, raw: dict):
     return 0.0135 if str(raw.get("chassis_shape") or "").strip() else None
 
 
+def _explicit_d_shape(out: dict, raw: dict) -> bool:
+    rs = raw.get("chassis_shape")
+    return out.get("chassis_shape") == "d_shape" and isinstance(rs, str) and bool(rs.strip())
+
+
+def _restore_dshape_blind_sectors(out: dict, raw: dict) -> None:
+    if _explicit_d_shape(out, raw) and "blind_sectors_deg" not in raw and out.get("blind_sectors_deg") == []:
+        out["blind_sectors_deg"] = [[248, 258], [294, 302]]
+
+
 def sync_unset_shape_lat_offset(out: dict, raw) -> None:
-    """Default omitted lds_lat_offset_m based on chassis shape instead of retaining Neato offset."""
-    if not isinstance(raw, dict) or raw.get("lds_lat_offset_m") is not None:
+    """Default omitted lds_lat_offset_m and d_shape blind sectors instead of leaking env overrides."""
+    if not isinstance(raw, dict):
         return
-    val = _shape_lat_default(out.get("chassis_shape"), raw)
-    if val is not None:
-        out["lds_lat_offset_m"] = val
+    if raw.get("lds_lat_offset_m") is None:
+        val = _shape_lat_default(out.get("chassis_shape"), raw)
+        if val is not None:
+            out["lds_lat_offset_m"] = val
+    _restore_dshape_blind_sectors(out, raw)
+
+
+def _transition_blind_sectors(out: dict, prev_shape: str, new_shape: str):
+    if new_shape == "d_shape":
+        return [[248, 258], [294, 302]]
+    return [] if prev_shape == "d_shape" else out.get("blind_sectors_deg", [])
 
 
 def _reset_transition_lat_and_blind(out: dict, prev_shape: str, new_shape: str, updates: dict) -> None:
     if "lds_lat_offset_m" not in updates:
         out["lds_lat_offset_m"] = 0.0135 if new_shape == "d_shape" else 0.0
-    if "blind_sectors_deg" not in updates and prev_shape == "d_shape":
-        out["blind_sectors_deg"] = []
+    if "blind_sectors_deg" not in updates:
+        out["blind_sectors_deg"] = _transition_blind_sectors(out, prev_shape, new_shape)
+
+
+def _sync_same_shape_round_radius(out: dict, shape: str, updates: dict) -> None:
+    if shape == "round" and "d_half_w" in updates and "chassis_radius_m" not in updates:
+        out["chassis_radius_m"] = out["d_half_w"]
 
 
 def prepare_kin_shape_transition(out: dict, prev_shape: str, updates: dict) -> dict:
     """Clear stale shape-specific dimensions and Neato offsets when changing chassis shape."""
     new_shape = out["chassis_shape"]
     if new_shape == prev_shape:
+        _sync_same_shape_round_radius(out, new_shape, updates)
         return out
     if prev_shape == "round" and "corner_r" not in updates:
         out["corner_r"] = 0.025 if new_shape == "rect" else 0.018
@@ -291,7 +315,7 @@ def active_target_override(mgr=None, data_dir: str = None) -> tuple:
 
 
 def _multi_robot_non_default(info: dict) -> bool:
-    return len(info.get("robots") or []) > 1 and str(info.get("active_robot") or "default") != "default"
+    return str(info.get("active_robot") or "default") != "default"
 
 
 def is_non_default_active_robot(data_dir: str = None) -> bool:
