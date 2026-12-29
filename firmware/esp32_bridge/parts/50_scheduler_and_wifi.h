@@ -562,8 +562,11 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
     wifi_disconnected_since_ms = now_ms;
     return;
   }
-  if ((now_ms - wifi_disconnected_since_ms) >= WIFI_DISCONN_RECONNECT_MS &&
-      (wifi_last_kick_ms == 0 || (now_ms - wifi_last_kick_ms) >= 15000)) {
+  if ((now_ms - wifi_disconnected_since_ms) >= WIFI_DISCONN_REBOOT_MS && !wheels_moving && !motors_active) {
+    ESP_LOGE(TAG, "WiFi disconnected >=%us while stationary - triggering safe_reboot()", (unsigned) (WIFI_DISCONN_REBOOT_MS / 1000u));
+    esphome::App.safe_reboot();
+  } else if ((now_ms - wifi_disconnected_since_ms) >= WIFI_DISCONN_RECONNECT_MS &&
+             (wifi_last_kick_ms == 0 || (now_ms - wifi_last_kick_ms) >= WIFI_DISCONN_RECONNECT_MS)) {
     wifi_last_kick_ms = now_ms;
     clear_pinned_bssid_and_reconnect();
   }
@@ -599,6 +602,19 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
     wifi_roam_handoff_active = false;
     wifi_disconnected_since_ms = 0;
     wifi_last_kick_ms = 0;
+    if (client_fd < 0 && wifi_zombie_since_ms != 0) {
+      if ((now_ms - wifi_zombie_since_ms) >= WIFI_ZOMBIE_REBOOT_MS && !wheels_moving && !motors_active) {
+        ESP_LOGW(TAG, "WiFi zombie STA >=%us while stationary - triggering safe_reboot()", (unsigned) (WIFI_ZOMBIE_REBOOT_MS / 1000u));
+        esphome::App.safe_reboot();
+        return;
+      }
+      if (!wifi_zombie_kicked && (now_ms - wifi_zombie_since_ms) >= WIFI_ZOMBIE_RECONNECT_MS) {
+        wifi_zombie_kicked = true;
+        ESP_LOGW(TAG, "WiFi zombie STA >=%us - clearing pinned BSSID and reconnecting", (unsigned) (WIFI_ZOMBIE_RECONNECT_MS / 1000u));
+        clear_pinned_bssid_and_reconnect();
+        return;
+      }
+    }
   } else {
     wifi_roam_scanning = false;
     if (wifi_disconnected_since_ms == 0) {
@@ -606,15 +622,15 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
     }
     if (wifi_roam_handoff_active && (now_ms - wifi_roam_handoff_start_ms) >= WIFI_ROAM_HANDOFF_TIMEOUT_MS) {
       wifi_roam_handoff_active = false;
-      ESP_LOGW(TAG, "WiFi roam handoff stalled (>10s) - clearing pinned BSSID and reconnecting");
+      ESP_LOGW(TAG, "WiFi roam handoff stalled (>%us) - clearing pinned BSSID and reconnecting", (unsigned) (WIFI_ROAM_HANDOFF_TIMEOUT_MS / 1000u));
       clear_pinned_bssid_and_reconnect();
     } else if ((now_ms - wifi_disconnected_since_ms) >= WIFI_DISCONN_REBOOT_MS && !wheels_moving && !motors_active) {
-      ESP_LOGE(TAG, "WiFi disconnected >=90s while stationary - triggering safe_reboot()");
+      ESP_LOGE(TAG, "WiFi disconnected >=%us while stationary - triggering safe_reboot()", (unsigned) (WIFI_DISCONN_REBOOT_MS / 1000u));
       esphome::App.safe_reboot();
     } else if ((now_ms - wifi_disconnected_since_ms) >= WIFI_DISCONN_RECONNECT_MS &&
-               (wifi_last_kick_ms == 0 || (now_ms - wifi_last_kick_ms) >= 15000)) {
+               (wifi_last_kick_ms == 0 || (now_ms - wifi_last_kick_ms) >= WIFI_DISCONN_RECONNECT_MS)) {
       wifi_last_kick_ms = now_ms;
-      ESP_LOGW(TAG, "WiFi disconnected >=45s - clearing pinned BSSID and kicking reconnect");
+      ESP_LOGW(TAG, "WiFi disconnected >=%us - clearing pinned BSSID and kicking reconnect", (unsigned) (WIFI_DISCONN_RECONNECT_MS / 1000u));
       clear_pinned_bssid_and_reconnect();
     }
     return;
@@ -868,7 +884,7 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
   ensure_listener();
   if (tcp_tx_failed) {
     tcp_tx_failed = false;
-    close_client(uart);
+    close_client(uart, true);
   }
   flush_tx(uart);
 
@@ -905,6 +921,9 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
       client_connected_ms = esphome::millis();
       last_host_rx_ms = client_connected_ms;
       last_motion_ms = client_connected_ms;
+      wifi_zombie_since_ms = 0;
+      wifi_zombie_kicked = false;
+      last_active_session_ms = 0;
       auto_mode = false;
       passive_mode = false;
       reset_auto_state();
@@ -933,7 +952,7 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
           handle_client_line(uart, line);
           if (tcp_tx_failed) {
             tcp_tx_failed = false;
-            close_client(uart);
+            close_client(uart, true);
             break;
           }
           if (client_fd < 0) break;
@@ -943,6 +962,9 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
       }
       if (n == 0) {
         ESP_LOGI(TAG, "Nav2 TCP client disconnected cleanly");
+        last_active_session_ms = 0;
+        wifi_zombie_since_ms = 0;
+        wifi_zombie_kicked = false;
         close_client(uart);
         break;
       }
@@ -950,20 +972,29 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
         break;
       }
       ESP_LOGW(TAG, "Nav2 TCP recv error errno=%d", errno);
-      close_client(uart);
+      close_client(uart, true);
       break;
+    }
+  }
+
+  if (client_fd >= 0 && (auto_mode || passive_mode) && last_host_rx_ms > 0) {
+    uint32_t now_sh = esphome::millis();
+    if ((now_sh - last_host_rx_ms) >= WIFI_SILENT_CLIENT_CLOSE_MS) {
+      ESP_LOGW(TAG, "Nav2 host silent for %u ms -> closing client for self-heal",
+               (unsigned) (now_sh - last_host_rx_ms));
+      close_client(uart, true);
     }
   }
 
   if (tcp_tx_failed) {
     tcp_tx_failed = false;
-    close_client(uart);
+    close_client(uart, true);
   }
   if (auto_mode && client_fd >= 0) {
     process_lds_tap(uart);
     if (tcp_tx_failed) {
       tcp_tx_failed = false;
-      close_client(uart);
+      close_client(uart, true);
     } else {
       run_auto_scheduler(uart);
     }
@@ -971,7 +1002,7 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
     process_lds_tap(uart);
     if (tcp_tx_failed) {
       tcp_tx_failed = false;
-      close_client(uart);
+      close_client(uart, true);
     } else {
       run_passive_scheduler(uart);
     }
@@ -980,7 +1011,17 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
   flush_tx(uart);
   if (tcp_tx_failed) {
     tcp_tx_failed = false;
-    close_client(uart);
+    close_client(uart, true);
+  }
+
+  if (client_fd < 0 && !auto_mode && !passive_mode && !is_docked_power() && last_active_session_ms != 0) {
+    uint32_t now_ka = esphome::millis();
+    if ((now_ka - last_active_session_ms) >= UART_RECONNECT_WINDOW_MS) {
+      last_active_session_ms = 0;
+    } else if (uart && (now_ka - last_idle_uart_ping_ms) >= UART_RECONNECT_KEEPALIVE_MS) {
+      last_idle_uart_ping_ms = now_ka;
+      write_uart_line(uart, "GetCharger");
+    }
   }
 
   if (motors_active || wheels_moving || (client_fd < 0 && needs_safe_stop(true, true))) {

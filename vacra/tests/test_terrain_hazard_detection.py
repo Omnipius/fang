@@ -86,3 +86,31 @@ class TerrainHazardDetectionTests(unittest.TestCase):
         self.assertFalse(tripped)
         self.assertEqual(reason, "")
         self.assertFalse(_sustained_tilt_hit(3, 0.5, 0.1, 0.0, float("nan"), 0.0, False))
+
+    def test_clamped_damped_convergence_does_not_trip_hazard(self):
+        win = []
+        samples = (
+            (10.0, 0.25, 2.0, 0.105),
+            (10.45, 0.23, 0.0, 0.077),
+            (10.94, 0.15, 0.0, 0.053),
+        )
+        for ts, dpos, dyaw, cur_err in samples:
+            res = {"tier": 1, "dpos": dpos, "dyaw_deg": dyaw, "cur_err": cur_err, "best_err": 0.012}
+            tripped, _reason, win = eval_terrain_hazard(res, win, ts, 0.08, 0.0, 0.5)
+            self.assertFalse(tripped)
+        self.assertEqual(len(win), 3)
+
+    def test_flat_or_rising_sustained_slip_still_trips_hazard(self):
+        win = []
+        samples = ((10.0, 0.06, 0.5, 0.08), (10.35, 0.06, 0.5, 0.085), (10.70, 0.06, 0.5, 0.09))
+        tripped, reason = False, ""
+        for ts, dpos, dyaw, cur_err in samples:
+            res = {"tier": 1, "dpos": dpos, "dyaw_deg": dyaw, "cur_err": cur_err, "best_err": 0.02}
+            tripped, reason, win = eval_terrain_hazard(res, win, ts, 0.08, 0.0, 0.5)
+        self.assertTrue(tripped)
+        self.assertIn("sustained_slip", reason)
+
+    def test_post_undock_grace_suppresses_terrain_hazard(self):
+        from driver.localization_helpers import terrain_hazard_eligible
+        self.assertFalse(terrain_hazard_eligible(1, None, False, 11.5, 0.0, 0.0, last_undock=10.0))
+        self.assertTrue(terrain_hazard_eligible(1, None, False, 12.6, 0.0, 0.0, last_undock=10.0))

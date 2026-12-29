@@ -238,7 +238,7 @@ class DockingAndBatteryTests(unittest.TestCase):
         runner._motor_zero_since = 0.0
         runner._eco_off_since = None
         runner._set_msg = lambda m: None
-        runner._ensure_engaged = lambda max_tries=5, keep_stack_on_fail=True: True
+        runner._ensure_engaged = lambda max_tries=5, keep_stack_on_fail=True, **_kw: True
         runner.mgr = types.SimpleNamespace(
             latest_status={"wheel_drops": False, "amcl": [1.0, 2.0, 0.0]},
             last_amcl=[1.0, 2.0, 0.0],
@@ -392,6 +392,103 @@ class DockingAndBatteryTests(unittest.TestCase):
         self.assertAlmostEqual(m["wall_yaw"], 0.0, delta=0.05)
         self.assertAlmostEqual(m["d_back"], 0.50, delta=0.02)
         self.assertAlmostEqual(m["dist_to_contacts"], 0.34, delta=0.03)
+
+    def test_docked_seed_pose_prefers_calibrated_dock_pose(self):
+        from driver.driver_services import DriverServicesMixin
+        poses = []
+        drv = types.SimpleNamespace(
+            dock_pose=[-0.166, 0.01, 0.0],
+            dock_staging_yaw=0.0,
+            _laser_offset=lambda: (-0.0929, -0.0007),
+            _set_map_pose=lambda x, y, yaw: poses.append((x, y, yaw)),
+        )
+        DriverServicesMixin._set_docked_seed_pose(drv)
+        self.assertEqual(poses, [(-0.166, 0.01, 0.0)])
+        drv.dock_pose = None
+        DriverServicesMixin._set_docked_seed_pose(drv)
+        self.assertAlmostEqual(poses[-1][0], 0.0929, places=4)
+        self.assertAlmostEqual(poses[-1][1], 0.0007, places=4)
+
+    def test_undock_move_relocalizes_and_clears_slip_window(self):
+        from driver.driver_services import DriverServicesMixin
+        reloc_calls = []
+        drv = types.SimpleNamespace(
+            ext_pwr=1, vext_v=18.2, odom_x=0.34, odom_y=0.0, engaged=True, sock=object(),
+            wheel_drops=False, cliff_active=False, dock_result=None, last_error="",
+            _terrain_slip_win=[(1.0, 0.2, 0.0, 0.1)], _last_undock_ts=0.0,
+            _already_off_dock=lambda: None,
+            _measure_dock_walls=lambda _r: {"d_back": 0.47},
+            _wait_fresh_scan=lambda timeout=3.0: [1.0] * 360,
+            _auto_relocalize_if_drifted=lambda force_global=False: reloc_calls.append(force_global),
+            get_logger=lambda: DummyLogger(),
+        )
+        with patch("driver.dock_controller_helpers.send_and_wait_undock_move", return_value=""), \
+             patch("driver.dock_controller_helpers.undock_move_aborted", return_value=""), \
+             patch("driver.dock_controller_helpers.wait_undock_ext_pwr_clear", return_value=""):
+            ok, _msg = DriverServicesMixin._run_undock_move(drv)
+        self.assertTrue(ok)
+        self.assertEqual(reloc_calls, [False])
+        self.assertEqual(drv._terrain_slip_win, [])
+        self.assertGreater(drv._last_undock_ts, 0.0)
+        reloc_calls.clear()
+        with patch("driver.dock_controller_helpers.send_and_wait_undock_move", return_value=""), \
+             patch("driver.dock_controller_helpers.undock_move_aborted", return_value=""), \
+             patch("driver.dock_controller_helpers.wait_undock_ext_pwr_clear", return_value=""), \
+             patch("driver.follow_path_helpers.undock_pre_move_blocked", return_value=True):
+            ok2, _msg2 = DriverServicesMixin._run_undock_move(drv)
+        self.assertTrue(ok2)
+        self.assertEqual(reloc_calls, [])
+
+    def test_uart_fault_due_skips_silent_tcp_link(self):
+        from driver.path_follower import PathFollowerMixin
+        drv = types.SimpleNamespace(
+            uart_fault_ev=threading.Event(), esp_mode=1, _last_telem_ts=100.0, _last_tcp_rx_ts=100.0,
+        )
+        self.assertFalse(PathFollowerMixin._uart_fault_due(drv, 116.0))
+        drv._last_tcp_rx_ts = 115.0
+        self.assertTrue(PathFollowerMixin._uart_fault_due(drv, 116.0))
+        drv._last_tcp_rx_ts = 100.0
+        drv.uart_fault_ev.set()
+        self.assertTrue(PathFollowerMixin._uart_fault_due(drv, 116.0))
+
+    def test_roam_check_deduplicates_across_keepalive_and_path_events(self):
+        import time as _time
+        from driver.esp_transport import EspTransportMixin
+        from driver.path_events import PathEventsMixin
+        sent = []
+        now = _time.monotonic()
+        drv = types.SimpleNamespace(
+            engaged=True, auto_mode=True, passive_mapping=False, sock=object(),
+            uart_fault_ev=threading.Event(), esp_mode=1,
+            _last_telem_ts=now - 10.0, _last_keepalive_roam_hint_ts=0.0,
+            _send_line=lambda line: (sent.append(line), True)[1],
+            get_logger=lambda: DummyLogger(),
+        )
+        drv._roam_hint_eligible = lambda: EspTransportMixin._roam_hint_eligible(drv)
+        drv._roam_hint_due = EspTransportMixin._roam_hint_due
+        drv._roam_check_due = lambda ps, now_m, last_t: PathEventsMixin._roam_check_due(drv, ps, now_m, last_t)
+        EspTransportMixin._maybe_keepalive_roam_hint(drv)
+        ps = {"last_roam_hint_ts": 0.0}
+        PathEventsMixin._maybe_send_roam_check(drv, ps, now + 0.1)
+        self.assertEqual(sent, ["#ROAM_CHECK"])
+
+    def test_firmware_bridge_wifi_recovery_and_keepawake_guards(self):
+        import os
+        header_path = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "firmware", "esp32_bridge", "vacra_bridge.h"))
+        with open(header_path, encoding="utf-8") as fh:
+            hdr = fh.read()
+        for token in (
+            "WIFI_DISCONN_RECONNECT_MS = 12000;",
+            "WIFI_DISCONN_REBOOT_MS = 35000;",
+            "WIFI_SILENT_CLIENT_CLOSE_MS = 12000;",
+            "WIFI_ZOMBIE_RECONNECT_MS = 15000;",
+            "WIFI_ZOMBIE_REBOOT_MS = 40000;",
+            "UART_RECONNECT_KEEPALIVE_MS = 20000;",
+            "UART_RECONNECT_WINDOW_MS = 120000;",
+            'write_uart_line(uart, "GetCharger");',
+            "close_client(uart, true);",
+        ):
+            self.assertIn(token, hdr)
 
 
 if __name__ == "__main__":

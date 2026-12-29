@@ -180,7 +180,7 @@ class EspTransportMixin:
 
     def _handle_disconnect(self):
         was_passive = bool(getattr(self, "passive_mapping", False))
-        self._last_disconnect_ts = time.monotonic()
+        self._last_disconnect_ts, self._last_tcp_rx_ts = time.monotonic(), 0.0
         self._engage_handshake_active = False
         self.engaged = self.vacuum_on = self.brush_on = self.side_brush_on = False
         self.auto_mode = False
@@ -301,9 +301,9 @@ class EspTransportMixin:
     def _rx_step(self, sock, buf: bytes, last_rx_ts: float) -> tuple:
         try:
             chunk = self._recv_rx_chunk(sock)
-            if chunk is None:
-                return False, buf, last_rx_ts
-            return True, self._drain_rx_frames(buf + chunk, sock), time.monotonic()
+            if chunk is None: return False, buf, last_rx_ts
+            now_rx = self._last_tcp_rx_ts = time.monotonic()
+            return True, self._drain_rx_frames(buf + chunk, sock), now_rx
         except socket.timeout:
             return (not self._rx_timeout_exceeded(last_rx_ts, sock)), buf, last_rx_ts
         except (OSError, ValueError) as exc:
@@ -314,6 +314,7 @@ class EspTransportMixin:
         buf = b""
         sock.settimeout(4.0)
         last_rx_ts = time.monotonic()
+        self._last_tcp_rx_ts = last_rx_ts
         ok = True
         while ok and not self.rx_stop_ev.is_set() and self.sock is sock:
             ok, buf, last_rx_ts = self._rx_step(sock, buf, last_rx_ts)

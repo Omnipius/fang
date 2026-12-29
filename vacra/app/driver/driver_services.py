@@ -207,6 +207,10 @@ class DriverServicesMixin:
         return int(getattr(self, "_last_scan_seq", 0)) > pre_auto_scan_seq and self.valid_rays >= 50
 
     def _set_docked_seed_pose(self):
+        dp = getattr(self, "dock_pose", None)
+        if isinstance(dp, (list, tuple)) and len(dp) >= 3 and all(math.isfinite(float(v)) for v in dp[:3]):
+            self._set_map_pose(float(dp[0]), float(dp[1]), float(dp[2]))
+            return
         lx_off, ly_off = self._laser_offset()
         dth = float(getattr(self, "dock_staging_yaw", 0.0))
         ca, sa = math.cos(dth), math.sin(dth)
@@ -473,11 +477,12 @@ class DriverServicesMixin:
 
     def _run_undock_move(self) -> tuple:
         from driver.dock_controller_helpers import send_and_wait_undock_move, undock_move_aborted, wait_undock_ext_pwr_clear
-        from driver.follow_path_helpers import undock_already_off_result
+        from driver.follow_path_helpers import finish_undock_relocalize, undock_already_off_result
         if (d_back := self._already_off_dock()) is not None: return undock_already_off_result(self, d_back)
         if (err := send_and_wait_undock_move(self) or undock_move_aborted(self) or wait_undock_ext_pwr_clear(self, 4.5)): return False, err
         wcheck = self._measure_dock_walls(self._wait_fresh_scan(timeout=3.0))
         self.get_logger().info(f"Post-undock wall check: {wcheck}")
+        finish_undock_relocalize(self)
         return True, f"Undocked to odom=({self.odom_x:.2f}, {self.odom_y:.2f}), ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V"
 
     def _run_undock_guarded(self, res):

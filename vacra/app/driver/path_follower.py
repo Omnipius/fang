@@ -172,9 +172,14 @@ class PathFollowerMixin:
             return pts, True
         return self._plan_fallback_goal_pts(x, y, yaw, allow_goal_nudge, ls_xy), False
 
+    @staticmethod
+    def _tcp_rx_stale(obj, now_m: float) -> bool:
+        last_rx = float(getattr(obj, "_last_tcp_rx_ts", 0.0) or 0.0)
+        return last_rx > 0.0 and (now_m - last_rx) > 10.0
+
     def _uart_fault_due(self, now_m: float) -> bool:
-        if self.uart_fault_ev.is_set():
-            return True
+        if self.uart_fault_ev.is_set(): return True
+        if PathFollowerMixin._tcp_rx_stale(self, now_m): return False
         last_t = getattr(self, "_last_telem_ts", 0.0)
         return last_t > 0 and (now_m - last_t) > 15.0 and self.esp_mode == 1
 

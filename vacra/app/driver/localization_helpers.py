@@ -7,6 +7,7 @@ import threading
 
 from chassis_geom import turret_extent_rear_m  # noqa: F401
 from driver.dock_controller_helpers import clear_named_ev, dock_hazard_active
+from driver.loc_guards import is_converging_slip_window
 
 _TILT_LOCK_INIT = threading.Lock()
 
@@ -68,8 +69,7 @@ def _is_slip_sample(dpos: float, dyaw: float, err_drop: float) -> bool:
     return err_drop >= 0.015 and (dpos >= 0.025 or dyaw >= 3.0)
 
 
-def _is_converging_dpos(win: list) -> bool:
-    return len(win) >= 2 and all(win[i][1] <= win[i - 1][1] - 0.03 for i in range(1, len(win)))
+def _is_converging_dpos(win: list) -> bool: return is_converging_slip_window(win)
 
 
 def _slip_window_stats(win: list) -> tuple:
@@ -175,7 +175,7 @@ def _eval_tier1_hazard(res: dict, window: list, now_c: float, vth: float, tilt_d
     if not _is_slip_sample(dpos, dyaw, err_drop):
         return False, "", []
     win = prune_slip_window(window, now_c)
-    win.append((now_c, dpos, dyaw))
+    win.append((now_c, dpos, dyaw, float(res.get("cur_err", 0.0))))
     reason = _sustained_hazard_reason(win, tilt_deg, abs(vth), tilt_thresh_deg=tilt_thresh_deg)
     return (True, reason, []) if reason else (False, "", win)
 
@@ -242,10 +242,10 @@ def live_env_mode_for(uerr: float, u_trim: float, u_inlier: float, abs_vth: floa
     return live_env_trust_mode_from(full_ok, close_ok)
 
 
-def terrain_hazard_eligible(esp_mode: int, busy, in_corner: bool, now_c: float, last_corner_end: float, last_hazard: float) -> bool:
+def terrain_hazard_eligible(esp_mode: int, busy, in_corner: bool, now_c: float, last_corner_end: float, last_hazard: float, last_undock: float = 0.0) -> bool:
     if esp_mode != 1 or busy is not None or in_corner:
         return False
-    return (now_c - last_corner_end) > 2.5 and (now_c - last_hazard) > 3.5
+    return min(now_c - last_corner_end, now_c - last_undock) > 2.5 and (now_c - last_hazard) > 3.5
 
 
 def live_env_err_ok_ray(uerr: float, u_trim: float) -> bool:

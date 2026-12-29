@@ -11,7 +11,7 @@ from web.paths import active_paths as _active_paths
 from web.config import _ha_entity_for, _ha_get_state, _ha_press_button, calibrate_battery_pct, status_hazard_active
 from web.mission_eco import ensure_clean_motors_ok, reset_stationary_pause_state, rpc_call_ok, stripe_goal_already_covered, update_eco_motors, update_stationary_pause_eco
 from web.mission_helpers_ops import (
-    close_eco_off_timer, calibrate_recharge_fuel, engage_step_outcome, fuel_valid_flag, is_cleaning_active_status,
+    close_eco_off_timer, calibrate_recharge_fuel, engage_deadline_ts, engage_loop_active, engage_step_outcome, fuel_valid_flag, is_cleaning_active_status,
     log_motors_off_if_was_on, maybe_append_seg_motion, maybe_call_on_poll,
     maybe_cancel_nav, maybe_note_brush_on, maybe_publish_mqtt, maybe_sync_brush_zone,
     motors_low_flag, poll_recharge_reading, recharge_chg_txt, recharge_dock_blocked_msg, record_good_fuel,
@@ -160,12 +160,11 @@ class MissionHelpersMixin:
         r = self.mgr.engage(keep_stack_on_fail=keep_stack_on_fail, allow_remap=True)
         return bool(r.get("success") and live_engaged_fresh(self.mgr))
 
-    def _ensure_engaged(self, max_tries: int = 3, keep_stack_on_fail: bool = False) -> bool:
-        if live_engaged_fresh(self.mgr):
-            return True
-        attempt, res = 1, None
-        while attempt <= max_tries and res is None:
-            res, attempt = engage_step_outcome(self, attempt, max_tries, keep_stack_on_fail, engage_blocked), attempt + 1
+    def _ensure_engaged(self, max_tries: int = 3, keep_stack_on_fail: bool = False, max_wait_s: float = 0.0, retry_wait_s: float = 2.0) -> bool:
+        if live_engaged_fresh(self.mgr): return True
+        deadline, attempt, res = engage_deadline_ts(time.monotonic(), max_wait_s), 1, None
+        while engage_loop_active(attempt, max_tries, res, deadline, time.monotonic()):
+            res, attempt = engage_step_outcome(self, attempt, max_tries, keep_stack_on_fail, engage_blocked, retry_wait_s), attempt + 1
         return live_engaged_fresh(self.mgr) if res is None else res
 
     def _post_disconnect_safe(self, context: str, pre_xy, live_st: dict, vacuum: bool, brush: bool, stale: bool = False) -> bool:
@@ -197,7 +196,7 @@ class MissionHelpersMixin:
             return False
         pre_xy = self._amcl_xy()
         self.mgr.get_logger().warning(f"[RECOVER_DISCONNECT] Transient bridge disconnect during {context} — re-engaging...")
-        if self.cancel_ev.wait(timeout=1.0) or not self._ensure_engaged(max_tries=5, keep_stack_on_fail=True):
+        if self.cancel_ev.wait(timeout=1.0) or not self._ensure_engaged(max_tries=10, keep_stack_on_fail=True, max_wait_s=75.0, retry_wait_s=3.0):
             return False
         live = self.mgr.get_live_state(force=True)
         if not self._post_disconnect_safe(context, pre_xy, live.get("status"), vacuum, brush, stale=bool(live.get("stale"))):

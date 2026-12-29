@@ -65,13 +65,13 @@ class PathEventsMixin:
 
     def _roam_check_due(self, ps: dict, now_m: float, last_t: float) -> bool:
         silent = (not self.uart_fault_ev.is_set()) and last_t > 0 and (now_m - last_t) > 7.5
-        return silent and self.esp_mode == 1 and (now_m - ps["last_roam_hint_ts"]) >= 45.0
+        last_h = max(ps["last_roam_hint_ts"], float(getattr(self, "_last_keepalive_roam_hint_ts", 0.0)))
+        return silent and self.esp_mode == 1 and (now_m - last_h) >= 30.0
 
     def _maybe_send_roam_check(self, ps: dict, now_m: float):
         last_t = getattr(self, "_last_telem_ts", 0.0)
-        if not self._roam_check_due(ps, now_m, last_t):
-            return
-        ps["last_roam_hint_ts"] = now_m
+        if not self._roam_check_due(ps, now_m, last_t): return
+        ps["last_roam_hint_ts"] = self._last_keepalive_roam_hint_ts = now_m
         self._send_line("#ROAM_CHECK")
         self.get_logger().info(f"[WIFI_HINT] Telemetry silent for {now_m - last_t:.1f}s -> sent #ROAM_CHECK")
 

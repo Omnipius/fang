@@ -85,12 +85,22 @@ def wait_nav_pause(wait_fn, time_mod) -> None:
         time_mod.sleep(0.25)
 
 
-def engage_step_outcome(runner, attempt: int, max_tries: int, keep_stack_on_fail: bool, blocked_fn):
+def engage_step_outcome(runner, attempt: int, max_tries: int, keep_stack_on_fail: bool, blocked_fn, retry_wait_s: float = 2.0):
     if blocked_fn(runner):
         return False
     if runner._try_engage_once(attempt, max_tries, keep_stack_on_fail):
         return True
-    return False if runner.cancel_ev.wait(timeout=2.0) else None
+    return False if runner.cancel_ev.wait(timeout=retry_wait_s) else None
+
+
+def engage_deadline_ts(now_s: float, max_wait_s: float) -> float:
+    return (now_s + max_wait_s) if max_wait_s > 0.0 else 0.0
+
+
+def engage_loop_active(attempt: int, max_tries: int, res, deadline: float, now_s: float) -> bool:
+    if res is not None or attempt > max_tries:
+        return False
+    return deadline <= 0.0 or now_s < deadline
 
 
 def _motors_low_by_flag(cur: dict, vacuum: bool, brush: bool, wanted_fn) -> bool:

@@ -157,6 +157,7 @@ class VacRaDriver(
         self.dock_wall_yaw_ref = self._env_clamped_float("NEATO_DOCK_WALL_YAW_REF", 0.0, -3.1416, 3.1416)
         self.dock_wall_side = str(os.environ.get("NEATO_DOCK_WALL_SIDE", "")).strip().lower()
         self.dock_rear_angle_deg = self._env_clamped_float("NEATO_DOCK_REAR_ANGLE_DEG", 180.0, -360.0, 360.0)
+        self.dock_pose = None
         self.dock_staging_x = self._env_clamped_float("NEATO_DOCK_STAGING_X", 0.48, -10.0, 10.0)
         self.dock_staging_y = self._env_clamped_float("NEATO_DOCK_STAGING_Y", 0.0, -10.0, 10.0)
         self.dock_staging_yaw = self._env_clamped_float("NEATO_DOCK_STAGING_YAW", 0.0, -3.1416, 3.1416)
@@ -184,7 +185,27 @@ class VacRaDriver(
         except (TypeError, ValueError):
             pass
 
+    @staticmethod
+    def _finite_pose3(vals: list):
+        return vals if all(math.isfinite(v) for v in vals) else None
+
+    @staticmethod
+    def _parse_dock_pose3(dp):
+        if not isinstance(dp, (list, tuple)) or len(dp) < 3:
+            return None
+        try:
+            vals = [float(dp[0]), float(dp[1]), float(dp[2])]
+        except (TypeError, ValueError):
+            return None
+        return VacRaDriver._finite_pose3(vals)
+
+    def _apply_saved_dock_pose(self, cal: dict):
+        vals = self._parse_dock_pose3(cal.get("dock_pose"))
+        if vals is not None:
+            self.dock_pose = vals
+
     def _apply_saved_dock_staging(self, cal: dict):
+        self._apply_saved_dock_pose(cal)
         if (self.dock_staging_x, self.dock_staging_y, self.dock_staging_yaw) != (0.48, 0.0, 0.0):
             return
         try:

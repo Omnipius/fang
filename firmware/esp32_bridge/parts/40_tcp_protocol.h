@@ -121,6 +121,9 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     last_motion_ms = esphome::millis();
     send_safe_stop(uart);
     auto_mode = false;
+    last_active_session_ms = 0;
+    wifi_zombie_since_ms = 0;
+    wifi_zombie_kicked = false;
     reset_auto_state();
     emit_frame("#ACK AUTO_OFF\x1A");
     return;
@@ -145,6 +148,9 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       send_safe_stop(uart);
     }
     passive_mode = false;
+    last_active_session_ms = 0;
+    wifi_zombie_since_ms = 0;
+    wifi_zombie_kicked = false;
     wait_state = WAIT_NONE;
     wait_interrupted_by_stop = false;
     clear_aux();

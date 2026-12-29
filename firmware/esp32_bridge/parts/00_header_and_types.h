@@ -218,9 +218,19 @@ static constexpr int8_t WIFI_ROAM_MIN_TARGET_RSSI = -62;
 static constexpr int8_t WIFI_ROAM_HYSTERESIS_DB = 10;
 static constexpr int8_t WIFI_ROAM_URGENT_RSSI = -70;
 static constexpr int8_t WIFI_ROAM_URGENT_GAIN_DB = 8;
-static constexpr uint32_t WIFI_ROAM_HANDOFF_TIMEOUT_MS = 10000;
-static constexpr uint32_t WIFI_DISCONN_RECONNECT_MS = 45000;
-static constexpr uint32_t WIFI_DISCONN_REBOOT_MS = 90000;
+static constexpr uint32_t WIFI_ROAM_HANDOFF_TIMEOUT_MS = 8000;
+static constexpr uint32_t WIFI_DISCONN_RECONNECT_MS = 12000;
+static constexpr uint32_t WIFI_DISCONN_REBOOT_MS = 35000;
+static constexpr uint32_t WIFI_SILENT_CLIENT_CLOSE_MS = 12000;
+static constexpr uint32_t WIFI_ZOMBIE_RECONNECT_MS = 15000;
+static constexpr uint32_t WIFI_ZOMBIE_REBOOT_MS = 40000;
+static constexpr uint32_t UART_RECONNECT_KEEPALIVE_MS = 20000;
+static constexpr uint32_t UART_RECONNECT_WINDOW_MS = 120000;
+
+inline uint32_t last_active_session_ms = 0;
+inline uint32_t last_idle_uart_ping_ms = 0;
+inline uint32_t wifi_zombie_since_ms = 0;
+inline bool wifi_zombie_kicked = false;
 
 inline bool wifi_ps_disabled = false;
 inline bool wifi_roam_handoff_active = false;

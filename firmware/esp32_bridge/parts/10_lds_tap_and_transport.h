@@ -892,7 +892,7 @@ inline void evict_rear_clear_recovery_aux() {
 
 inline bool tcp_tx_failed = false;
 
-inline void close_client(esphome::uart::UARTComponent *uart);
+inline void close_client(esphome::uart::UARTComponent *uart, bool mark_abnormal = false);
 
 inline void flush_tx(esphome::uart::UARTComponent *uart = nullptr) {
   if (uart && tcp_tx_failed) {
@@ -1391,8 +1391,19 @@ inline void reset_auto_state() {
   dock_rock_start_ms = 0;
 }
 
-inline void close_client(esphome::uart::UARTComponent *uart) {
+inline void close_client(esphome::uart::UARTComponent *uart, bool mark_abnormal) {
   tcp_tx_failed = false;
+  bool was_active = auto_mode || passive_mode;
+  uint32_t now_ms = esphome::millis();
+  if (now_ms == 0) now_ms = 1u;
+  if (mark_abnormal && was_active) {
+    last_active_session_ms = now_ms;
+    last_idle_uart_ping_ms = now_ms;
+    if (wifi_zombie_since_ms == 0) {
+      wifi_zombie_since_ms = now_ms;
+      wifi_zombie_kicked = false;
+    }
+  }
   if (needs_safe_stop(true, true)) {
     send_safe_stop(uart);
   }

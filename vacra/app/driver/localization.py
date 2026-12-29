@@ -329,7 +329,7 @@ class LocalizationMixin:
         return ev is not None and ev.is_set()
 
     def _check_terrain_hazard_from_guard(self, res: dict, now_c: float, abs_vth: float = 0.0):
-        if self._hazard_cancel_set() or not terrain_hazard_eligible(int(getattr(self, "esp_mode", 0)), getattr(self, "busy_maneuver", None), bool(getattr(self, "_in_corner_maneuver", False)), now_c, float(getattr(self, "_last_corner_maneuver_end_ts", 0.0)), float(getattr(self, "_last_terrain_hazard_ts", 0.0))):
+        if self._hazard_cancel_set() or not terrain_hazard_eligible(int(getattr(self, "esp_mode", 0)), getattr(self, "busy_maneuver", None), bool(getattr(self, "_in_corner_maneuver", False)), now_c, float(getattr(self, "_last_corner_maneuver_end_ts", 0.0)), float(getattr(self, "_last_terrain_hazard_ts", 0.0)), last_undock=float(getattr(self, "_last_undock_ts", 0.0))):
             self._terrain_slip_win = []
             return
         tilt = calibrated_tilt_deg(self)

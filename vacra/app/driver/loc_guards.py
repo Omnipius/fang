@@ -183,3 +183,30 @@ def scan_unlevel_for_live_env(node, now_c: float, scan_seq=None, max_tilt_deg: f
     if (not math.isfinite(tilt)) or tilt >= max_tilt_deg:
         return True
     return _tilt_cooldown_active(node, now_c, cooldown_s) or _scan_tilt_info_unlevel(node, scan_seq, max_tilt_deg)
+
+
+def _dpos_converging(win: list) -> bool:
+    step_ok = all(win[i][1] <= win[i - 1][1] - 0.01 for i in range(1, len(win)))
+    return step_ok and (win[0][1] - win[-1][1]) >= 0.05
+
+
+def _all_win_have_err(win: list) -> bool:
+    for e in win:
+        if len(e) < 4:
+            return False
+    return True
+
+
+def _err_pair_ok(prev_e, cur_e) -> bool:
+    return cur_e[3] <= prev_e[3] - 0.01 and cur_e[1] <= prev_e[1] + 0.005
+
+
+def _err_converging(win: list) -> bool:
+    if not _all_win_have_err(win) or (win[0][3] - win[-1][3]) < 0.03:
+        return False
+    return all(_err_pair_ok(win[i - 1], win[i]) for i in range(1, len(win)))
+
+
+def is_converging_slip_window(win: list) -> bool:
+    """True when slip window shows clamped pose convergence (dpos or cur_err trending down)."""
+    return len(win) >= 2 and (_dpos_converging(win) or _err_converging(win))

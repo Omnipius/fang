@@ -4,6 +4,7 @@
 
 import math
 import threading
+import time
 
 
 _CANCEL_SEQ_INIT_LOCK = threading.Lock()
@@ -314,6 +315,21 @@ def undock_already_off_result(drv, d_back: float) -> tuple:
     if undock_pre_move_blocked(drv):
         return False, f"Undock aborted: {getattr(drv, 'last_error', '') or 'safety interlock'}"
     return True, f"Already off dock (d_back={d_back:.2f}m, ext_pwr=0, vext={drv.vext_v:.2f}V)"
+
+
+def finish_undock_relocalize(drv) -> None:
+    """Reset terrain-slip window, start post-undock grace, and relocalize against the static map."""
+    if undock_pre_move_blocked(drv):
+        return
+    drv._terrain_slip_win = []
+    drv._last_undock_ts = time.monotonic()
+    if not hasattr(drv, "_auto_relocalize_if_drifted"):
+        return
+    try:
+        drv._auto_relocalize_if_drifted(force_global=False)
+    except Exception as exc:
+        if hasattr(drv, "get_logger"):
+            drv.get_logger().warning(f"Post-undock relocalization skipped: {exc}")
 
 
 def prepare_undock_move_locked(drv) -> bool:
