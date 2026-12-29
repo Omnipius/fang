@@ -12,7 +12,7 @@ from web.paths import active_paths as _ap
 from web.mission_eco import pause_motors_for_replan, wp_already_passed_or_covered
 from web.mission_phase_helpers import can_final_dock, next_drive_wp
 from web.mission_phases import _line_start_for_wp
-from web.mission_phases_helpers import scaled_wp_clr
+from web.mission_phases_helpers import count_step_once, scaled_wp_clr
 from web.mission_stripes_helpers import (
     build_mission_run_record, check_stripe_pre_hazard, classify_mission_fault_code, empty_replan_candidates, ensure_dock_engaged_impl,
     ensure_stripe_engaged_impl, finalize_remap_auto_save, finalize_remap_no_save,
@@ -167,7 +167,7 @@ class MissionStripesMixin:
         if should_resume_motors(self, rs["tracker"], c_pose, wpt):
             self._set_clean_motors(True, rs["vacuum"], rs["brush"], reason=f"furniture {zname}")
         self._check_rearm_clean_motors(cur, rs["vacuum"], rs["brush"], at_wp_start=True)
-        rs["step_done"] += 1
+        count_step_once(rs, (zname, "furn", id(fl), w_idx), 1)
         with self.lock:
             self.wp_index, self.active_phase, self.phase_wp_seq, self.message = rs["step_done"], "furniture", f_base + w_idx, f"Edging {zname} furniture ({rs['step_done']}/{rs['total_steps']})"
         return self._exec_furniture_corner(rs, wpt, w_idx, zname) if wpt.get("action") in ("rotate", "reverse") else self._exec_furniture_drive(rs, fl, w_idx, c_pose, did_rc, zname)
@@ -186,8 +186,7 @@ class MissionStripesMixin:
     def _exec_furniture_drive(self, rs: dict, fl: list, w_idx: int, c_pose, did_rc: bool, zname: str):
         t_idx, via, end_corner = self._chain_straight_drive_run(fl, w_idx, blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=scaled_wp_clr(self, -0.018, 0.07, 0.15)))
         tw = fl[t_idx]
-        if t_idx > w_idx:
-            rs["step_done"] += t_idx - w_idx
+        if t_idx > w_idx and count_step_once(rs, (zname, "furn_chain", id(fl), w_idx, t_idx), t_idx - w_idx):
             with self.lock:
                 self.wp_index, self.message = rs["step_done"], f"Edging {zname} furniture ({rs['step_done']}/{rs['total_steps']})"
         skip_to = self._furn_drive_pre_skip(fl, t_idx, tw, end_corner, c_pose, rs["tracker"], zname)
@@ -292,13 +291,13 @@ class MissionStripesMixin:
             self.wp_index, self.active_phase, self.phase_wp_seq = rs["step_done"], "stripe", ctx["idx"]
             self.message = f"Cleaning {zname} ({rs['step_done']}/{rs['total_steps']})"
 
-    def _prep_stripe_motors_and_idx(self, rs: dict, ctx: dict, wp: dict, z_idx: int, zname: str, cur: dict):
+    def _prep_stripe_motors_and_idx(self, rs: dict, ctx: dict, wp: dict, z_idx: int, zname: str, cur: dict, seq_id: int = 0):
         cp = _cur_xy(cur, wp)
         if should_resume_motors(self, rs["tracker"], cp, wp):
             self._set_clean_motors(True, rs["vacuum"], rs["brush"], reason=f"clean {zname}", force=(z_idx == 0 and ctx["idx"] == 0))
         self._check_rearm_clean_motors(cur, rs["vacuum"], rs["brush"], at_wp_start=True)
         if _is_first_try(ctx):
-            rs["step_done"] += 1
+            count_step_once(rs, (zname, "stripe", seq_id, ctx["idx"]), 1)
         self._set_stripe_msg(rs, ctx, zname)
 
     def _live_pose_xy(self):
@@ -355,16 +354,15 @@ class MissionStripesMixin:
         ctx["rec_tries"], ctx["snag_tries"], ctx["idx"] = 0, 0, next_i
         return True
 
-    def _bump_stripe_chain_step(self, rs: dict, ctx: dict, idx: int, t_idx: int, zname: str):
-        if t_idx > idx and _is_first_try(ctx):
-            rs["step_done"] += t_idx - idx
+    def _bump_stripe_chain_step(self, rs: dict, ctx: dict, idx: int, t_idx: int, zname: str, seq_id: int = 0):
+        if t_idx > idx and _is_first_try(ctx) and count_step_once(rs, (zname, "stripe_chain", seq_id, idx, t_idx), t_idx - idx):
             with self.lock:
                 self.wp_index, self.message = rs["step_done"], f"Cleaning {zname} ({rs['step_done']}/{rs['total_steps']})"
 
     def _exec_stripe_drive_chain(self, rs: dict, ctx: dict, stripes: list, idx: int, zname: str, cur: dict, did_rc: bool) -> bool:
         t_idx, via, _ = self._chain_straight_drive_run(stripes, idx, blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=scaled_wp_clr(self, 0.012, 0.09, 0.18)))
         tw = stripes[t_idx]
-        self._bump_stripe_chain_step(rs, ctx, idx, t_idx, zname)
+        self._bump_stripe_chain_step(rs, ctx, idx, t_idx, zname, seq_id=id(stripes))
         line_s = None if (did_rc or idx == 0) else (stripes[idx - 1]["x"], stripes[idx - 1]["y"])
         stepover = self._stripe_stepover_flag(stripes, t_idx, line_s, rs["tracker"])
         if self._short_stripe_stub_cleaned(cur, tw, rs["tracker"], is_stepover=stepover):
@@ -377,7 +375,7 @@ class MissionStripesMixin:
         idx, wp = ctx["idx"], stripes[ctx["idx"]]
         if not ensure_stripe_engaged_impl(self, rs, cur, idx, zname):
             return False
-        self._prep_stripe_motors_and_idx(rs, ctx, wp, z_idx, zname, cur)
+        self._prep_stripe_motors_and_idx(rs, ctx, wp, z_idx, zname, cur, seq_id=id(stripes))
         if wp.get("action") == "rotate":
             return self._exec_stripe_rotate(rs, ctx, stripes, wp, cur, zname)
         if self._waypoint_blocked_by_live_env(wp, clearance_m=scaled_wp_clr(self, 0.012, 0.09, 0.18)):

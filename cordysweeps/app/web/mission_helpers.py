@@ -9,7 +9,7 @@ from typing import Optional
 
 from web.paths import active_paths as _active_paths
 from web.config import _ha_entity_for, _ha_get_state, _ha_press_button, calibrate_battery_pct, status_hazard_active
-from web.mission_eco import reset_stationary_pause_state, stripe_goal_already_covered, update_eco_motors, update_stationary_pause_eco
+from web.mission_eco import ensure_clean_motors_ok, reset_stationary_pause_state, rpc_call_ok, stripe_goal_already_covered, update_eco_motors, update_stationary_pause_eco
 from web.mission_helpers_ops import (
     close_eco_off_timer, engage_step_outcome, fuel_valid_flag, is_cleaning_active_status,
     log_motors_off_if_was_on, maybe_append_seg_motion, maybe_call_on_poll,
@@ -218,18 +218,15 @@ class MissionHelpersMixin:
     def _brush_need_on(self, cur: dict, brush: bool, force: bool) -> bool:
         return self._brush_wanted(brush) and (force or int(cur.get("brush_rpm") or 0) < 100)
 
-    def _ensure_brush_motor(self, cur: dict, brush: bool, force: bool, is_rearm: bool = False):
+    def _ensure_brush_motor(self, cur: dict, brush: bool, force: bool, is_rearm: bool = False) -> bool:
         bg = getattr(self, "_brush_guard", None)
         maybe_sync_brush_zone(bg, brush, status_pose, cur, self)
-        if self._brush_need_on(cur, brush, force):
-            self.mgr.call_driver("POST", "/internal/brush_on", timeout=8.0)
-            maybe_note_brush_on(bg, is_rearm)
-
-    def _ensure_clean_motors(self, vacuum: bool, brush: bool, force: bool = False, is_rearm: bool = False):
-        cur = self.mgr.get_live_state()["status"]
-        if vacuum and (force or int(cur.get("vac_rpm", 0) or 0) < 300):
-            self.mgr.call_driver("POST", "/internal/vacuum_on", timeout=8.0)
-        self._ensure_brush_motor(cur, brush, force, is_rearm=is_rearm)
+        if not self._brush_need_on(cur, brush, force): return True
+        ok = rpc_call_ok(self.mgr.call_driver("POST", "/internal/brush_on", timeout=8.0))
+        if ok: maybe_note_brush_on(bg, is_rearm)
+        return ok
+    def _ensure_clean_motors(self, vacuum: bool, brush: bool, force: bool = False, is_rearm: bool = False) -> bool:
+        return ensure_clean_motors_ok(self, vacuum, brush, force=force, is_rearm=is_rearm)
 
     def _motors_reading_low(self, cur: dict, vacuum: bool, brush: bool) -> bool:
         return motors_low_flag(cur, vacuum, brush, self._brush_wanted)
@@ -237,8 +234,10 @@ class MissionHelpersMixin:
     def _rearm_due(self, at_wp_start: bool, now_r: float) -> bool:
         return at_wp_start or (self._motor_zero_since > 0.0 and (now_r - self._motor_zero_since) >= 4.0)
 
+    def _rearm_allowed(self, cur: dict) -> bool:
+        return not (self._disconnect_blocked() or status_hazard_active(cur))
     def _rearm_needed(self, cur: dict, vacuum: bool, brush: bool) -> bool:
-        return bool(self._motors_desired_on and (vacuum or brush) and not self._disconnect_blocked() and self._motors_reading_low(cur, vacuum, brush))
+        return bool(self._motors_desired_on and (vacuum or brush) and self._rearm_allowed(cur) and self._motors_reading_low(cur, vacuum, brush))
 
     def _do_rearm_motors(self, cur: dict, vacuum: bool, brush: bool, at_wp_start: bool, now_r: float) -> None:
         self._ensure_clean_motors(vacuum, brush, force=True, is_rearm=True)
@@ -260,10 +259,9 @@ class MissionHelpersMixin:
             self._motor_zero_since = now_r
 
     def _motors_turn_on(self, vacuum: bool, brush: bool, reason: str, force: bool, now: float):
-        if self._disconnect_blocked():
-            return
+        if self._disconnect_blocked(): return
         was_on = self._motors_desired_on
-        self._ensure_clean_motors(vacuum, brush, force=(force or not was_on))
+        if not self._ensure_clean_motors(vacuum, brush, force=(force or not was_on)): return
         reset_stationary_pause_state(self)
         if was_on:
             return

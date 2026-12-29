@@ -133,7 +133,7 @@ input[type="checkbox"]:disabled{opacity:0.55}
 .tuning-row:has(input:disabled)>label{color:var(--muted);cursor:not-allowed}
 button.busy:disabled{cursor:wait}
 button.sm{padding:4px 8px;font-size:11px}
-button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible,canvas:focus-visible,.item.selectable:focus-visible,.item.selectable>.row-lbl:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible,canvas:focus-visible,pre.mono-box:focus-visible,.item.selectable:focus-visible,.item.selectable>.row-lbl:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .item.selectable>.row-lbl{cursor:pointer;border-radius:4px;padding:2px 4px;flex:1;min-width:0}
 .safety-bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;padding:6px 8px;margin-top:8px;border:1px solid var(--border);border-radius:8px;background:var(--panel-alt)}
 .map-hint{margin:0 0 6px;padding:2px 2px 0}
@@ -209,6 +209,9 @@ input[type=text]{background:var(--panel-alt);border:1px solid var(--border);colo
 .modal-dlg{background:var(--panel);color:var(--text);border:1px solid var(--accent);border-radius:12px;padding:14px;width:min(640px,94vw);max-height:90vh;overflow:auto;font-size:12px}
 dialog.modal-dlg:not([open]):not([data-fallback-open="1"]){display:none}
 dialog.modal-dlg[data-fallback-open="1"]{position:fixed;inset:0;margin:auto;height:fit-content;z-index:1100;box-shadow:0 20px 60px rgba(0,0,0,0.6)}
+#robot_modal[data-fallback-open="1"]{z-index:1110}
+#tuning_modal[data-fallback-open="1"]{z-index:1120}
+#ui_dialog[data-fallback-open="1"]{z-index:1130}
 body.fallback-modal-open::before{content:'';position:fixed;inset:0;background:rgba(0,0,0,0.6);z-index:1090}
 .modal-dlg::backdrop{background:rgba(0,0,0,0.6)}
 .small-dlg{width:min(380px,92vw)}

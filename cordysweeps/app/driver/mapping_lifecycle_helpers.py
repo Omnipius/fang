@@ -204,18 +204,56 @@ def assert_hazard_clear(ctrl, context: str) -> None:
         raise RuntimeError(f"{context} blocked by safety hazard")
 
 
+def poll_digital_wheel_drop(ctrl) -> bool:
+    if not hasattr(ctrl, "_parse_kv"):
+        return True
+    from battery_cal import parse_wheel_drop_kv
+    raw = ctrl._handshake_cmd("GetDigitalSensors", wait_s=2.0, expect="SNSR_LEFT_WHEEL_EXTENDED")
+    ok, dropped = parse_wheel_drop_kv(ctrl._parse_kv(raw))
+    if not ok:
+        return False
+    ctrl.wheel_drops = bool(dropped)
+    return True
+
+
+def assert_digital_sensors_safe(ctrl, context: str) -> None:
+    if not poll_digital_wheel_drop(ctrl):
+        ctrl.auto_mode = ctrl.engaged = False
+        raise RuntimeError(f"{context} blocked: digital sensors unreadable")
+    assert_hazard_clear(ctrl, context)
+
+
+def run_engage_auto_handshake(drv) -> None:
+    for cmd, ws in (("TestMode On", 3.0), ("SetLDSRotation On", 2.5)):
+        drv._handshake_cmd(cmd, wait_s=ws)
+    assert_digital_sensors_safe(drv, "Engage")
+    drv._handshake_cmd("SetMotor LWheelEnable RWheelEnable", wait_s=2.5)
+    drv._read_charger_kv()
+    drv._reset_engage_state()
+    time.sleep(drv._engage_settle_delay())
+    drv._send_geom_config()
+    ack = drv._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
+    if "AUTO_ON" not in ack:
+        raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
+    drv._engage_handshake_active = False
+    assert_hazard_clear(drv, "Engage")
+
+
 def start_manual_mapping_impl(ctrl) -> dict:
     assert_hazard_clear(ctrl, "Mapping")
-    for cmd, ws in (("TestMode On", 3.0), ("SetLDSRotation On", 2.5), ("SetMotor LWheelEnable RWheelEnable", 2.5)):
+    for cmd, ws in (("TestMode On", 3.0), ("SetLDSRotation On", 2.5)):
         ctrl._handshake_cmd(cmd, wait_s=ws)
+    assert_digital_sensors_safe(ctrl, "Mapping")
+    ctrl._handshake_cmd("SetMotor LWheelEnable RWheelEnable", wait_s=2.5)
     time.sleep(2.5)
     ctrl._send_geom_config()
     ack = ctrl._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
     if "AUTO_ON" not in ack:
         raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
     assert_hazard_clear(ctrl, "Mapping")
-    ctrl.auto_mode = ctrl.engaged = True
     capture_dock_calib_if_live(ctrl)
+    assert_hazard_clear(ctrl, "Mapping")
+    ctrl.auto_mode = ctrl.engaged = True
     return {"success": True, "mode": "manual", "slam_active": ctrl.is_slam_active(), "message": "Manual mapping started (robot engaged)"}
 
 

@@ -344,3 +344,83 @@ class MissionPauseAndFaultPropagationTests(unittest.TestCase):
         checks = iter([False, True])
         br._build_bumper_ctx = lambda *_a, **_kw: {}
         self.assertEqual(br._handle_bumper_tap(0, 0, 0, None, False, 1, False, lambda: next(checks))[0], 6)
+
+    def test_engage_digital_sensor_check_disengage_cliff_and_preset_guard(self):
+        from driver.driver_services import DriverServicesMixin
+        from driver.mapping_lifecycle_helpers import assert_digital_sensors_safe, run_engage_auto_handshake, start_manual_mapping_impl
+        from driver.robot_backend import StandardRos2Backend
+        ds = DriverServicesMixin.__new__(DriverServicesMixin)
+        ds.ctrl_lock, ds.rx_stop_ev, ds._bumper_lock = threading.Lock(), threading.Event(), threading.Lock()
+        ds.uart_fault_ev, ds.uart_dead_ev, ds.uart_recovered_ev = threading.Event(), threading.Event(), threading.Event()
+        ds._bumper_hits, ds.sock, ds._last_telem_ts, ds.wheel_drops, ds.cliff_active = [], None, 0.0, True, True
+        ds.last_error, ds._accumulate_slam_odom_before_reset = "Wheel drop", lambda **_kw: None
+        ds._reset_engage_state()
+        self.assertTrue(ds.wheel_drops)
+        self.assertEqual(ds.last_error, "Wheel drop")
+        ds.wheel_drops = False
+        ds._close_sock_quiet = ds.ha_switch = lambda *_a: None
+        ds.cancel_active_goal = lambda: None
+        res = SimpleNamespace(success=False, message="")
+        ds.srv_disengage(None, res)
+        self.assertTrue(ds.cliff_active)
+        be_drv = SimpleNamespace(engaged=True, auto_mode=True, vacuum_on=True, brush_on=True, side_brush_on=True, cliff_active=True, cancel_active_goal=lambda: None, pub_cmd_vel=None)
+        StandardRos2Backend(be_drv).disengage()
+        self.assertTrue(be_drv.cliff_active)
+        sent = []
+        ds.engaged, ds.auto_mode, ds.vacuum_on, ds.brush_on, ds._send_line = True, True, True, True, lambda c: sent.append(c)
+        ds._apply_live_preset(90, 1500)
+        self.assertEqual(sent, [])
+        ds.cliff_active, ds.wheel_drops = False, False
+        ds._parse_kv = lambda _r: {}
+        ds._handshake_cmd = lambda *_a, **_kw: ""
+        with self.assertRaises(RuntimeError):
+            assert_digital_sensors_safe(ds, "Engage")
+        ds._read_charger_kv = ds._send_geom_config = lambda: None
+        ds._engage_settle_delay = lambda: 0.0
+        ds._parse_kv = lambda _r: {"SNSR_LEFT_WHEEL_EXTENDED": "0", "SNSR_RIGHT_WHEEL_EXTENDED": "0"}
+        ds._handshake_cmd = lambda cmd, **kw: _trip_cliff_on_auto(ds, cmd, **kw)
+        ds._engage_handshake_active = True
+        with self.assertRaises(RuntimeError):
+            run_engage_auto_handshake(ds)
+        self.assertFalse(ds._engage_handshake_active)
+        mc = SimpleNamespace(
+            cliff_active=False, wheel_drops=False, engaged=False, auto_mode=False, _parse_kv=ds._parse_kv,
+            _send_geom_config=lambda: None, _handshake_cmd=lambda cmd, **_kw: "#ACK AUTO_ON" if cmd == "#AUTO ON" else "OK",
+            scan_ev=threading.Event(), _capture_dock_calib_on_start=lambda: setattr(mc, "cliff_active", True),
+            rx_thread=object(), is_slam_active=lambda: True,
+        )
+        with patch("driver.mapping_lifecycle_helpers.time.sleep", return_value=None), self.assertRaises(RuntimeError):
+            start_manual_mapping_impl(mc)
+        self.assertFalse(mc.engaged or mc.auto_mode)
+
+    def test_remap_undocked_error_dock_reengage_error_step_dedup_and_motor_guards(self):
+        from web.mission_helpers import MissionHelpersMixin
+        from web.mission_phases_helpers import _runner_live_status, count_step_once
+        from web.mission_stripes_helpers import ensure_dock_engaged_impl, finalize_remap_undocked_save
+        rs = {"final_state": "done", "final_msg": "ok"}
+        mgr_s = SimpleNamespace(save_mapping=lambda: {"success": False, "message": "disk full"})
+        finalize_remap_undocked_save(mgr_s, rs, "dock skipped")
+        self.assertEqual(rs["final_state"], "error")
+        self.assertTrue(rs["preserve_remap_stack"])
+        mgr_d = SimpleNamespace(get_live_state=lambda force=False: {"status": {"engaged": False}}, latest_status={"engaged": False}, capture_snapshot=lambda: {"s": 1})
+        r_d = SimpleNamespace(mgr=mgr_d, _ensure_engaged=lambda **_kw: False)
+        rs_nr = {"remap_mode": False, "final_state": "done", "final_msg": "ok"}
+        self.assertFalse(ensure_dock_engaged_impl(r_d, rs_nr, lambda *_a, **_kw: None))
+        self.assertEqual(rs_nr["final_state"], "error")
+        seen_force = []
+        r_f = SimpleNamespace(mgr=SimpleNamespace(get_live_state=lambda force=False: (seen_force.append(force), {"status": {"engaged": True}})[1]))
+        _runner_live_status(r_f)
+        self.assertEqual(seen_force, [True])
+        rs_cnt = {"step_done": 0}
+        self.assertTrue(count_step_once(rs_cnt, ("Den", "edge", 1, 2), 1))
+        self.assertFalse(count_step_once(rs_cnt, ("Den", "edge", 1, 2), 1))
+        self.assertEqual(rs_cnt["step_done"], 1)
+        mh = MissionHelpersMixin.__new__(MissionHelpersMixin)
+        mh.cancel_ev, mh.pause_ev, mh._brush_guard = threading.Event(), threading.Event(), None
+        mh._motors_desired_on, mh._motors_last_change_ts, mh._motor_zero_since = True, 0.0, 0.0
+        mh._brush_wanted = lambda _b: True
+        mh.mgr = SimpleNamespace(latest_status={}, get_live_state=lambda **_kw: {"status": {"vac_rpm": 0, "brush_rpm": 0}}, call_driver=lambda *_a, **_kw: {"success": False})
+        self.assertFalse(mh._rearm_needed({"cliff_active": True, "vac_rpm": 0, "brush_rpm": 0}, True, True))
+        mh._motors_desired_on = False
+        mh._motors_turn_on(True, True, "start", True, 1.0)
+        self.assertFalse(mh._motors_desired_on)

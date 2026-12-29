@@ -182,19 +182,16 @@ class BridgeProtocolSession:
     def _motion_blocked_by_dock(self) -> bool:
         return (self._wheels_active or self._motion is not None) and not self._is_undock_move()
 
-    def _sync_dock_power_interlock(self, events: list) -> None:
+    def _sync_dock_power_interlock(self, events: list, was_dock_back: bool = False) -> None:
         if self._in_dock_back_mode() or not self._docked_power_active(): return
         self._stop_docked_motors(events)
-        if self._motion_blocked_by_dock(): events.extend(self._finish_motion("#E DOCKED"))
-
+        if was_dock_back or self._motion_blocked_by_dock(): events.extend(self._finish_motion("#E DOCKED"))
     def _sync_hazards(self) -> list:
-        sensors = self.adapter.read_sensors()
-        events = []
+        sensors, events, was_dock = self.adapter.read_sensors(), [], self._in_dock_back_mode()
         self._sync_bumper_hazard(sensors, events)
         if self._sync_single_hazard(sensors, "cliff", "_cliff_hold", "#E CLIFF front 0", events): self._cliff_reported = True
         if self._sync_single_hazard(sensors, "wheel_drops", "_wheel_drop_hold", "#E WHEEL_DROP", events): self._wheel_drop_reported = True
-        self._sync_dock_power_interlock(events)
-        return events
+        self._sync_dock_power_interlock(events, was_dock); return events
 
     def _halt_wheels_only(self) -> None:
         self._motion = None
@@ -272,13 +269,15 @@ class BridgeProtocolSession:
         if self._wheel_drop_hold and not self._wheel_drop_reported: self._wheel_drop_reported = True; ev.append("#E WHEEL_DROP")
         return ev
 
+    def _sync_live_safety_holds(self) -> None:
+        s = self.adapter.read_sensors()
+        if s.get("cliff") and not self._cliff_hold: self._cliff_hold = True; self._halt_on_hazard()
+        if s.get("wheel_drops") and not self._wheel_drop_hold: self._wheel_drop_hold = True; self._halt_on_hazard()
     def _cmd_auto_on(self) -> list:
-        self.auto_mode = True; return self._unreported_hazards() + ["#ACK AUTO_ON"]
-
+        self._sync_live_safety_holds(); self.auto_mode = True; return self._unreported_hazards() + ["#ACK AUTO_ON"]
     def _cmd_auto_off(self) -> list: self.on_disconnect(); return ["#ACK AUTO_OFF"]
-
     def _cmd_passive_on(self) -> list:
-        self.passive_mode = True; return self._unreported_hazards() + ["#ACK PASSIVE_ON"]
+        self._sync_live_safety_holds(); self.passive_mode = True; return self._unreported_hazards() + ["#ACK PASSIVE_ON"]
 
     def _cmd_passive_off(self) -> list:
         self.passive_mode = False

@@ -42,6 +42,8 @@ class DriverServicesMixin:
             self._apply_live_tool("vacuum_on", "", be.set_vacuum, vac_pct)
             self._apply_live_tool("brush_on", "", be.set_brush, brush_rpm)
             return
+        from driver.dock_controller_helpers import clean_motor_ready_err
+        if clean_motor_ready_err(self): return
         self._apply_live_tool("vacuum_on", f"#VAC {vac_pct}", None, vac_pct)
         self._apply_live_tool("brush_on", f"#BRUSH {brush_rpm}", None, brush_rpm)
 
@@ -162,16 +164,14 @@ class DriverServicesMixin:
             self.odom_x = self.odom_y = self.odom_th = self.vx = self.vth = 0.0
 
     def _reset_engage_state(self):
+        from driver.dock_controller_helpers import dock_hazard_active
         self._accumulate_slam_odom_before_reset(zero_odom=True)
         self._last_telem_ts = 0.0
-        self.wheel_drops = self.vacuum_on = self.brush_on = self.side_brush_on = False
-        self.uart_fault_active = False
-        for ev in (self.uart_fault_ev, self.uart_dead_ev, self.uart_recovered_ev):
-            ev.clear()
-        self.last_error = ""
+        self.vacuum_on = self.brush_on = self.side_brush_on = self.uart_fault_active = False
+        for ev in (self.uart_fault_ev, self.uart_dead_ev, self.uart_recovered_ev): ev.clear()
+        if not dock_hazard_active(self): self.last_error = ""
         self.nav_state = "idle"
-        with self._bumper_lock:
-            self._bumper_hits.clear()
+        with self._bumper_lock: self._bumper_hits.clear()
 
     def _reset_post_auto_scan_state(self) -> int:
         self.odom_x = self.odom_y = self.odom_th = self.vx = self.vth = 0.0
@@ -265,23 +265,12 @@ class DriverServicesMixin:
             self._stationary_fix_active = False
 
     def _start_engage_handshake(self, saved_last_amcl):
+        from driver.mapping_lifecycle_helpers import run_engage_auto_handshake
         self._open_and_spawn_rx()
         pong = self._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")
-        if "#PONG" not in pong:
-            raise RuntimeError(f"Unexpected PING response: {pong!r}")
-        for cmd, ws in (("TestMode On", 3.0), ("SetLDSRotation On", 2.5), ("SetMotor LWheelEnable RWheelEnable", 2.5)):
-            self._handshake_cmd(cmd, wait_s=ws)
-        self._read_charger_kv()
-        self._reset_engage_state()
-        time.sleep(self._engage_settle_delay())
-        self._send_geom_config()
-        ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
-        if "AUTO_ON" not in ack:
-            raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
-        from driver.mapping_lifecycle_helpers import assert_hazard_clear
-        assert_hazard_clear(self, "Engage")
+        if "#PONG" not in pong: raise RuntimeError(f"Unexpected PING response: {pong!r}")
+        run_engage_auto_handshake(self)
         pre_seq = self._reset_post_auto_scan_state()
-        self._engage_handshake_active = False
         self._seed_engage_pose(saved_last_amcl)
         self._run_engaged_initial_fix(saved_last_amcl, pre_seq)
 
@@ -348,7 +337,7 @@ class DriverServicesMixin:
                 self.last_error = str(exc)
                 res.success, res.message = False, f"Disengage error: {exc}"
             finally:
-                self.auto_mode = self.cliff_active = False
+                self.auto_mode = False
                 self.rx_stop_ev.set()
                 self._close_sock_quiet()
                 try:

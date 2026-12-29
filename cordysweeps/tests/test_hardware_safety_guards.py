@@ -52,3 +52,21 @@ class HardwareSafetyGuardsTests(unittest.TestCase):
         sess.handle_line("#CLEAR_ERR")
         self.assertEqual(sess.build_telem_frame().split()[8], "0")
         self.assertIn("SNSR_LEFT_WHEEL_EXTENDED,0", sess.handle_line("GetDigitalSensors")[0])
+
+    def test_rooted_bridge_mode_on_polls_sensors_and_bumper_dock_emits_docked(self):
+        from firmware.rooted_vacuum_bridge.hardware_adapter import LoopbackSimAdapter
+        from firmware.rooted_vacuum_bridge.protocol import BridgeProtocolSession
+        ad = LoopbackSimAdapter(ext_pwr=0, fuel_pct=85.0)
+        sess = BridgeProtocolSession(ad)
+        ad.sensors["cliff"] = True
+        self.assertEqual(sess.handle_line("#AUTO ON"), ["#E CLIFF front 0", "#ACK AUTO_ON"])
+        ad.sensors["cliff"] = False; sess.handle_line("#CLEAR_ERR")
+        ad.sensors["wheel_drops"] = True
+        self.assertEqual(sess.handle_line("#PASSIVE ON"), ["#E WHEEL_DROP", "#ACK PASSIVE_ON"])
+        ad.sensors["wheel_drops"] = False; sess.handle_line("#CLEAR_ERR")
+        sess.handle_line("#DOCK_BACK 300 25 20")
+        ad.sensors["bmask"] = 1
+        ad.ext_pwr = 1
+        ev = sess.tick_motion(0.05)
+        self.assertIn("#E BUMPER 1", ev)
+        self.assertIn("#E DOCKED", ev)

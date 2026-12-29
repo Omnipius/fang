@@ -132,7 +132,7 @@ def finalize_remap_undocked_save(mgr, rs: dict, dock_msg: str) -> None:
     if sr.get("success"):
         rs["final_msg"] = f"Remap finished (2cm map saved) but dock failed: {dock_msg}"
         return
-    rs["preserve_remap_stack"] = True
+    rs["final_state"], rs["preserve_remap_stack"] = "error", True
     rs["final_msg"] = f"Remap finished but dock & auto-save failed ({dock_msg}; {sr.get('message')}) — SLAM map still in memory"
 
 
@@ -170,9 +170,11 @@ def ensure_dock_engaged_impl(runner, rs: dict, remap_save_fn) -> bool:
         runner._ensure_engaged(max_tries=2)
     if runner.mgr.latest_status.get("engaged"):
         return True
+    rs["fault_snapshot"], rs["final_state"] = runner.mgr.capture_snapshot(), "error"
     if rs.get("remap_mode"):
-        rs["final_state"] = "error"
         remap_save_fn(rs, docked_ok=False, dock_msg="unable to re-engage robot")
+    else:
+        rs["final_msg"] = "Clean finished but dock failed: unable to re-engage robot"
     return False
 
 

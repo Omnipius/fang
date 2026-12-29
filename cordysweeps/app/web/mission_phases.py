@@ -14,7 +14,7 @@ from web.mission_phase_helpers import (
     tail_repeats_recent_corner as _tail_repeats_recent_corner,
 )
 from web.mission_phases_helpers import (
-    adjust_reverse_wp, build_edge_replan_ctx, build_edge_retry_ctx, cancel_or_ok,
+    adjust_reverse_wp, build_edge_replan_ctx, build_edge_retry_ctx, cancel_or_ok, count_step_once,
     corner_action_req, corner_abort_msg, corner_recovery_status, drive_edge_indices,
     edge_fault_reason, edge_replan_base_ok, edge_retry_abort_msg, edge_retry_status_needed, edge_timeout_s,
     end_segment_record, ensure_edge_engaged_impl, enter_first_candidate, entry_abort_msg, fallback_anchor,
@@ -377,16 +377,15 @@ class MissionPhasesMixin:
             return ei, None, ring[ei].get("corner") in ("inside", "outside")
         return self._chain_straight_drive_run(ring, ei, blocked_fn=self._edge_waypoints_blocked_by_live_env_single)
 
-    def _advance_chain_step_count(self, rs: dict, target_idx: int, ei: int, zname: str) -> None:
-        if target_idx > ei:
-            rs["step_done"] += target_idx - ei
+    def _advance_chain_step_count(self, rs: dict, target_idx: int, ei: int, zname: str, ring_id: int = 0) -> None:
+        if target_idx > ei and count_step_once(rs, (zname, "edge_chain", ring_id, ei, target_idx), target_idx - ei):
             set_wp_index_msg(self, rs, zname)
 
     def _step_edge_drive(self, rs: dict, ring: list, ei: int, did_rc: bool, c_pose, zname: str, consec_skips: int = None):
         skips = int(getattr(self, "_active_edge_skips", 0)) if consec_skips is None else consec_skips
         target_idx, via_pts, end_corner = self._pick_edge_drive_target(ring, ei, c_pose, skips)
         target_wp = ring[target_idx]
-        self._advance_chain_step_count(rs, target_idx, ei, zname)
+        self._advance_chain_step_count(rs, target_idx, ei, zname, ring_id=id(ring))
         if is_edge_drive_skip(end_corner, c_pose, target_wp, ring, target_idx, rs["tracker"], wp_already_passed_or_covered, next_drive_wp):
             self.mgr.get_logger().info(f"[EDGE_WP_SKIP_PASSED] Skipping passed/covered {zname} edge wp ({target_wp['x']:.2f},{target_wp['y']:.2f})")
             return "done:4", target_idx, target_wp, True
@@ -407,7 +406,7 @@ class MissionPhasesMixin:
         if not self._motors_desired_on and not rs["tracker"].is_segment_cleaned(float(c_pose[0]), float(c_pose[1]), ewp["x"], ewp["y"]):
             self._set_clean_motors(True, rs["vacuum"], rs["brush"], reason=f"edge {zname}")
         self._check_rearm_clean_motors(cur, rs["vacuum"], rs["brush"], at_wp_start=True)
-        rs["step_done"] += 1
+        count_step_once(rs, (zname, "edge", id(ring), ei), 1)
         with self.lock: self.wp_index, self.active_phase, self.phase_wp_seq, self.message = rs["step_done"], "edge", ei, f"Edging {zname} ({rs['step_done']}/{rs['total_steps']})"
         if (act := ewp.get("action")) in ("rotate", "reverse"):
             return self._step_edge_corner_wp(rs, act, ewp, ei, len(ring), zname)

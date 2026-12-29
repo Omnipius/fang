@@ -223,3 +223,22 @@ def update_eco_motors(runner, tracker, px: float, py: float, pth: float, goal_xy
         return
     if runner._motors_desired_on:
         _check_eco_turn_off(runner, tracker, px, py, pth, goal_xy, vacuum, brush)
+
+
+def rpc_call_ok(res) -> bool:
+    return not (isinstance(res, dict) and res.get("success") is False)
+
+
+def _vac_motor_ok(runner, cur: dict, vacuum: bool, force: bool) -> bool:
+    if not (vacuum and (force or int(cur.get("vac_rpm", 0) or 0) < 300)):
+        return True
+    return rpc_call_ok(runner.mgr.call_driver("POST", "/internal/vacuum_on", timeout=8.0))
+
+
+def ensure_clean_motors_ok(runner, vacuum: bool, brush: bool, force: bool = False, is_rearm: bool = False) -> bool:
+    from web.config import status_hazard_active
+    cur = runner.mgr.get_live_state()["status"]
+    if status_hazard_active(cur):
+        return False
+    vac_ok = _vac_motor_ok(runner, cur, vacuum, force)
+    return bool(runner._ensure_brush_motor(cur, brush, force, is_rearm=is_rearm) and vac_ok)

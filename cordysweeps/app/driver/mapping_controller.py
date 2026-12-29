@@ -23,6 +23,7 @@ from driver.mapping_lifecycle_helpers import (
     has_bumper_overhang, map_yaml_text, maybe_clear_fresh_map_artifacts,
     mirror_checkpoint_ha,
     open_and_ping_mapping,
+    poll_digital_wheel_drop,
     start_manual_mapping_impl,
     posegraph_ok,
     reset_mapping_caches,
@@ -125,17 +126,23 @@ class MappingControllerMixin:
                 self._close_sock_quiet()
                 return False
 
+    def _manual_digital_ready(self) -> bool:
+        return poll_digital_wheel_drop(self) and self._reconnect_safe_to_engage()
+
     def _finish_manual_handshake(self) -> bool:
         pong = self._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")
         if "#PONG" not in pong or self.rx_stop_ev.is_set():
             return False
         self._handshake_cmd("TestMode On", wait_s=2.5)
         self._handshake_cmd("SetLDSRotation On", wait_s=2.0)
+        if not self._manual_digital_ready():
+            return False
         self._handshake_cmd("SetMotor LWheelEnable RWheelEnable", wait_s=2.0)
         time.sleep(1.0)
         self._send_geom_config()
         ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
-        return "AUTO_ON" in ack and not self.rx_stop_ev.is_set()
+        self._engage_handshake_active = False
+        return "AUTO_ON" in ack and self._reconnect_safe_to_engage()
 
     def _explorer_stopped(self) -> bool:
         exp = getattr(self, "_frontier_explorer", None)

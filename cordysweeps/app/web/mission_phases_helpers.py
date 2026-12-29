@@ -130,11 +130,27 @@ def quick_wp_call_status(cancel_ev, res, pause_ev=None) -> str:
     return "paused" if _is_paused(pause_ev) else "fault"
 
 
+def _call_live_state_fresh(fn) -> dict:
+    try:
+        res = fn(force=True)
+    except TypeError:
+        res = fn()
+    return res.get("status", {}) if isinstance(res, dict) else {}
+
+
 def _runner_live_status(runner) -> dict:
-    mgr = getattr(runner, "mgr", None)
-    fn = getattr(mgr, "get_live_state", None)
-    st = fn().get("status", {}) if callable(fn) else {}
+    fn = getattr(getattr(runner, "mgr", None), "get_live_state", None)
+    st = _call_live_state_fresh(fn) if callable(fn) else {}
     return st if isinstance(st, dict) else {}
+
+
+def count_step_once(rs: dict, key: tuple, delta: int = 1) -> bool:
+    seen = rs.setdefault("_counted_steps", set())
+    if key in seen:
+        return False
+    seen.add(key)
+    rs["step_done"] = int(rs.get("step_done", 0)) + delta
+    return True
 
 
 def _quick_live_hard_fault(runner) -> bool:
@@ -338,7 +354,7 @@ def _corner_pause_outcome(runner, rs: dict, profile: str, retry_on_resume: bool)
 def _corner_post_exec_outcome(runner, rs: dict, act: str, wp: dict, label: str, profile: str, res, pause_ev) -> str:
     if runner.cancel_ev.is_set():
         return "cancelled"
-    cur = runner.mgr.get_live_state().get("status", {})
+    cur = _runner_live_status(runner)
     if _corner_hard_fault(res, cur):
         return runner._recover_corner_action(rs, act, wp, label, profile)
     if _is_paused(pause_ev):

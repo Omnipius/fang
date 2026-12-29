@@ -4731,6 +4731,7 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   ivCtx.getEl('rd_model').value = 'custom';
   ivCtx.sandbox.onRobotModelSelectChange();
   assert.equal(ivCtx.getEl('rd_backend').value, 'ros2_cmd_vel');
+  ivCtx.sandbox.closeRobotModal();
   ivCtx.sandbox.openRobotModal(false);
   ivCtx.getEl('rd_backend').value = 'ros2_cmd_vel';
   ivCtx.getEl('rd_model').value = 'generic_round';
@@ -4742,6 +4743,7 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   ivCtx.sandbox.applyRobotSaveRes({ success: true, active_robot: 'other_bot', robots: [] }, 'bot_a', 0, true);
   assert.equal(vm.runInContext('lastTuningCommit', ivCtx.sandbox), null);
   // D8 -> custom -> D3 restores esp32_bridge; D3 -> D8 keeping esp32_bridge includes explicit robot_backend in diff; effectiveNextBackend mirrors preset
+  ivCtx.sandbox.closeRobotModal();
   ivCtx.sandbox.openRobotModal(true);
   ivCtx.getEl('rd_model').value = 'neato_d8_d10';
   ivCtx.sandbox.onRobotModelSelectChange();
@@ -5354,22 +5356,44 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   apCtx.sandbox.showDialogOnce('tuning_modal');
   assert.equal(tAttrs.get('data-fallback-open'), '1');
   assert.equal(apCtx.sandbox.topFallbackModalEl(), tDlg);
+  assert.equal(rAttrs.get('aria-hidden'), 'true');
   apCtx.sandbox.closeTuningModal();
   assert.equal(tAttrs.has('data-fallback-open'), false);
   assert.equal(apCtx.sandbox.topFallbackModalEl(), rDlg);
+  assert.equal(rAttrs.has('aria-hidden'), false);
+  // openRobotModal does not bump epoch when already open
+  const rEpBefore = vm.runInContext('robotModalEpoch', apCtx.sandbox);
+  apCtx.sandbox.openRobotModal(true);
+  assert.equal(vm.runInContext('robotModalEpoch', apCtx.sandbox), rEpBefore);
   apCtx.sandbox.closeRobotModal();
   assert.equal(rAttrs.has('data-fallback-open'), false);
-  // showUiDialog mode:'select' uses fallback #ui_dialog picker when showModal is absent; missing element refuses >1 options
+  // syncCppTabindex toggles tabindex="0" for visible overflowing #calib_cpp
+  const cppEl = apCtx.getEl('calib_cpp');
+  const cppAttrs = new Map();
+  cppEl.setAttribute = (k, v) => cppAttrs.set(k, v); cppEl.removeAttribute = (k) => cppAttrs.delete(k);
+  cppEl.style.display = 'block'; cppEl.hidden = false; cppEl.scrollWidth = 400; cppEl.clientWidth = 100;
+  apCtx.sandbox.syncCppTabindex();
+  assert.equal(cppAttrs.get('tabindex'), '0');
+  apCtx.sandbox.toggleCpp();
+  assert.equal(cppAttrs.has('tabindex'), false);
+  // showUiDialog mode:'select' uses fallback #ui_dialog picker and restores focus on close; missing element refuses >1 options
+  apCtx.sandbox.hideCalibDialog(dlg);
   const uDlg = apCtx.getEl('ui_dialog');
   const uAttrs = new Map();
-  uDlg.showModal = undefined; uDlg.close = undefined; uDlg.open = false;
+  let openerFocused = false;
+  const openerBtn = { tagName: 'BUTTON', id: 'del_opener', isConnected: true, hidden: false, disabled: false, style: {}, focus: () => { openerFocused = true; } };
+  apCtx.sandbox.document.activeElement = openerBtn;
+  uDlg.showModal = undefined; uDlg.close = undefined; uDlg.open = false; uDlg.contains = () => false;
   uDlg.setAttribute = (k, v) => uAttrs.set(k, v); uDlg.getAttribute = (k) => uAttrs.get(k); uDlg.removeAttribute = (k) => uAttrs.delete(k);
   const selP = apCtx.sandbox.showUiDialog('Pick', 'Choose one', { mode: 'select', options: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }] });
   assert.equal(uAttrs.get('data-fallback-open'), '1');
+  apCtx.sandbox.document.activeElement = apCtx.sandbox.document.body;
   apCtx.getEl('ui_dlg_select').value = 'b';
   apCtx.getEl('ui_dlg_ok').onclick({ preventDefault: () => {} });
   assert.equal(await selP, 'b');
+  assert.equal(openerFocused, true);
   assert.equal(await apCtx.sandbox.fallbackSelectDialog('Pick', { options: [{ id: 'a' }, { id: 'b' }] }), null);
+  apCtx.sandbox.showCalibDialog(dlg);
   // setFallbackModalInert includes #api_banner and #err_banner
   const inertSeen = [];
   const origQsa = apCtx.sandbox.document.querySelectorAll;
@@ -5378,8 +5402,9 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   apCtx.sandbox.document.querySelectorAll = origQsa;
   assert.match(inertSeen[0], /#api_banner/);
   assert.match(inertSeen[0], /#err_banner/);
+  removedAttrs.length = 0;
   apCtx.sandbox.hideCalibDialog(dlg);
-  assert.deepEqual(removedAttrs, ['data-fallback-open', 'role', 'aria-modal']);
+  assert.deepEqual(removedAttrs, ['data-fallback-open', 'role', 'aria-modal', 'inert', 'aria-hidden']);
   assert.equal(dlg.style.display, 'none');
   const stylesCss = fs.readFileSync(path.join(path.dirname(appJsPath), 'styles.css'), 'utf8');
   assert.match(stylesCss, /dialog\.modal-dlg\[data-fallback-open="1"\]\{position:fixed;inset:0;margin:auto/);
