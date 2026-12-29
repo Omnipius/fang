@@ -331,7 +331,6 @@ class TestRos2BackendAndBoardGeometry(unittest.TestCase):
             "_notify_motion": lambda self: None, "cancel_active_goal": lambda self: self.goal_cancel_ev.set(),
             "_clear_goal_events": lambda self, evs: [e.clear() for e in evs],
             "_start_goal_reject_msg": lambda self: "",
-            "_cancel_prev_goal_if_alive": lambda self: None,
             "_finish_goal_handle": lambda self, gh, st: setattr(gh, "status", st),
             "reached_ev": threading.Event(), "bumper_ev": threading.Event(),
             "obstacle_ev": threading.Event(), "snag_ev": threading.Event(), "stalled_ev": threading.Event(),
@@ -353,7 +352,7 @@ class TestRos2BackendAndBoardGeometry(unittest.TestCase):
         self.assertEqual(PathFollowerMixin.execute_path_goal(d, 1.0, 2.0, pre_stop_seq=pre), GoalStatus.STATUS_CANCELED)
         self.assertTrue(ev.is_set())
         gh = type("GH", (), {"status": None})()
-        with patch("driver.follow_path_helpers.snapshot_and_cancel_goal", side_effect=lambda drv: (bump_stop_cancel_seq(drv), pre)[1]):
+        with patch("driver.follow_path_helpers.read_stop_cancel_seq", side_effect=lambda drv: (bump_stop_cancel_seq(drv), pre)[1]):
             PathFollowerMixin._run_nav_pose_locked(d, gh, 1.0, 2.0, 0.0)
         self.assertEqual(gh.status, GoalStatus.STATUS_CANCELED)
 
@@ -440,6 +439,57 @@ class TestRos2BackendAndBoardGeometry(unittest.TestCase):
         ev.clear(); self.assertTrue(DockControllerMixin._staging_stop_now(d, GoalStatus.STATUS_CANCELED, 4))
         self.assertTrue(DockControllerMixin._staging_stop_now(d, GoalStatus.STATUS_ABORTED, 4))
         self.assertEqual(effective_battery_profile({"model": "neato_d8_d10", "robot_backend": "ros2_cmd_vel"}, environ={"NEATO_ROS2_BATT_PROFILE": "neato_d3_liion_degraded"}), "neato_d3_liion_degraded")
+
+    def test_maneuver_pending_exclusion_stop_seq_and_dock_power_guards(self):
+        import threading
+        from action_msgs.msg import GoalStatus
+        from driver.bumper_sensors import BumperSensorsMixin
+        from driver.dock_controller import DockControllerMixin
+        from driver.dock_controller_helpers import _dock_link_abort_reason, _undock_interlock_tripped
+        from driver.driver_services import DriverServicesMixin
+        from driver.follow_path_helpers import (
+            activate_locked_maneuver, begin_maneuver_cancel, cancel_prev_goal_for_nav,
+            dock_seq_aborted, end_maneuver_pending, release_locked_maneuver,
+        )
+        from driver.path_follower import PathFollowerMixin
+        ev, stops, fin = threading.Event(), [], []
+        clk = threading.Lock()
+        d = type("D", (), {
+            "engaged": True, "auto_mode": True, "sock": object(), "wheel_drops": False, "cliff_active": False,
+            "ext_pwr": 0, "vext_v": 0.0, "busy_maneuver": None, "_stop_cancel_seq": 0, "ctrl_lock": clk,
+            "goal_cancel_ev": ev, "goal_lock": threading.Lock(), "last_error": "", "dock_result": None,
+            "goal_thread": type("T", (), {"is_alive": lambda self: True})(),
+            "_goal_conn_ready": lambda self: True, "_stop_motion_for_cancel": lambda self: stops.append(1),
+            "_join_other_goal_thread": lambda self: None, "cancel_active_goal": lambda self: self.goal_cancel_ev.set(),
+            "_finish_goal_handle": lambda self, _gh, st: fin.append(st), "_send_line": lambda self, _l: True,
+            "_goal_cancelled": BumperSensorsMixin._goal_cancelled,
+            "_wait_fresh_scan": lambda self, timeout=3.0: [], "_measure_dock_walls": lambda self, _s: {},
+            "_in_dock_staging": lambda self, _m: True, "_dock_alive": DockControllerMixin._dock_alive,
+        })()
+        d._start_goal_reject_msg = PathFollowerMixin._start_goal_reject_msg.__get__(d)
+        d._goal_cancelled = d._goal_cancelled.__get__(d)
+        pre = begin_maneuver_cancel(d)
+        self.assertIn("maneuver", PathFollowerMixin.start_goal(d, 1.0, 2.0)["message"])
+        PathFollowerMixin._run_nav_pose_locked(d, object(), 1.0, 2.0, 0.0)
+        self.assertEqual((fin, stops, ev.is_set()), ([GoalStatus.STATUS_ABORTED], [], True))
+        end_maneuver_pending(d)
+        self.assertEqual(activate_locked_maneuver(d, "dock_backup", pre), "")
+        with clk:
+            self.assertEqual(cancel_prev_goal_for_nav(d, pre)[0], "busy")
+        res = type("R", (), {"success": False, "message": ""})()
+        with patch("driver.driver_services.maybe_backend_trigger", return_value=False), patch("driver.mapping_lifecycle_helpers.stop_active_background_tasks"):
+            DriverServicesMixin.srv_stop(d, None, res)
+        self.assertEqual(d.busy_maneuver, "dock_backup")
+        ev.clear()
+        self.assertFalse(DockControllerMixin._dock_alive(d))
+        self.assertEqual(_dock_link_abort_reason(d), "CANCELLED")
+        self.assertTrue(_undock_interlock_tripped(d))
+        release_locked_maneuver(d)
+        self.assertEqual((d.busy_maneuver, d._active_maneuver_seq), (None, None))
+        d.ext_pwr = 1
+        self.assertTrue(dock_seq_aborted(d, d._stop_cancel_seq))
+        self.assertFalse(BumperSensorsMixin._escape_ready(d))
+        self.assertEqual(DockControllerMixin._ensure_in_staging(d, d._stop_cancel_seq), "Dock staging aborted")
 
 if __name__ == "__main__":
     unittest.main()

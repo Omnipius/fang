@@ -46,8 +46,8 @@ class DockControllerMixin:
         return m
 
     def _dock_alive(self) -> bool:
-        ce = getattr(self, "goal_cancel_ev", None)
-        return bool(self.engaged and self.sock and not dock_hazard_active(self) and not (ce is not None and ce.is_set()))
+        from driver.follow_path_helpers import dock_servo_alive
+        return dock_servo_alive(self)
 
     def _dock_recover_lost(self, label: str):
         """Re-localize via Chamfer and square up to dock_staging_yaw when dock walls are lost."""
@@ -462,7 +462,9 @@ class DockControllerMixin:
 
     def _ensure_in_staging(self, pre_stop_seq=None):
         from driver.follow_path_helpers import dock_seq_aborted
-        if self._in_dock_staging(self._measure_dock_walls(self._wait_fresh_scan(timeout=3.0))): return None
+        in_box = self._in_dock_staging(self._measure_dock_walls(self._wait_fresh_scan(timeout=3.0)))
+        if dock_seq_aborted(self, pre_stop_seq): return "Dock staging aborted"
+        if in_box: return None
         st = self._navigate_to_dock_staging(pre_stop_seq=pre_stop_seq)
         return f"Failed to reach dock staging pose (status={st}): {self.last_error}" if (st != GoalStatus.STATUS_SUCCEEDED or dock_seq_aborted(self, pre_stop_seq)) else None
 
@@ -482,17 +484,16 @@ class DockControllerMixin:
 
     def _run_dock_locked(self, res, pre_seq: int):
         from driver.dock_controller_helpers import maybe_ros2_dock
-        from driver.robot_backend_ros2 import activate_locked_maneuver
+        from driver.follow_path_helpers import activate_locked_maneuver, release_locked_maneuver
         if dock_abort_if_unengaged(self, res): return res
         if (err := activate_locked_maneuver(self, "dock_nav", pre_seq)): res.success, res.message = False, err; return res
         try:
             if not maybe_ros2_dock(self, res): res.success, res.message = self._run_dock_sequence(pre_stop_seq=pre_seq)
         except Exception as exc: self.last_error, res.success, res.message = str(exc), False, f"Dock error: {exc}"
-        finally: self.busy_maneuver = None
+        finally: release_locked_maneuver(self)
         return res
 
     def srv_dock(self, req, res):
-        from driver.robot_backend_ros2 import snapshot_and_cancel_goal
+        from driver.follow_path_helpers import run_guarded_maneuver
         if dock_abort_if_unengaged(self, res): return res
-        pre_seq = snapshot_and_cancel_goal(self)
-        with self.ctrl_lock: return self._run_dock_locked(res, pre_seq)
+        return run_guarded_maneuver(self, lambda pre_seq: self._run_dock_locked(res, pre_seq))

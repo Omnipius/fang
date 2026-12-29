@@ -352,19 +352,23 @@ function restoreFootAfterRecovery(pred) {
   if (!el || !pred(el.innerText || '')) return;
   setFoot(mapLoadFailed ? MAP_LOAD_ERR_MSG : activeModeFootHint());
 }
+const SWITCH_ASSETS_FALLBACK_ERR = 'Robot switched, but failed to reload map/zones.';
+function isFloorListErrTxt(txt) {
+  return txt.startsWith('Floor list refresh failed:') || txt.startsWith('Floor list refresh failed.');
+}
 function isFloorAssetErrTxt(txt) {
-  return txt.startsWith('Map metadata refresh failed:') || txt.startsWith('Zone refresh failed:');
+  return txt.startsWith('Map metadata refresh failed:') || txt.startsWith('Zone refresh failed:') || txt === SWITCH_ASSETS_FALLBACK_ERR;
 }
 function isFloorListRecovered(prevPollErr, recoveredFloor) {
-  return (recoveredFloor && floorsLoaded) || prevPollErr.startsWith('Floor list refresh failed:');
+  return floorsLoaded && (recoveredFloor || isFloorListErrTxt(prevPollErr));
 }
 function isFloorRecoveryFootErr(txt, prevPollErr, recoveredFloor) {
   if (recoveredFloor && isFloorAssetErrTxt(txt)) return true;
-  if (txt.startsWith('Floor list refresh failed:')) return isFloorListRecovered(prevPollErr, recoveredFloor);
+  if (isFloorListErrTxt(txt)) return isFloorListRecovered(prevPollErr, recoveredFloor);
   return txt.startsWith('Switched to ') && txt.includes('reloading map/zones failed:');
 }
 function isRecoveredPollFootErr(txt, prevPollErr = '', recoveredFloor = false) {
-  if (txt.startsWith('Status poll error:') || txt.startsWith('Floor asset reload failed:')) return true;
+  if (txt.startsWith('Status poll error:') || txt.startsWith('Floor asset reload failed:') || txt === SWITCH_ASSETS_FALLBACK_ERR) return true;
   if (txt.startsWith('Startup failed: ')) return startupDataReady() && !startupLoadError;
   return isFloorRecoveryFootErr(txt, prevPollErr, recoveredFloor);
 }
@@ -1367,6 +1371,10 @@ function isValidFloorsPayload(res) {
   if (active === null) return false;
   return !active || res.floors.some((fl) => fl.id === active);
 }
+function clearRecoveredFloorListErr() {
+  if (isFloorListErrTxt(pollLoadError)) { pollLoadError = ''; syncApiBanner(); }
+  restoreFootAfterRecovery((t) => isFloorListErrTxt(t));
+}
 function applyFloorsResponse(sel, res) {
   const nextActive = resolveRawActiveFloor(res) || '';
   const opts = res.floors.map((fl) => makeFloorOption(fl, nextActive));
@@ -1375,7 +1383,7 @@ function applyFloorsResponse(sel, res) {
   appendChildren(sel, opts);
   floorsLoaded = true;
   if (metaLoaded && zonesLoaded) { startupLoadError = ''; syncApiBanner(); }
-  if (!floorReloadDirty) restoreFootAfterRecovery((t) => t.startsWith('Floor list refresh failed:'));
+  if (!floorReloadDirty) clearRecoveredFloorListErr();
   syncFloorDeleteButton();
   renderRobotControls();
 }
@@ -1458,7 +1466,7 @@ function trimOrFallbackFloor(val, fallback) {
 }
 function clearFloorPollLoadErr(includeFloorList = true) {
   if (!pollLoadError || pollLoadError.startsWith('Status poll error:')) return;
-  if (!includeFloorList && pollLoadError.startsWith('Floor list refresh failed:')) return;
+  if (!includeFloorList && isFloorListErrTxt(pollLoadError)) return;
   pollLoadError = '';
   syncApiBanner();
 }
@@ -1471,7 +1479,7 @@ async function applyActivatedFloor(floorId, res) {
   lastActiveFloor = activeFloorId;
   floorReloadDirty = false;
   clearFloorPollLoadErr(floorsLoaded);
-  restoreFootAfterRecovery((t) => isFloorAssetErrTxt(t) || (floorsLoaded && t.startsWith('Floor list refresh failed:')));
+  restoreFootAfterRecovery((t) => isFloorAssetErrTxt(t) || (floorsLoaded && isFloorListErrTxt(t)));
   syncFloorSelectVal();
   syncButtonStates();
   refreshMapImgAt(buildMapUrl('t=' + Date.now()));
@@ -1517,7 +1525,10 @@ function floorPromptInvalid(name, myEp) {
 async function refreshFloorsAfterCrud(myEp) {
   const quiet = myEp !== pollEpoch;
   if (quiet && floorReloadDirty) { floorsLoaded = false; return; }
-  if (!(await loadFloors({ quiet })) && quiet) floorsLoaded = false;
+  const reqEp = pollEpoch, reqSeq = floorsLoadSeq;
+  if (!(await loadFloors({ quiet })) && pollEpoch === reqEp && floorsLoadSeq <= reqSeq + 1) {
+    floorsLoaded = false;
+  }
 }
 async function createFloor() {
   closeMenus();
@@ -1966,7 +1977,7 @@ function applyDirtyFloorTelemetry() {
 function clearRecoveredPollErr(recoveredFloor = false) {
   const prevPollErr = pollLoadError;
   clearStartupErrIfReady();
-  pollLoadError = '';
+  if (floorsLoaded || !isFloorListErrTxt(prevPollErr)) pollLoadError = '';
   syncApiBanner();
   restoreFootAfterRecovery((t) => isRecoveredPollFootErr(t, prevPollErr, recoveredFloor));
 }
@@ -4522,11 +4533,19 @@ function recordRobotsLoadErr(msg) {
   robotsRetryAfter = Date.now() + 15000;
   syncApiBanner();
 }
+function closeCrossTabStaleRobotModals(prevActive, nextActive) {
+  if (!prevActive || !nextActive || prevActive === nextActive) return;
+  if (calibModalVisible()) closeCalib();
+  if (tuningModalOpen() && tuningLoaded && tuningRobotId && tuningRobotId !== nextActive) closeTuningModal();
+}
 function applyRobotsPayload(data, mySeq = robotsLoadSeq) {
   if (!data || !Array.isArray(data.robots)) { recordRobotsLoadErr('Robot list error: invalid response'); return false; }
   if (data.robots.length > 0) lastTuningOpenFailEp = -1;
+  const prevActive = robotsData.active_robot || '';
   robotsCommittedSeq = Math.max(robotsCommittedSeq, mySeq);
-  robotsLoaded = true; robotsData = data; clearRobotsLoadErr(); renderRobotControls(); syncActiveRobotBackendNow();
+  robotsLoaded = true; robotsData = data; clearRobotsLoadErr();
+  closeCrossTabStaleRobotModals(prevActive, data.active_robot || '');
+  renderRobotControls(); syncActiveRobotBackendNow();
   return true;
 }
 function handleRobotsLoadErr(e) {
@@ -4585,17 +4604,16 @@ async function reloadRobotSwitchAssets() {
   renderRobotControls();
   const m = await trySwitchLoader(loadMeta, 'Map metadata refresh failed', myEp);
   const z = m.ok ? await trySwitchLoader(refreshZones, 'Zone refresh failed', myEp) : { ok: false, err: '', raw: '' };
-  const mzFallback = 'Robot switched, but failed to reload map/zones.';
   const toastMsg = joinToastParts([
     switchAssetFailMsg(fl, 'Floor list refresh failed.'),
-    switchAssetFailMsg(m, mzFallback),
-    m.ok ? switchAssetFailMsg(z, mzFallback) : '',
+    switchAssetFailMsg(m, SWITCH_ASSETS_FALLBACK_ERR),
+    m.ok ? switchAssetFailMsg(z, SWITCH_ASSETS_FALLBACK_ERR) : '',
   ]);
   return { ok: fl.ok && m.ok && z.ok, toastMsg, primaryErr: switchPollErr(fl, m, z) };
 }
 function handleSwitchAssetsFail(assets) {
   floorReloadDirty = true;
-  const msg = assets.toastMsg || 'Robot switched, but failed to reload map/zones.';
+  const msg = assets.toastMsg || SWITCH_ASSETS_FALLBACK_ERR;
   const pollMsg = assets.primaryErr || msg;
   pollLoadError = pollMsg;
   setFoot(pollMsg);
@@ -4628,7 +4646,7 @@ async function finishSwitchRobotOk(res, robotId) {
   lastActiveFloor = activeFloorId;
   floorReloadDirty = false;
   clearFloorPollLoadErr();
-  restoreFootAfterRecovery((t) => isFloorAssetErrTxt(t) || t.startsWith('Floor list refresh failed:'));
+  restoreFootAfterRecovery((t) => isFloorAssetErrTxt(t) || isFloorListErrTxt(t));
   syncFloorSelectVal();
   refreshMapImgAt(buildMapUrl(`t=${Date.now()}`));
   showToast(`Active robot: ${res.robot?.name || robotId}`);

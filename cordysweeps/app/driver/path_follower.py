@@ -15,14 +15,15 @@ from std_msgs.msg import String
 
 from driver.follow_path_helpers import (
     apply_follow_path_goal, apply_follow_path_result,
-    build_follow_path_msg, bump_stop_cancel_seq, cancel_follow_path_handle, seq_cancelled,
+    build_follow_path_msg, bump_stop_cancel_seq, cancel_follow_path_handle,
+    maneuver_busy_name, seq_cancelled,
 )
 from driver.geom_utils import quat_to_yaw, wrap_angle
 
 
 class PathFollowerMixin:
     def goal_nav_cb(self, _goal_request):
-        return GoalResponse.ACCEPT if (self._goal_conn_ready() and not getattr(self, "busy_maneuver", None)) else GoalResponse.REJECT
+        return GoalResponse.ACCEPT if (self._goal_conn_ready() and not maneuver_busy_name(self)) else GoalResponse.REJECT
 
     def cancel_nav_cb(self, _goal_handle):
         bump_stop_cancel_seq(self)
@@ -74,11 +75,14 @@ class PathFollowerMixin:
         finally: done_ev.set()
 
     def _run_nav_pose_locked(self, goal_handle, x: float, y: float, yaw: float):
-        from driver.follow_path_helpers import check_and_clear_goal_cancel, snapshot_and_cancel_goal
-        if getattr(self, "busy_maneuver", None): self._finish_goal_handle(goal_handle, GoalStatus.STATUS_ABORTED); return
-        pre_seq = snapshot_and_cancel_goal(self)
+        from driver.follow_path_helpers import cancel_prev_goal_for_nav, claim_goal_start, goal_reject_status, read_stop_cancel_seq
+        if maneuver_busy_name(self): self._finish_goal_handle(goal_handle, GoalStatus.STATUS_ABORTED); return
+        pre_seq = read_stop_cancel_seq(self)
+        if (kind := cancel_prev_goal_for_nav(self, pre_seq)[0]):
+            self._finish_goal_handle(goal_handle, goal_reject_status(kind, GoalStatus.STATUS_ABORTED, GoalStatus.STATUS_CANCELED)); return
         with self.goal_lock:
-            st = self._exec_nav_goal_locked(goal_handle, x, y, yaw, pre_seq) if check_and_clear_goal_cancel(self, pre_seq) else GoalStatus.STATUS_CANCELED
+            kind, _ = claim_goal_start(self, pre_seq)
+            st = goal_reject_status(kind, GoalStatus.STATUS_ABORTED, GoalStatus.STATUS_CANCELED) if kind else self._exec_nav_goal_locked(goal_handle, x, y, yaw, pre_seq)
         self._finish_goal_handle(goal_handle, st)
 
     def _exec_nav_goal_locked(self, goal_handle, x: float, y: float, yaw: float, pre_seq: int) -> int:
@@ -425,22 +429,17 @@ class PathFollowerMixin:
             return "Robot is docked on external power — undock first"
         return "Engage robot first"
 
-    def _cancel_prev_goal_if_alive(self):
-        t_prev = getattr(self, "goal_thread", None)
-        if t_prev and t_prev.is_alive():
-            self.cancel_active_goal()
-
     def _start_goal_reject_msg(self) -> str:
         if not self._goal_conn_ready(): return self._goal_blocked_msg()
-        return f"Robot busy ({bm})" if (bm := getattr(self, "busy_maneuver", None)) else ""
+        return f"Robot busy ({bm})" if (bm := maneuver_busy_name(self)) else ""
 
     def start_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None, line_start: list = None, via_points: list = None, mid_goal: bool = False) -> dict:
-        from driver.follow_path_helpers import check_and_clear_goal_cancel, read_stop_cancel_seq
+        from driver.follow_path_helpers import cancel_prev_goal_for_nav, claim_goal_start, read_stop_cancel_seq
         if (err := self._start_goal_reject_msg()): return {"success": False, "message": err}
         gid, pre_seq = goal_id or f"g_{int(time.monotonic() * 1000)}", read_stop_cancel_seq(self)
-        self._cancel_prev_goal_if_alive()
+        if (err := cancel_prev_goal_for_nav(self, pre_seq)[1]): return {"success": False, "message": err}
         with self.goal_lock:
-            if not check_and_clear_goal_cancel(self, pre_seq): return {"success": False, "message": "Cancelled by stop"}
+            if (err := claim_goal_start(self, pre_seq)[1]): return {"success": False, "message": err}
             gen = int(getattr(self, "_goal_gen", 0)) + 1
             self._goal_gen, self.active_goal_id, self.nav_state = gen, gid, "navigating"
             self._launch_goal_thread(gid, gen, x, y, yaw, has_yaw, line_start, via_points, mid_goal, pre_stop_seq=pre_seq)
@@ -487,10 +486,9 @@ class PathFollowerMixin:
 
     def cancel_active_goal(self):
         self.goal_cancel_ev.set()
-        if hasattr(self, "_notify_motion"):
-            self._notify_motion()
+        if hasattr(self, "_notify_motion"): self._notify_motion()
         self.active_nav_path = []
         self._stop_motion_for_cancel()
         self._join_other_goal_thread()
-        with self.goal_lock:
-            self.nav_state = "cancelled"
+        with self.goal_lock: self.nav_state = "cancelled"
+        self._join_other_goal_thread()

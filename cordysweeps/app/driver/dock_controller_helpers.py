@@ -392,8 +392,8 @@ def ev_abort_hard_fault(drv) -> bool:
 
 
 def _undock_interlock_tripped(drv) -> bool:
-    cancel_ev = getattr(drv, "goal_cancel_ev", None)
-    return bool(dock_hazard_active(drv) or (cancel_ev is not None and cancel_ev.is_set()) or getattr(drv, "dock_result", None) in ("WHEEL_DROP", "MOTOR_INTERLOCK", "WATCHDOG"))
+    from driver.follow_path_helpers import _dock_cancel_or_seq
+    return bool(dock_hazard_active(drv) or _dock_cancel_or_seq(drv, getattr(drv, "_active_maneuver_seq", None)) or getattr(drv, "dock_result", None) in ("WHEEL_DROP", "MOTOR_INTERLOCK", "WATCHDOG"))
 
 
 def _undock_link_lost(drv) -> bool:
@@ -471,8 +471,8 @@ def _fallback_dock_rotate(drv, cmd: str) -> bool:
 
 
 def _dock_link_abort_reason(drv) -> str:
-    ce = getattr(drv, "goal_cancel_ev", None)
-    if ce is not None and ce.is_set():
+    from driver.follow_path_helpers import _dock_cancel_or_seq
+    if _dock_cancel_or_seq(drv, getattr(drv, "_active_maneuver_seq", None)):
         return "CANCELLED"
     return "DISCONNECTED" if _undock_link_lost(drv) else ""
 

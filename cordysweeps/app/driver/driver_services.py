@@ -362,7 +362,6 @@ class DriverServicesMixin:
         if maybe_backend_trigger(self, "stop", res): return res
         from driver.mapping_lifecycle_helpers import stop_active_background_tasks
         self.cancel_active_goal(); stop_active_background_tasks(self)
-        self.busy_maneuver = None
         if self.sock:
             self._send_line("#STOP")
             if getattr(self, "passive_mapping", False): self._send_line("Clean Stop")
@@ -482,17 +481,8 @@ class DriverServicesMixin:
         return True, f"Undocked to odom=({self.odom_x:.2f}, {self.odom_y:.2f}), ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V"
 
     def _run_undock_guarded(self, res):
-        from driver.dock_controller_helpers import maybe_ros2_undock, undock_abort_reason
-        from driver.robot_backend_ros2 import activate_locked_maneuver, snapshot_and_cancel_goal
-        pre_seq = snapshot_and_cancel_goal(self)
-        with self.ctrl_lock:
-            if (reason := undock_abort_reason(self) or activate_locked_maneuver(self, "undock", pre_seq)):
-                res.success, res.message = False, reason; return res
-            try:
-                if not maybe_ros2_undock(self, res): res.success, res.message = self._run_undock_move()
-            except Exception as exc: self.last_error = str(exc); res.success, res.message = False, f"Undock error: {exc}"
-            finally: self.busy_maneuver = None
-        return res
+        from driver.follow_path_helpers import exec_undock_locked, run_guarded_maneuver
+        return run_guarded_maneuver(self, lambda pre_seq: exec_undock_locked(self, res, pre_seq))
 
     def srv_undock(self, req, res):
         from driver.dock_controller_helpers import undock_abort_reason

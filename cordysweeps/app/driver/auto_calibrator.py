@@ -223,16 +223,14 @@ class AutoCalibrator:
         if th is not None and th.is_alive() and th is not threading.current_thread(): th.join(timeout=2.0)
 
     def _begin_auto_cal_locked(self, driver) -> bool:
-        if self.active or getattr(driver, "busy_maneuver", None): return False
+        from driver.follow_path_helpers import claim_auto_cal_maneuver, maneuver_busy_name
+        if self.active or maneuver_busy_name(driver): return False
         ok, msg = driver_ready_for_cal(driver)
-        if not ok:
-            self.error, self.phase, self.message, self.active = msg, "error", msg, False
-            return False
-        driver.busy_maneuver, self.active, self.error, self._driver = "auto_cal", True, "", driver
+        if not ok: self.error, self.phase, self.message, self.active = msg, "error", msg, False; return False
+        if not claim_auto_cal_maneuver(driver): return False
+        self.active, self.error, self._driver = True, "", driver
         self.phase, self.message = "starting", "Starting autonomous calibration"
         self._stop_ev.clear()
-        cancel_ev = getattr(driver, "goal_cancel_ev", None)
-        if cancel_ev is not None: cancel_ev.clear()
         self._thread = threading.Thread(target=self.run_sync, args=(driver, False, True), daemon=True)
         self._thread.start()
         return True
@@ -245,9 +243,10 @@ class AutoCalibrator:
             if clk is not None: clk.release()
 
     def _aborted(self, driver) -> bool:
-        cancel_ev = getattr(driver, "goal_cancel_ev", None)
-        cancelled = bool(cancel_ev is not None and cancel_ev.is_set())
-        from driver.dock_controller_helpers import dock_hazard_active; return self._stop_ev.is_set() or cancelled or not getattr(driver, "engaged", False) or dock_hazard_active(driver)
+        from driver.dock_controller_helpers import dock_hazard_active
+        from driver.follow_path_helpers import _dock_cancel_or_seq
+        cancelled = _dock_cancel_or_seq(driver, getattr(driver, "_active_maneuver_seq", None))
+        return self._stop_ev.is_set() or cancelled or not getattr(driver, "engaged", False) or dock_hazard_active(driver)
 
     def _collect_imu_sample(self, driver, samples: list) -> bool:
         if self._aborted(driver):
@@ -458,17 +457,18 @@ class AutoCalibrator:
 
     @staticmethod
     def _cleanup_after_cal(driver):
+        from driver.follow_path_helpers import release_locked_maneuver
         ch_lock = getattr(driver, "_chamfer_lock", None)
         if ch_lock is not None:
             with ch_lock: driver._chamfer_scan = None
         tr = getattr(driver, "_realtime_tracker", None)
         if tr is not None and hasattr(tr, "reset"): tr.reset()
-        driver.busy_maneuver = None
+        release_locked_maneuver(driver)
 
     @staticmethod
     def _release_auto_cal_busy(driver):
-        if getattr(driver, "busy_maneuver", None) == "auto_cal":
-            driver.busy_maneuver = None
+        from driver.follow_path_helpers import release_locked_maneuver
+        if getattr(driver, "busy_maneuver", None) == "auto_cal": release_locked_maneuver(driver)
 
     def _abort_owned_cal(self, driver, msg: str):
         self._release_auto_cal_busy(driver)

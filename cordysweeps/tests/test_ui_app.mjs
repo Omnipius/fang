@@ -5999,3 +5999,47 @@ test('robot-switch asset recovery, mapping refresh ordering, cleaned abort, and 
   ctx.sandbox.apiRequest = origApi;
   assert.ok(metaCalls >= 0);
 });
+
+test('floor fallback recovery, stale crud reload guard, and cross-tab modal cleanup', async () => {
+  const ctx = loadAppSandbox();
+  const foot = ctx.getEl('foot');
+  // Non-throw floor list fallback preserved while unloaded and recovered once loaded
+  vm.runInContext(`mode = 'select'; mapLoadFailed = false; floorsLoaded = false; metaLoaded = true; zonesLoaded = true; startupLoadError = '';`, ctx.sandbox);
+  vm.runInContext(`pollLoadError = 'Floor list refresh failed.';`, ctx.sandbox);
+  foot.innerText = 'Floor list refresh failed.';
+  ctx.sandbox.clearFloorPollLoadErr(false);
+  assert.equal(vm.runInContext('pollLoadError', ctx.sandbox), 'Floor list refresh failed.');
+  ctx.sandbox.clearRecoveredPollErr(false);
+  assert.equal(vm.runInContext('pollLoadError', ctx.sandbox), 'Floor list refresh failed.');
+  assert.equal(foot.innerText, 'Floor list refresh failed.');
+  vm.runInContext(`pollLoadError = 'Floor list refresh failed: 500';`, ctx.sandbox);
+  foot.innerText = 'Floor list refresh failed: 500';
+  ctx.sandbox.clearRecoveredPollErr(false);
+  assert.equal(vm.runInContext('pollLoadError', ctx.sandbox), 'Floor list refresh failed: 500');
+  assert.equal(foot.innerText, 'Floor list refresh failed: 500');
+  ctx.sandbox.applyFloorsResponse(ctx.getEl('floor_select'), { active_floor: 'f1', floors: [{ id: 'f1', name: 'Main' }] });
+  assert.equal(vm.runInContext('pollLoadError', ctx.sandbox), '');
+  assert.equal(foot.innerText, vm.runInContext('DEFAULT_FOOT_HINT', ctx.sandbox));
+  // Non-throw switch asset fallback message recovers in #foot
+  foot.innerText = 'Robot switched, but failed to reload map/zones.';
+  ctx.sandbox.clearRecoveredPollErr(false);
+  assert.equal(foot.innerText, vm.runInContext('DEFAULT_FOOT_HINT', ctx.sandbox));
+  // Superseded stale refreshFloorsAfterCrud does not clobber floorsLoaded; non-quiet real failure does
+  const origLF = ctx.sandbox.loadFloors;
+  vm.runInContext('floorsLoaded = true; floorReloadDirty = false;', ctx.sandbox);
+  ctx.sandbox.loadFloors = async () => { vm.runInContext('floorsLoadSeq += 3;', ctx.sandbox); return false; };
+  await ctx.sandbox.refreshFloorsAfterCrud(vm.runInContext('pollEpoch', ctx.sandbox));
+  assert.equal(vm.runInContext('floorsLoaded', ctx.sandbox), true);
+  ctx.sandbox.loadFloors = async () => { vm.runInContext('floorsLoadSeq += 1;', ctx.sandbox); return false; };
+  await ctx.sandbox.refreshFloorsAfterCrud(vm.runInContext('pollEpoch', ctx.sandbox));
+  assert.equal(vm.runInContext('floorsLoaded', ctx.sandbox), false);
+  ctx.sandbox.loadFloors = origLF;
+  // Cross-tab active_robot change closes stale calib modal & loaded tuning modal, keeps in-flight tuning modal
+  vm.runInContext(`robotsData = { active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A' }] }; document.getElementById('calib_modal').open = true; document.getElementById('tuning_modal').open = true; tuningLoaded = true; tuningRobotId = 'bot_a';`, ctx.sandbox);
+  ctx.sandbox.applyRobotsPayload({ active_robot: 'bot_b', robots: [{ id: 'bot_b', name: 'B' }] }, 9);
+  assert.equal(ctx.getEl('calib_modal').open, false);
+  assert.equal(ctx.getEl('tuning_modal').open, false);
+  vm.runInContext(`robotsData = { active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A' }] }; document.getElementById('tuning_modal').open = true; tuningLoaded = false; tuningRobotId = 'bot_b';`, ctx.sandbox);
+  ctx.sandbox.applyRobotsPayload({ active_robot: 'bot_b', robots: [{ id: 'bot_b', name: 'B' }] }, 10);
+  assert.equal(ctx.getEl('tuning_modal').open, true);
+});
