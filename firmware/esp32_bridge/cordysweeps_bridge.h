@@ -1884,11 +1884,12 @@ inline bool parse_finite_float(const char *s, float &out) {
   if (!s) return false;
   const char *p = s;
   while (*p == ' ' || *p == '\r' || *p == '\t') p++;
-  if (*p == '+' || *p == '-') p++;
-  if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) return false;
+  const char *num = (*p == '+' || *p == '-') ? (p + 1) : p;
+  if (!((*num >= '0' && *num <= '9') || *num == '.')) return false;
+  if (num[0] == '0' && (num[1] == 'x' || num[1] == 'X')) return false;
   char *end = nullptr;
-  float v = strtof(s, &end);
-  if (end == s || !std::isfinite(v)) return false;
+  float v = strtof(p, &end);
+  if (end == p || !std::isfinite(v)) return false;
   while (*end == ' ' || *end == '\r' || *end == '\t') end++;
   if (*end != '\0' && *end != '\n' && *end != ',') return false;
   out = v;
@@ -1896,10 +1897,15 @@ inline bool parse_finite_float(const char *s, float &out) {
 }
 
 inline bool parse_strict_int(const char *s, int &out) {
+  if (!s) return false;
+  const char *p = s;
+  while (*p == ' ' || *p == '\r' || *p == '\t') p++;
+  const char *num = (*p == '+' || *p == '-') ? (p + 1) : p;
+  if (*num < '0' || *num > '9') return false;
   errno = 0;
   char *end = nullptr;
-  long v = strtol(s, &end, 10);
-  if (end == s || errno == ERANGE || v < INT_MIN || v > INT_MAX) return false;
+  long v = strtol(p, &end, 10);
+  if (end == p || errno == ERANGE || v < INT_MIN || v > INT_MAX) return false;
   while (*end == ' ' || *end == '\r' || *end == '\t') end++;
   if (*end != '\0' && *end != '\n' && *end != ',') return false;
   out = (int) v;

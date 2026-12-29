@@ -79,14 +79,10 @@ def _coerce_value(val, default_val):
     return coerce_value(val, default_val)
 
 
-def _is_invalid_enum_override(k: str, val) -> bool:
-    from robot_profiles_helpers import VALID_CHASSIS_SHAPES
-    if k == "chassis_shape": return not isinstance(val, str) or val.strip().lower() not in VALID_CHASSIS_SHAPES
-    return k == "wall_sensor" and (not isinstance(val, str) or val.strip().lower() not in ("right", "left", "none"))
 def _apply_norm_field(out: dict, raw: dict, k: str, default_val):
-    from kinematics_calibrator_helpers import coerce_float
+    from robot_profiles_helpers import is_valid_kin_update_val
     val = raw.get(k)
-    if val is None or _is_invalid_enum_override(k, val) or (isinstance(default_val, float) and coerce_float(val, None) is None): return
+    if not is_valid_kin_update_val(k, val, default_val): return
     out[k] = coerce_kin_field(k, val, default_val)
 def _sync_round_dims(out: dict, raw=None) -> dict: return sync_derived_turret_dims(out, raw)
 

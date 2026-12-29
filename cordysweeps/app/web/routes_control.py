@@ -87,11 +87,11 @@ def is_dock_job_running() -> bool: return current_dock_job()[0] is not None
 
 def cancel_dock_job() -> bool:
     with _DOCK_LOCK:
-        cur_t, _cur_h, cur_ev, gen, _pend = _DOCK_STATE
-        _DOCK_STATE[3] = gen + 1
+        cur_t, _cur_h, cur_ev, gen, pend = _DOCK_STATE
+        _DOCK_STATE[3], _DOCK_STATE[4] = gen + 1, False
         alive = cur_t is not None and cur_t.is_alive()
         if alive and cur_ev is not None: cur_ev.set()
-        return alive
+        return alive or bool(pend)
 
 
 def _calib_nav_busy(ctx: dict, mgr) -> bool:

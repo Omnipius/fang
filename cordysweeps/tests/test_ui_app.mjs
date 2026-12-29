@@ -4330,25 +4330,58 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   vm.runInContext('activeFloorId = "floor1"; lastActiveFloor = "old"; floorReloadDirty = false; reloadActiveFloorFromPoll = async () => pollEpoch;', sandbox);
   await sandbox.commitReloadedFloor('floor2');
   assert.equal(vm.runInContext('lastActiveFloor', sandbox), 'floor1');
-  // applySyncedState aborts before finishSyncedState when floorReloadDirty stays true
+  // applySyncedState aborts map sync when floorReloadDirty stays true, yet updates live fault/stop/banner UI
   let finishedSynced = false;
-  vm.runInContext('floorReloadDirty = true; st.active_floor = "floor2"; syncActiveFloorFromPoll = async () => null; finishSyncedState = async () => { finishedSynced = true; };', sandbox);
+  vm.runInContext('floorReloadDirty = true; pollLoadError = ""; startupLoadError = ""; st = { version: "1", stack_mode: "nav", nav_state: "idle", active_floor: "floor2", error_state: { code: "E_TEST", message: "boom" }, mission: { state: "running" }, status: { engaged: true, fuel_valid: true, fuel_pct: 90, ext_pwr: 0 } }; syncActiveFloorFromPoll = async () => null;', sandbox);
   sandbox.finishSyncedState = async () => { finishedSynced = true; };
   await sandbox.applySyncedState(vm.runInContext('pollEpoch', sandbox));
   assert.equal(finishedSynced, false);
-  // finishSwitchRobotOk resets floorsLoaded=false
-  vm.runInContext('floorsLoaded = true; loadMetaSafe = async () => false; loadFloors = async () => false; refreshZonesSafe = async () => false; loadRobots = async () => {}; renderRobotControls = () => {};', sandbox);
+  assert.equal(getEl('btn_stop_clean').disabled, false);
+  assert.equal(getEl('err_banner').hidden, false);
+  assert.notEqual(vm.runInContext('pollLoadError', sandbox), '');
+  // handleLoadFloorsError during floorReloadDirty sets pollLoadError and avoids identical toast spam
+  let toastCount = 0;
+  const origToast = sandbox.showToast;
+  sandbox.showToast = () => { toastCount++; };
+  vm.runInContext('floorsLoaded = true; floorReloadDirty = true; pollLoadError = "";', sandbox);
+  sandbox.handleLoadFloorsError(new Error('500 fail'));
+  sandbox.handleLoadFloorsError(new Error('500 fail'));
+  assert.equal(toastCount, 1);
+  assert.match(vm.runInContext('pollLoadError', sandbox), /500 fail/);
+  sandbox.showToast = origToast;
+  // finishSwitchRobotOk clears floor state and runs loadFloors even when loadMetaSafe fails
+  let floorsCalledOnSwitch = false;
+  vm.runInContext('floorsLoaded = true; knownFloors = [{ id: "old", name: "Old" }]; activeFloorId = "old"; lastActiveFloor = "old"; loadMetaSafe = async () => false; loadFloors = async () => { floorsCalledOnSwitch = true; knownFloors = [{ id: "n1", name: "New" }]; activeFloorId = "n1"; return true; }; refreshZonesSafe = async () => false; loadRobots = async () => {}; renderRobotControls = () => {};', sandbox);
+  sandbox.loadFloors = async () => { floorsCalledOnSwitch = true; vm.runInContext('knownFloors = [{ id: "n1", name: "New" }]; activeFloorId = "n1";', sandbox); return true; };
   await sandbox.finishSwitchRobotOk({ robots: [] }, 'r2');
+  assert.equal(floorsCalledOnSwitch, true);
   assert.equal(vm.runInContext('floorsLoaded', sandbox), false);
-  // Retry Switch Off label + header/diag warning badges when bridge_switch_dirty in standby
-  vm.runInContext('floorReloadDirty = false; st = { version: "1", stack_mode: "standby", nav_state: "standby", bridge_switch_dirty: true, keepout_sync: { ok: true }, mission: { state: "idle" }, status: { engaged: false, fuel_valid: true, fuel_pct: 90, ext_pwr: 1 } };', sandbox);
+  assert.equal(vm.runInContext('lastActiveFloor', sandbox), '');
+  assert.equal(vm.runInContext('activeFloorId', sandbox), 'n1');
+  // Retry Switch Off label/SR/actionable header badge + stays labelled when busy/blocked
+  vm.runInContext('floorReloadDirty = false; lastSrKey = ""; st = { version: "1", stack_mode: "standby", nav_state: "standby", bridge_switch_dirty: true, keepout_sync: { ok: true }, mission: { state: "idle" }, status: { engaged: false, fuel_valid: true, fuel_pct: 90, ext_pwr: 1 } };', sandbox);
   sandbox.syncButtonStates();
   assert.equal(getEl('btn_disengage').innerText, 'Retry Switch Off');
   sandbox.renderHeaderBadges(vm.runInContext('st.status', sandbox), null);
-  assert.ok(getEl('badges').children.some((n) => n.textContent === 'Switch Still On' && n.className === 'badge warn'));
+  const swBtn = getEl('badges').children.find((n) => n.textContent === 'Switch Still On');
+  assert.ok(swBtn && swBtn.tagName === 'BUTTON' && swBtn.className === 'badge warn badge-btn');
+  let disFocused = false;
+  getEl('btn_disengage').focus = () => { disFocused = true; };
+  swBtn.onclick();
+  assert.equal(getEl('menu_settings').open, true);
+  assert.equal(getEl('sec_diag').open, true);
+  assert.equal(disFocused, true);
   sandbox.renderDiagnosticBadges(vm.runInContext('st.status', sandbox), null);
   assert.ok(getEl('diag_badges').children.some((n) => n.textContent === 'Bridge: Switch Still On' && n.className === 'badge warn'));
-  vm.runInContext('st.bridge_switch_dirty = false;', sandbox);
+  sandbox.updateSrStatus(vm.runInContext('st.status', sandbox), null);
+  assert.match(getEl('sr_status').textContent, /Bridge: Switch Still On/);
+  vm.runInContext('busyIds.add("btn_disengage");', sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_disengage').innerText, 'Retry Switch Off');
+  assert.match(getEl('btn_disengage').title, /retrying switch off/i);
+  vm.runInContext('busyIds.delete("btn_disengage"); st.bridge_switch_dirty = false;', sandbox);
   sandbox.syncButtonStates();
   assert.equal(getEl('btn_disengage').innerText, 'Sleep Bridge');
+  sandbox.updateSrStatus(vm.runInContext('st.status', sandbox), null);
+  assert.match(getEl('sr_status').textContent, /Bridge: Standby/);
 });

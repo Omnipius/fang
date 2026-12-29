@@ -889,13 +889,11 @@ function undockBtnTitle(s, engaged, blocked) {
 function isBridgeSwitchDirtyStandby() {
   return !!st.bridge_switch_dirty && !st.status?.engaged && !isCalibStackAwake();
 }
-function isRetrySwitchOff(canSleep) {
-  return canSleep && isBridgeSwitchDirtyStandby();
-}
 function disengageBtnTitle(canSleep, inMap, flags) {
-  if (isRetrySwitchOff(canSleep)) return 'Retry turning off the bridge switch';
-  if (canSleep) return 'Release Test Mode and return Nav2 to low-CPU standby';
-  return sleepBridgeBlocked(inMap, flags) ? busyLockMsg('sleeping bridge') : 'Bridge is already in standby';
+  const retrySw = isBridgeSwitchDirtyStandby();
+  if (canSleep) return retrySw ? 'Retry turning off the bridge switch' : 'Release Test Mode and return Nav2 to low-CPU standby';
+  if (sleepBridgeBlocked(inMap, flags)) return busyLockMsg(retrySw ? 'retrying switch off' : 'sleeping bridge');
+  return 'Bridge is already in standby';
 }
 function syncBridgeButtons(s, engaged, inMap, flags) {
   const blocked = sleepBridgeBlocked(inMap, flags);
@@ -905,7 +903,7 @@ function syncBridgeButtons(s, engaged, inMap, flags) {
   setBtnDisabled('btn_disengage', !canSleep);
   setBtnTitle('btn_disengage', disengageBtnTitle(canSleep, inMap, flags));
   const disBtn = document.getElementById('btn_disengage');
-  if (disBtn) disBtn.innerText = isRetrySwitchOff(canSleep) ? 'Retry Switch Off' : 'Sleep Bridge';
+  if (disBtn) disBtn.innerText = isBridgeSwitchDirtyStandby() ? 'Retry Switch Off' : 'Sleep Bridge';
   setBtnDisabled('btn_engage', engaged || blocked);
   setBtnTitle('btn_engage', engageBtnTitle(engaged, blocked));
 }
@@ -1154,11 +1152,19 @@ function makeFloorOption(fl, activeId) {
 function isMissingFloorsErr(e) {
   return e?.status === 404;
 }
+function handleDirtyFloorListErr(msg) {
+  const full = `Floor list refresh failed: ${msg}`;
+  setFoot(full);
+  if (pollLoadError !== full) { pollLoadError = full; showToast(full); }
+  syncApiBanner();
+  return false;
+}
 function handleLoadFloorsError(e, quiet = false) {
   if (isMissingFloorsErr(e)) { floorsLoaded = true; return true; }
   if (quiet) return false;
   const msg = e.message || e;
   if (!floorsLoaded) { startupLoadError = `Startup load error: ${msg}`; setApiBanner(startupLoadError); return false; }
+  if (floorReloadDirty) return handleDirtyFloorListErr(msg);
   setFoot(`Floor list refresh failed: ${msg}`);
   showToast(`Floor list refresh failed: ${msg}`);
   return false;
@@ -1700,10 +1706,21 @@ async function resolveSyncedFloorEpoch(ep) {
   if (newEp === null) await syncZonesVersionFromPoll(expectedEp);
   return expectedEp === pollEpoch ? expectedEp : null;
 }
+function applyDirtyFloorTelemetry() {
+  renderStatus();
+  syncButtonStates();
+  if (!pollLoadError && !startupLoadError) {
+    pollLoadError = 'Floor reload failed; retrying...';
+    syncApiBanner();
+  }
+}
 async function applySyncedState(ep, dEp = cleanDispatchEpoch) {
   if (ep !== pollEpoch) return;
   const expectedEp = await resolveSyncedFloorEpoch(ep);
-  if (expectedEp === null) return;
+  if (expectedEp === null) {
+    if (floorReloadDirty) applyDirtyFloorTelemetry();
+    return;
+  }
   await finishSyncedState(expectedEp, dEp);
   if (expectedEp === pollEpoch) { clearStartupErrIfReady(); pollLoadError = ''; syncApiBanner(); }
 }
@@ -2773,17 +2790,31 @@ function resolveRawFuelPct(s) {
   if (s.fuel_valid && isFiniteNum(s.raw_fuel_pct)) return s.raw_fuel_pct;
   return isFiniteNum(st.last_known_raw_fuel_pct) ? st.last_known_raw_fuel_pct : null;
 }
+function openSwitchRetryPanel() {
+  closeMenus('menu_settings');
+  const menu = document.getElementById('menu_settings');
+  const sec = document.getElementById('sec_diag');
+  if (menu) menu.open = true;
+  if (sec) sec.open = true;
+  document.getElementById('btn_disengage')?.focus?.();
+}
+function makeSwitchWarnBtn() {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'badge warn badge-btn';
+  btn.textContent = 'Switch Still On';
+  btn.title = 'Nav2 is in standby, but the bridge switch could not be turned off — click to open Diagnostics';
+  btn.setAttribute?.('aria-label', 'Switch Still On — open Diagnostics to retry turning off the bridge switch');
+  btn.onclick = openSwitchRetryPanel;
+  return btn;
+}
 function appendHeaderWarnBadges(nodes) {
   if (st.keepout_sync && st.keepout_sync.ok === false) {
     const ko = makeBadgeSpan('Keepout Unsynced', 'warn');
     ko.title = st.keepout_sync.message || 'Keepout sync failed';
     nodes.push(ko);
   }
-  if (isBridgeSwitchDirtyStandby()) {
-    const sw = makeBadgeSpan('Switch Still On', 'warn');
-    sw.title = 'Nav2 is in standby, but the bridge switch could not be turned off';
-    nodes.push(sw);
-  }
+  if (isBridgeSwitchDirtyStandby()) nodes.push(makeSwitchWarnBtn());
 }
 function renderHeaderBadges(s, err) {
   const host = document.getElementById('badges');
@@ -2803,9 +2834,14 @@ function appendKeepoutSyncBadge(nodes) {
     nodes.push(makeBadgeSpan(st.keepout_sync.message || 'Keepout sync failed', 'warn'));
   }
 }
+function bridgeStatusLabel(s) {
+  if (isBridgeSwitchDirtyStandby()) return 'Switch Still On';
+  return s.engaged ? 'Connected' : 'Standby';
+}
 function bridgeDiagBadge(s) {
-  if (isBridgeSwitchDirtyStandby()) return makeBadgeSpan('Bridge: Switch Still On', 'warn');
-  return makeBadgeSpan(`Bridge: ${s.engaged ? 'Connected' : 'Standby'}`, s.engaged ? 'ok' : '');
+  const lbl = bridgeStatusLabel(s);
+  const cls = lbl === 'Switch Still On' ? 'warn' : (s.engaged ? 'ok' : '');
+  return makeBadgeSpan(`Bridge: ${lbl}`, cls);
 }
 function renderDiagnosticBadges(s, err) {
   const diagVer = document.getElementById('diag_ver');
@@ -2826,11 +2862,12 @@ function renderDiagnosticBadges(s, err) {
 function updateSrStatus(s, err) {
   const srEl = document.getElementById('sr_status');
   const navLbl = formatNavLabel(err);
-  const srKey = `${!!s.engaged}|${navLbl}|${err?.code || ''}`;
+  const brLbl = bridgeStatusLabel(s);
+  const srKey = `${brLbl}|${navLbl}|${err?.code || ''}`;
   if (!srEl || srKey === lastSrKey) return;
   lastSrKey = srKey;
   const faultTxt = err ? `. Fault: ${err.message || err.code}` : '';
-  srEl.textContent = `Bridge: ${s.engaged ? 'Connected' : 'Standby'}. Nav: ${navLbl}${faultTxt}.`;
+  srEl.textContent = `Bridge: ${brLbl}. Nav: ${navLbl}${faultTxt}.`;
 }
 function renderBadges(s, err) {
   renderHeaderBadges(s, err);
@@ -3871,6 +3908,20 @@ function closeOpenRobotModals() {
   const rDlg = document.getElementById('robot_modal');
   if (rDlg?.open) closeRobotModal();
 }
+function resetRobotSwitchFloorState() {
+  knownFloors = [];
+  activeFloorId = '';
+  lastActiveFloor = '';
+  floorsLoaded = false;
+  clearChildren(document.getElementById('floor_select'));
+}
+async function reloadRobotSwitchAssets() {
+  const flOk = await loadFloors();
+  renderRobotControls();
+  const metaOk = await loadMetaSafe();
+  const zonesOk = metaOk ? await refreshZonesSafe() : false;
+  return flOk && metaOk && zonesOk;
+}
 async function finishSwitchRobotOk(res, robotId) {
   const hasRobots = Array.isArray(res?.robots);
   if (hasRobots) { robotsData = res; robotsLoaded = true; }
@@ -3882,13 +3933,12 @@ async function finishSwitchRobotOk(res, robotId) {
   tuningModalEpoch++; calibModalEpoch++; robotModalEpoch++;
   pollEpoch++;
   resetFloorUiState();
-  floorsLoaded = false;
+  resetRobotSwitchFloorState();
   resetRobotTelemetryState();
   if (!hasRobots) await loadRobots();
-  renderRobotControls();
-  const ok = (await loadMetaSafe()) && (await loadFloors()) && (await refreshZonesSafe());
-  if (!ok) {
+  if (!(await reloadRobotSwitchAssets())) {
     floorReloadDirty = true;
+    syncButtonStates();
     showToast('Robot switched, but failed to reload map/zones.');
     return;
   }

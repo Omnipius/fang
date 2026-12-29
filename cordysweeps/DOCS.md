@@ -25,11 +25,10 @@ This add-on pairs Home Assistant OS (`ROS 2 Jazzy` + `Nav2`) with the standalone
 
 Use [`../firmware/esphome/cordysweeps-neato.yaml`](../firmware/esphome/cordysweeps-neato.yaml) as a template (set `bridge_gen: "3"` for Gen3 or `"2"` for experimental Gen2). To enable optional compile-time flags under ESP-IDF, include a small local header (e.g. `nav2_local_config.h`) before `cordysweeps_bridge.h` containing `#define NAV2_LDS_TAP_RX_PIN 21` (only if you have physically wired the LDS TX tap to GPIO21 on a Seeed XIAO ESP32-C6) and/or `#define NAV2_WIFI_ROAM_ENABLED 1` (only if you want proactive AP roaming).
 
-Flash the ESP32 attached to your Neato vacuum, add it to Home Assistant, and note:
-- Its IP address or mDNS hostname (for `robot_host`)
-- The created switch entity ID, e.g. `switch.neato_vacuum_nav2_bridge` (for `bridge_switch_entity`)
+Flash the ESP32 attached to your Neato vacuum, add it to Home Assistant, and note its IP address or mDNS hostname (`cordysweeps-vacuum.local` by default for `cordysweeps-neato.yaml`) for `robot_host`. The add-on's default `robot_host` (`neato-vacuum.local`) is preserved for legacy upgrades.
 
-Companion entities used during auto-recharge (`update_status`, `fuel_percent`, `charger_mah`, `charging_active`) are derived automatically from `bridge_switch_entity`.
+- **Standalone always-on TCP:9100 template (`cordysweeps-neato.yaml`):** Leave `bridge_switch_entity` blank (`""`). This template exposes only `button: Reboot ESP` and polls charger telemetry directly over TCP:9100.
+- **Legacy switch-gated ESPHome configs only:** If your config explicitly defines a bridge switch entity (e.g. `switch.neato_vacuum_nav2_bridge`), set `bridge_switch_entity` to that entity ID; companion entities (`update_status`, `fuel_percent`, `charger_mah`, `charging_active`) are derived automatically from it.
 
 ### 2. Install the Add-on in Home Assistant OS
 
@@ -59,7 +58,7 @@ Ensure Nav2/cleaning is idle, open the Ingress UI, and run **Calibrate** (4-step
 
 | Option | Default | Description |
 |---|---|---|
-| `robot_host` | `neato-vacuum.local` | IP or mDNS hostname of the ESPHome Neato device |
+| `robot_host` | `neato-vacuum.local` | IP or mDNS hostname of the ESPHome Neato device (`cordysweeps-vacuum.local` for the standalone template) |
 | `robot_port` | `9100` | TCP port of `cordysweeps_bridge.h` |
 | `bridge_switch_entity` | `""` | Optional HA switch toggled on Engage/Disengage; leave blank for standalone always-on TCP:9100 bridge (set `NEATO_ESPHOME_HTTP_SWITCH=1` for legacy port-80 HTTP switch fallback) |
 | `robot_name` | `CordySweeps` | Display name in Ingress Web UI and MQTT Discovery |

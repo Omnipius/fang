@@ -212,13 +212,47 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         fw_p = os.path.join(os.path.dirname(__file__), "..", "..", "firmware", "esp32_bridge", "parts")
         with open(os.path.join(fw_p, "20_uart_and_sensors.h"), encoding="utf-8") as f:
             fw20 = f.read()
-        self.assertIn("p[0] == '0' && (p[1] == 'x' || p[1] == 'X')", fw20)
+        self.assertIn("num[0] == '0' && (num[1] == 'x' || num[1] == 'X')", fw20)
         self.assertIn("chassis_is_round ? (eff_hw - 0.005f) : (eff_hw - 0.022f)", fw20)
         self.assertIn("chassis_eff_front_x() + 0.25f", fw20)
         with open(os.path.join(fw_p, "30_path_and_clearance.h"), encoding="utf-8") as f:
             self.assertIn("chassis_eff_half_w() + fmaxf(0.0f, half_w - d_half_w)", f.read())
         with open(os.path.join(fw_p, "35_motion_control.h"), encoding="utf-8") as f:
             self.assertIn("chassis_eff_half_w() + 0.072f", f.read())
+        self.assertIn("strtof(p, &end)", fw20)
+        self.assertIn("strtol(p, &end, 10)", fw20)
+        self.assertIn("(*num >= '0' && *num <= '9') || *num == '.'", fw20)
+        # cancel_dock_job clears pending reservation and returns True so stop(dock=true) halts
+        from driver.driver_services import DriverServicesMixin
+        from driver.esp_transport import EspTransportMixin
+        from kinematics_calibrator import _apply_norm_field
+        with rc._DOCK_LOCK:
+            saved_c = list(rc._DOCK_STATE)
+            rc._DOCK_STATE[:] = [None, None, None, saved_c[3], True]
+        try:
+            self.assertTrue(rc.cancel_dock_job())
+            self.assertFalse(rc.dock_reservation_pending())
+            self.assertIsNone(bog._active_dock_stop_result())
+            mgr_c = SimpleNamespace(_nav_starting_cnt=0, _undock_cnt=0, docking_active=True, _dock_cnt=1, calibrator=None, stack_mode="nav", nav_state="idle", is_running=lambda: True)
+            miss_c, stop_drv = SimpleNamespace(_starting=False, cancel=MagicMock()), MagicMock(return_value={"success": True, "message": "stopped"})
+            res_c = bog.stop_with_failsafe_core(mgr_c, miss_c, lambda *_a, **_kw: {"success": False, "message": "busy"}, True, stop_drv)
+            miss_c.cancel.assert_called_once()
+            stop_drv.assert_called_once_with(mgr_c)
+            self.assertFalse(res_c["docking"])
+        finally:
+            with rc._DOCK_LOCK:
+                rc._DOCK_STATE[:] = saved_c
+        # _verify_tier2_charger retries past FuelPercent-only frame until power telemetry arrives
+        seq = iter([{"FuelPercent": "80"}, {"ExtPwrPresent": "1", "VExtV": "18.2"}])
+        t2 = SimpleNamespace(_parse_kv=lambda r: r, _handshake_cmd=lambda *_a, **_kw: next(seq), _apply_charger_kv=MagicMock())
+        t2._try_read_charger_once = lambda require_power=False: DriverServicesMixin._try_read_charger_once(t2, require_power=require_power)
+        t2._read_charger_kv = lambda require_power=False: DriverServicesMixin._read_charger_kv(t2, require_power=require_power)
+        with patch("time.sleep"):
+            self.assertTrue(EspTransportMixin._verify_tier2_charger(t2))
+        # _apply_norm_field skips non-list blind_sectors_deg preserving env round [] default
+        k_out = {"blind_sectors_deg": []}
+        _apply_norm_field(k_out, {"blind_sectors_deg": "bad"}, "blind_sectors_deg", [[248, 258], [294, 302]])
+        self.assertEqual(k_out["blind_sectors_deg"], [])
 
 
 if __name__ == "__main__":
