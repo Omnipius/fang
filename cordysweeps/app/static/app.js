@@ -32,7 +32,7 @@ function robotBackendLabel(id) {
 function isRos2BackendState() {
   return String(st?.robot_backend || '').trim().toLowerCase() === 'ros2_cmd_vel';
 }
-let robotsLoaded = false, defaultFloorInFlight = false, calibPreserveStatus = false, robotsLoadErr = '', robotsRetryAfter = 0, robotsLoadPromise = null, activeRobotsLoadSeq = 0, robotsCommittedSeq = 0, lastTuningOpenFailEp = -1, calibReturnFocusEl = null;
+let robotsLoaded = false, defaultFloorInFlight = false, calibPreserveStatus = false, calibPreserveWasBlocked = false, robotsLoadErr = '', robotsRetryAfter = 0, robotsLoadPromise = null, activeRobotsLoadSeq = 0, robotsCommittedSeq = 0, lastTuningOpenFailEp = -1, calibReturnFocusEl = null;
 let calibManualEditSeq = 0, calibModelEditSeq = 0, apiRetryInFlight = false;
 const MANUAL_KIN_LABELS = {
   wheel_base_m: 'Wheelbase (m)', chassis_radius_m: 'Radius (m)', d_front_x: 'Front Extent (m)',
@@ -774,9 +774,18 @@ function calibBlockedHint(engaged) {
   if (engaged || isCalibStackAwake()) return calibAwakeHint(engaged, isRos2BackendState());
   return isRos2BackendState() ? 'ROS 2 transport — use Manual Calibration or Load Model Defaults.' : '';
 }
+function isCalibHardBlocked(engaged) {
+  return bridgeOpBusy() || isCalibJobBlocked() || !!engaged || isCalibStackAwake();
+}
+function keepCalibPreservedStatus(engaged) {
+  if (!calibPreserveStatus) return false;
+  if (!isCalibHardBlocked(engaged) || calibPreserveWasBlocked) return true;
+  calibPreserveStatus = false;
+  return false;
+}
 function syncCalibBlockedHint(engaged) {
   const el = document.getElementById('calib_status');
-  if (!el || !calibModalVisible() || calibBusyOrLoading() || calibPreserveErr || calibPollErrShown || calibPreserveStatus) return;
+  if (!el || !calibModalVisible() || calibBusyOrLoading() || calibPreserveErr || calibPollErrShown || keepCalibPreservedStatus(engaged)) return;
   const hint = calibBlockedHint(engaged);
   if (hint) { calibBlockedHintShown = true; el.innerText = hint; el.style.color = 'var(--calib-warn)'; return; }
   if (calibBlockedHintShown) { calibBlockedHintShown = false; el.innerText = 'Ready'; el.style.color = 'var(--calib-ok)'; }
@@ -817,8 +826,9 @@ function calibBusyOrLoading() {
 }
 function relocateFocusFromCalibCancel(cBtn, calibOn) {
   if (calibOn || !cBtn || document.activeElement !== cBtn) return;
-  const target = document.getElementById('btn_calib_close') || activeModalFallbackBtn();
-  if (target && !isElHidden(target) && !target.disabled) target.focus?.();
+  const target = [document.getElementById('btn_calib_close'), activeModalFallbackBtn(), fallbackFocusEl()]
+    .find((el) => isFocusableEl(el));
+  target?.focus?.();
 }
 function syncCalibStepButtons(r2, blocked) {
   ['btn_cal_rw', 'btn_cal_fw', 'btn_cal_bw', 'btn_cal_sp'].forEach((id) => {
@@ -3648,6 +3658,7 @@ function clearCalibFlags() {
   calibPollErrShown = false;
   calibBlockedHintShown = false;
   calibPreserveStatus = false;
+  calibPreserveWasBlocked = false;
 }
 function captureCalibOpener() {
   const act = document.activeElement;
@@ -3919,6 +3930,7 @@ function renderFreshCalibSave(res, okMsg, resetModel = true, editSnap = null) {
   applyCalibSaveDraftState(res, resetModel, editSnap);
   calibPreserveErr = false;
   calibPreserveStatus = true;
+  calibPreserveWasBlocked = isCalibHardBlocked(!!st.status?.engaged);
   calibBlockedHintShown = false;
   setCalibStatusText(okMsg);
 }
@@ -3936,9 +3948,22 @@ function finalizeCalibSaveView(res, okMsg, reloadRobots, robotsOk, editSnap) {
   }
   renderFreshCalibSave(res, okMsg, reloadRobots, editSnap);
 }
+function syncActiveRobotBackendNow() {
+  const active = currentRobotObj();
+  if (!active) return;
+  const nextBk = defaultRobotBackend(active.robot_backend, active.model);
+  if (st.robot_backend === nextBk) return;
+  st.robot_backend = nextBk;
+  st.ros2_dock_service = false;
+  st.ros2_undock_service = false;
+  renderStatus();
+  syncButtonStates();
+  void poll();
+}
 async function applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots, editSnap = null) {
   if (reloadRobots) clearTuningCommitForRobot(currentRobotObj()?.id || '');
   const ok = reloadRobots ? await loadRobots() : true;
+  if (reloadRobots && ok) syncActiveRobotBackendNow();
   if (isCalibModalFresh(myEp, mySeq)) finalizeCalibSaveView(res, okMsg, reloadRobots, ok, editSnap);
   refreshMetaWithNotice();
 }
@@ -4360,7 +4385,11 @@ function clearEditTuningIfModelChanged(editId, clearOverlays) {
 function sameActiveRobotRes(res) {
   return !res.active_robot || res.active_robot === robotsData.active_robot;
 }
+function maybeSyncEditedActiveBackend(res, editId, committed) {
+  if (committed && (!editId || editId === res.active_robot)) syncActiveRobotBackendNow();
+}
 function finishRobotSaveMetaAndToast(res, editId, committed, clearOverlays) {
+  maybeSyncEditedActiveBackend(res, editId, committed);
   if (committed || sameActiveRobotRes(res)) maybeRefreshActiveMeta(res, editId, clearOverlays);
   const base = editId ? 'Robot updated.' : 'Robot added.';
   showToast(committed ? base : `${base} Refreshing robot list...`);
@@ -4948,6 +4977,7 @@ function finishAutoCalStatus(data) {
     const isErr = !!data?.error || data?.phase === 'error';
     calibPreserveErr = isErr;
     calibPreserveStatus = !isErr;
+    calibPreserveWasBlocked = !isErr && isCalibHardBlocked(!!st.status?.engaged);
     setCalibStatusText(msg, isErr);
   }
   refreshMetaWithNotice();

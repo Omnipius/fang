@@ -70,6 +70,8 @@ class EspTransportMixin:
     def _direct_tcp_ready(self, turn_on: bool) -> bool:
         return bool(not self.bridge_switch_entity and turn_on and self._tcp_bridge_reachable())
     def _skip_ha_switch(self, turn_on: bool) -> bool:
+        if getattr(getattr(self, "backend", None), "uses_nav2_controller", False):
+            return True
         from kinematics_calibrator_helpers import esphome_http_switch_enabled
         if self.sup_token and self.bridge_switch_entity:
             return False

@@ -10,7 +10,7 @@ from action_msgs.msg import GoalStatus
 
 from driver.dock_controller_helpers import (
     bump_or_notch_missing, clear_named_ev, dock_abort_if_unengaged,
-    dock_abort_reason, dock_bump_err_val, dock_close_back_ok,
+    dock_abort_reason, dock_bump_err_val, dock_close_back_ok, dock_hazard_active,
     dock_staging_xy, dock_yaw_err_from_m, fmt_opt_m, fmt_wall_err,
     in_staging_box_ok, in_staging_pose_err, staging_step_eval,
     steer_loop_step, steer_speed_mms, update_dock_odom_target,
@@ -47,7 +47,7 @@ class DockControllerMixin:
 
     def _dock_alive(self) -> bool:
         ce = getattr(self, "goal_cancel_ev", None)
-        return bool(self.engaged and self.sock and not self.wheel_drops and not (ce is not None and ce.is_set()))
+        return bool(self.engaged and self.sock and not dock_hazard_active(self) and not (ce is not None and ce.is_set()))
 
     def _dock_recover_lost(self, label: str):
         """Re-localize via Chamfer and square up to dock_staging_yaw when dock walls are lost."""
@@ -339,7 +339,7 @@ class DockControllerMixin:
     def _recover_dock_rear_bump(self, attempt_num: int, has_more: bool) -> str:
         self.get_logger().warning(f"Dock attempt {attempt_num} hit rear wheel-drop; waiting for +70mm forward clear")
         time.sleep(1.3)
-        if self.wheel_drops:
+        if dock_hazard_active(self):
             self.get_logger().error(f"Dock attempt {attempt_num}: wheel drop persisted after forward clear; aborting dock")
             return "fail"
         if not has_more or not self._capped_recovery_pull(240, f"dock_bump_{attempt_num}"):
@@ -417,7 +417,7 @@ class DockControllerMixin:
         return in_staging_box_ok(self, pre_m, wrap_angle)
 
     def _staging_stop_now(self, st) -> bool:
-        return st == GoalStatus.STATUS_SUCCEEDED or not self.engaged or bool(self.wheel_drops) or self.goal_cancel_ev.is_set()
+        return st == GoalStatus.STATUS_SUCCEEDED or not self.engaged or dock_hazard_active(self) or self.goal_cancel_ev.is_set()
 
     def _navigate_to_dock_staging(self):
         offsets, st, no_progress, i, done = ((0.0, 0.0), (0.10, 0.05), (0.17, 0.0), (0.07, -0.05)), GoalStatus.STATUS_ABORTED, 0, 0, False

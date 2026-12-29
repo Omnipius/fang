@@ -459,13 +459,20 @@ class OdometryTfMixin:
             return True
         return not self._cmd_vel_conn_ok() or bool(self.busy_maneuver) or self._goal_thread_alive()
 
+    def _cmd_vel_blocked_or_nonfinite(self, v_raw: float, w_raw: float) -> bool:
+        return (not (math.isfinite(v_raw) and math.isfinite(w_raw))) or bool(getattr(self, "wheel_drops", False) or getattr(self, "cliff_active", False))
+
     def on_cmd_vel(self, msg: Twist):
         if self._cmd_vel_suppressed():
             return
+        v_raw, w_raw = float(msg.linear.x), float(msg.angular.z)
+        if self._cmd_vel_blocked_or_nonfinite(v_raw, w_raw):
+            self._send_line("#VEL 0.000 0.000")
+            return
         max_v = float(getattr(self, "max_linear_vel", 0.22))
         max_w = float(getattr(self, "max_angular_vel", 0.75))
-        v = max(-max_v, min(max_v, float(msg.linear.x)))
-        w = max(-max_w, min(max_w, float(msg.angular.z)))
+        v = max(-max_v, min(max_v, v_raw))
+        w = max(-max_w, min(max_w, w_raw))
         self._send_line(f"#VEL {v:.3f} {w:.3f}")
 
     def set_motion_profile(self, profile: str) -> dict:

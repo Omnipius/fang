@@ -160,8 +160,9 @@ def step_rotate_move(session, m: dict, odom: tuple) -> list:
 
 
 def step_dock_back(session, m: dict, odom: tuple) -> list:
-    if int(session.adapter.read_battery().get("ext_pwr", 0)) == 1:
-        return session._finish_motion("#E DOCKED")
+    if session._docked_power_active():
+        session._halt_on_hazard()
+        return ["#E DOCKED"]
     travel = math.hypot(odom[0] - m["x0"], odom[1] - m["y0"])
     if travel >= abs(m["target"]):
         return session._finish_motion("#E DOCK_MISS")

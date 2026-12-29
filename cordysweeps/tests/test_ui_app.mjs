@@ -5189,8 +5189,34 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   fcCtx.sandbox.document.activeElement = cancelBtn;
   fcCtx.sandbox.document.getElementById = (id) => (id === 'btn_calib_close' ? null : origGetById(id));
   assert.doesNotThrow(() => fcCtx.sandbox.relocateFocusFromCalibCancel(cancelBtn, false));
-  // #rd_backend is linked to #rd_backend_hint via aria-describedby
+  // #rd_backend is linked to #rd_backend_hint via aria-describedby and live region; WCAG 2.5.3 labels match
   const idxHtml = fs.readFileSync(path.join(path.dirname(appJsPath), 'index.html'), 'utf8');
   assert.match(idxHtml, /<select id="rd_backend" aria-describedby="rd_backend_hint">/);
+  assert.match(idxHtml, /<div id="rd_backend_hint" class="dlg-hint" role="status" aria-live="polite"><\/div>/);
+  assert.match(idxHtml, /<select id="robot_default_floor" aria-label="Default Map"><\/select>/);
+  assert.match(idxHtml, /<select id="theme_select" aria-label="UI Theme">/);
+  // Operational lockout overrides preserved calibration save message while ROS 2 standby keeps it
+  vm.runInContext(`st = { robot_backend: 'esp32_bridge', nav_state: 'standby', status: { engaged: false } }; calibPreserveStatus = false;`, svCtx.sandbox);
+  svCtx.sandbox.renderFreshCalibSave({ status: { active: false, draft: {}, saved: {}, preview: {} } }, 'Manual calibration saved.');
+  assert.equal(svCtx.getEl('calib_status').innerText, 'Manual calibration saved.');
+  vm.runInContext(`st.status.engaged = true;`, svCtx.sandbox);
+  svCtx.sandbox.syncCalibBlockedHint(true);
+  assert.match(svCtx.getEl('calib_status').innerText, /Bridge connected/);
+  assert.equal(vm.runInContext('calibPreserveStatus', svCtx.sandbox), false);
+  // Preset save and active robot edit immediately sync st.robot_backend before next poll
+  const bsCtx = loadAppSandbox(() => Promise.resolve({ ok: true, json: async () => ({ success: true, active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d8_d10', robot_backend: 'ros2_cmd_vel' }], models: [] }) }));
+  vm.runInContext(`st = { robot_backend: 'esp32_bridge', nav_state: 'standby', status: { engaged: false } }; robotsData = { active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d8_d10', robot_backend: 'ros2_cmd_vel' }], models: [] };`, bsCtx.sandbox);
+  bsCtx.sandbox.finishRobotSaveMetaAndToast({ success: true, active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d8_d10', robot_backend: 'ros2_cmd_vel' }] }, 'bot_a', true, false);
+  assert.equal(vm.runInContext('st.robot_backend', bsCtx.sandbox), 'ros2_cmd_vel');
+  // relocateFocusFromCalibCancel relocates focus even when #btn_calib_close is disabled
+  const fdCtx = loadAppSandbox(() => Promise.resolve({ ok: true, json: async () => ({}) }));
+  const fdCancel = fdCtx.getEl('btn_calib_cancel');
+  const fdClose = fdCtx.getEl('btn_calib_close');
+  const fdFb = fdCtx.getEl('m_select');
+  fdClose.disabled = true;
+  fdFb.focus = () => { fdCtx.sandbox.document.activeElement = fdFb; };
+  fdCtx.sandbox.document.activeElement = fdCancel;
+  fdCtx.sandbox.relocateFocusFromCalibCancel(fdCancel, false);
+  assert.equal(fdCtx.sandbox.document.activeElement, fdFb);
   }
 });

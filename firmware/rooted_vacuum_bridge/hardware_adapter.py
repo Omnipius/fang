@@ -105,23 +105,25 @@ def _ps_type(ps_dir: str) -> str:
     return (_read_text_quiet(os.path.join(ps_dir, "type")) or "").lower()
 
 
-def _apply_battery_status(out: dict, status: str) -> None:
-    if status == "charging":
-        out["charging_active"], out["ext_pwr"] = 1, 1
-    elif status == "full":
-        out["charging_active"], out["ext_pwr"] = 0, 1
-    elif status in ("discharging", "not charging"):
+def _apply_battery_status(out: dict, status: str, saw_supply: bool = False) -> None:
+    if status in ("discharging", "not charging"):
         out["charging_active"] = 0
+        return
+    if status not in ("charging", "full"):
+        return
+    if not saw_supply:
+        out["ext_pwr"] = 1
+    out["charging_active"] = int(status == "charging" and out["ext_pwr"] == 1)
 
 
-def _apply_battery_ps(out: dict, ps_dir: str) -> None:
+def _apply_battery_ps(out: dict, ps_dir: str, saw_supply: bool = False) -> None:
     cap = _read_text_quiet(os.path.join(ps_dir, "capacity"))
     if cap:
         try:
             out["fuel_pct"] = max(0.0, min(100.0, float(cap)))
         except ValueError:
             pass
-    _apply_battery_status(out, (_read_text_quiet(os.path.join(ps_dir, "status")) or "").lower())
+    _apply_battery_status(out, (_read_text_quiet(os.path.join(ps_dir, "status")) or "").lower(), saw_supply=saw_supply)
 
 
 def _mains_supply_online(entries: list) -> tuple:
@@ -164,7 +166,10 @@ def _read_gpio_bit(spec, default_on_err: bool = False) -> bool:
         return bool(default_on_err)
 
 
-def _coerce_finite_float(val, default: float = 0.0) -> float:
+_INVALID = object()
+
+
+def _coerce_finite_float(val, default=_INVALID):
     try:
         num = float(val)
         return num if math.isfinite(num) else default
@@ -172,7 +177,7 @@ def _coerce_finite_float(val, default: float = 0.0) -> float:
         return default
 
 
-def _coerce_finite_int(val, default: int = 0) -> int:
+def _coerce_finite_int(val, default=_INVALID):
     try:
         num = float(val)
         return int(round(num)) if math.isfinite(num) else default
@@ -180,18 +185,25 @@ def _coerce_finite_int(val, default: int = 0) -> int:
         return default
 
 
+def _coerce_bool_msg(val):
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int) or (isinstance(val, float) and math.isfinite(val)):
+        return bool(val)
+    return _INVALID
+
+
 def _coerce_msg_val(val, default):
     if isinstance(default, bool):
-        return bool(val) if isinstance(val, (bool, int, float)) else default
+        return _coerce_bool_msg(val)
     if isinstance(default, int):
-        return _coerce_finite_int(val, default)
-    if isinstance(default, float):
-        return _coerce_finite_float(val, default)
-    return val
+        return _coerce_finite_int(val, _INVALID)
+    return _coerce_finite_float(val, _INVALID) if isinstance(default, float) else val
 
 
-def _parse_odom_msg(msg: dict) -> tuple:
-    return tuple(_coerce_finite_float(msg.get(k, 0.0)) for k in ("x", "y", "th", "vx", "vth"))
+def _parse_odom_msg(msg: dict, prev: tuple = (0.0, 0.0, 0.0, 0.0, 0.0)) -> tuple:
+    vals = [_coerce_finite_float(msg.get(k, _INVALID), _INVALID) for k in ("x", "y", "th", "vx", "vth")]
+    return tuple(p if v is _INVALID else v for v, p in zip(vals, prev))
 
 
 def _parse_scan_pair(pt):
@@ -210,15 +222,23 @@ def _parse_scan_msg(msg: dict) -> list:
     return [pair for pair in out if pair is not None]
 
 
+def _merge_msg_key(dst: dict, k: str, raw, default) -> None:
+    val = _coerce_msg_val(raw, default)
+    if val is not _INVALID:
+        dst[k] = int(bool(val)) if k in ("ext_pwr", "charging_active") else val
+
+
 def _merge_msg_keys(dst: dict, msg: dict, defaults: dict) -> None:
-    dst.update({k: _coerce_msg_val(msg[k], default) for k, default in defaults.items() if k in msg})
+    for k, default in defaults.items():
+        if k in msg:
+            _merge_msg_key(dst, k, msg[k], default)
 
 
 def _apply_hw_msg(state: dict, lock: threading.Lock, msg: dict) -> None:
     mtype = msg.get("type")
     with lock:
         if mtype == "odom":
-            state["odom"] = _parse_odom_msg(msg)
+            state["odom"] = _parse_odom_msg(msg, state["odom"])
         elif mtype == "scan":
             state["scan"] = _parse_scan_msg(msg)
         elif mtype == "sensors":
@@ -359,8 +379,8 @@ class SysfsLinuxAdapter(VacuumHardwareAdapter):
             if kind in kinds:
                 fn(out, ps_dir)
 
-    def _apply_battery_entry(self, out: dict, ps_dir: str) -> None:
-        _apply_battery_ps(out, ps_dir)
+    def _apply_battery_entry(self, out: dict, ps_dir: str, saw_supply: bool = False) -> None:
+        _apply_battery_ps(out, ps_dir, saw_supply=saw_supply)
         _apply_voltage_ps(out, ps_dir)
 
     def read_battery(self) -> dict:
@@ -369,7 +389,7 @@ class SysfsLinuxAdapter(VacuumHardwareAdapter):
         entries = [(ps_dir, _ps_type(ps_dir)) for ps_dir in _list_power_supplies(self.sysfs_root)]
         saw_supply, any_online = _mains_supply_online(entries)
         _apply_mains_summary(out, saw_supply, any_online)
-        self._apply_ps_entries(out, entries, ("battery",), self._apply_battery_entry)
+        self._apply_ps_entries(out, entries, ("battery",), lambda o, p: self._apply_battery_entry(o, p, saw_supply))
         return out
 
     def _write_pwm(self, key: str, value: int) -> None:

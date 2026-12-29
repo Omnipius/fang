@@ -348,6 +348,7 @@ class FrameEventsMixin:
             self._wake_motion_interlock(); return
         if not ev.startswith("CLIFF "):
             return
+        self.cliff_active = True
         self.vacuum_on = False
         self.brush_on = False
         self.side_brush_on = False

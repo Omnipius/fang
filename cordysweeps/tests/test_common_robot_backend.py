@@ -394,3 +394,77 @@ class CommonRobotBackendTests(unittest.TestCase):
         cal = SimpleNamespace(robot_host="old", robot_port=9100, bridge_switch_entity="switch.old_nav2_bridge", bridge_gen=3, default_bridge_gen=3)
         _apply_cal_target_fields(cal, {"robot_backend": "ros2_cmd_vel", "host": "r2", "port": 9100, "bridge_switch_entity": "switch.old_nav2_bridge"})
         self.assertEqual(cal.bridge_switch_entity, "")
+
+    def test_bridge_cliff_latch_cmd_vel_nan_and_toctou_abort(self):
+        import driver.frame_events as fe_mod
+        import driver.odometry_tf as ot_mod
+        import driver.path_events as pe_mod
+        import driver.path_follower as pf_mod
+        from robot_profiles_helpers import build_robot_env
+        drv = _FakeDriver()
+        drv.cliff_active = False
+        drv._stamp_cliff_hazard = lambda _ev: None
+        drv._wake_motion_interlock = lambda: None
+        fe_mod.FrameEventsMixin._handle_cliff_meta_ev(drv, "CLIFF front 0")
+        self.assertTrue(drv.cliff_active)
+        sent = []
+        od = ot_mod.OdometryTfMixin()
+        od.backend = None
+        od.engaged = od.auto_mode = True
+        od.sock = object()
+        od.busy_maneuver = od.goal_thread = None
+        od.wheel_drops = False
+        od.cliff_active = False
+        od._send_line = sent.append
+        od.on_cmd_vel(SimpleNamespace(linear=SimpleNamespace(x=float("nan")), angular=SimpleNamespace(z=0.1)))
+        od.cliff_active = True
+        od.on_cmd_vel(SimpleNamespace(linear=SimpleNamespace(x=0.1), angular=SimpleNamespace(z=0.0)))
+        self.assertEqual(sent, ["#VEL 0.000 0.000", "#VEL 0.000 0.000"])
+        stopped = []
+        pe = pe_mod.PathEventsMixin()
+        pe.wheel_drops, pe.cliff_active = False, True
+        pe._stop_all_motion = lambda: stopped.append("all")
+        with patch.object(pe_mod, "GoalStatus", SimpleNamespace(STATUS_ABORTED=6, STATUS_CANCELED=5)):
+            self.assertEqual(pe._ev_abort_status(), 6)
+        self.assertEqual(stopped, ["all"])
+        pf = pf_mod.PathFollowerMixin()
+        pf.backend = None
+        pf.engaged = pf.auto_mode = True
+        pf.sock = object()
+        pf.wheel_drops = pf.cliff_active = False
+        pf.goal_cancel_ev = threading.Event()
+        pf.reached_ev = threading.Event()
+        pf.bumper_ev = threading.Event()
+        pf.obstacle_ev = threading.Event()
+        pf.snag_ev = threading.Event()
+        pf.stalled_ev = threading.Event()
+        def _trip_during_plan(*_a):
+            pf.cliff_active = True
+            return None, [(1.0, 0.0)], True, None
+        pf._prepare_goal_path = _trip_during_plan
+        pf._send_goal_path = lambda *_a: self.fail("should not send path after cliff tripped")
+        with patch.object(pf_mod, "GoalStatus", SimpleNamespace(STATUS_ABORTED=6, STATUS_CANCELED=5)):
+            self.assertEqual(pf.execute_path_goal(1.0, 0.0), 6)
+        env = build_robot_env({"name": "R", "model": "neato_d8_d10", "robot_backend": "ros2_cmd_vel", "bridge_switch_entity": "switch.old"})
+        self.assertEqual(env["NEATO_BRIDGE_SWITCH"], "")
+
+    def test_dock_inflight_cliff_guards_and_switch_backend_isolation(self):
+        from driver.dock_controller import DockControllerMixin
+        from driver.dock_controller_helpers import _undock_interlock_tripped, dock_backup_abort_reason
+        from driver.esp_transport import EspTransportMixin
+        import web.config as wcfg
+        drv = _FakeDriver()
+        drv.engaged, drv.sock, drv.wheel_drops, drv.cliff_active = True, object(), False, True
+        drv.goal_cancel_ev = threading.Event()
+        drv.dock_result = None
+        self.assertFalse(DockControllerMixin._dock_alive(drv))
+        self.assertTrue(DockControllerMixin._staging_stop_now(drv, 6))
+        self.assertTrue(_undock_interlock_tripped(drv))
+        self.assertEqual(dock_backup_abort_reason(drv), "CLIFF")
+        esp = EspTransportMixin()
+        esp.backend = StandardRos2Backend(drv)
+        esp.sup_token, esp.bridge_switch_entity = "tok", "switch.old"
+        self.assertTrue(esp._skip_ha_switch(False))
+        mgr_esp = SimpleNamespace(_robot_target_synced=True, robot_backend="esp32_bridge")
+        with patch("robot_tuning_env.active_robot_backend_state", return_value=("ros2_cmd_vel", "")):
+            self.assertFalse(wcfg._is_ros2_target_backend(mgr_esp))

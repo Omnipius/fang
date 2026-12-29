@@ -182,18 +182,18 @@ def _tuning_env_map(t: dict) -> dict:
     }
 
 
-def _str_or(d: dict, key: str, default: str = "") -> str:
-    return str(d.get(key) or default)
+def _str_or(d: dict, key: str, default: str = "") -> str: return str(d.get(key) or default)
 
 
 def _base_robot_env(robot: dict) -> dict:
     from robot_tuning_env import normalize_robot_backend
+    bk = normalize_robot_backend(robot.get("robot_backend"), robot.get("model", ""))
     return {
         "NEATO_ROBOT_NAME": _str_or(robot, "name", "CordySweeps"),
         "NEATO_HOST": _str_or(robot, "host", "neato-vacuum.local"),
         "NEATO_PORT": str(safe_robot_port(robot.get("port"), 9100)),
-        "NEATO_BRIDGE_SWITCH": _str_or(robot, "bridge_switch_entity", ""),
-        "NEATO_ROBOT_BACKEND": normalize_robot_backend(robot.get("robot_backend"), robot.get("model", "")),
+        "NEATO_BRIDGE_SWITCH": "" if bk == "ros2_cmd_vel" else _str_or(robot, "bridge_switch_entity", ""),
+        "NEATO_ROBOT_BACKEND": bk,
         "NEATO_CHASSIS_SHAPE": normalize_chassis_shape(robot.get("kinematics") or {}),
     }
 

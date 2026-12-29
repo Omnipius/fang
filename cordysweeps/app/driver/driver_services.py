@@ -345,7 +345,7 @@ class DriverServicesMixin:
                 self.last_error = str(exc)
                 res.success, res.message = False, f"Disengage error: {exc}"
             finally:
-                self.auto_mode = False
+                self.auto_mode = self.cliff_active = False
                 self.rx_stop_ev.set()
                 self._close_sock_quiet()
                 try:

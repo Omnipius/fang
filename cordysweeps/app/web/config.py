@@ -68,8 +68,10 @@ def _resolved_bridge_target(mgr=None) -> tuple:
 
 
 def _is_ros2_target_backend(mgr=None) -> bool:
-    if getattr(mgr, "_robot_target_synced", False) and getattr(mgr, "robot_backend", "") == "ros2_cmd_vel":
-        return True
+    if getattr(mgr, "_robot_target_synced", False):
+        bk = getattr(mgr, "robot_backend", "")
+        if bk in ("esp32_bridge", "ros2_cmd_vel"):
+            return bk == "ros2_cmd_vel"
     from web.standby_helpers import _is_ros2_cmd_vel_backend
     return _is_ros2_cmd_vel_backend(mgr)
 

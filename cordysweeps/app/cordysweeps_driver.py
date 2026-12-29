@@ -310,7 +310,7 @@ class CordySweepsDriver(
         self.odom_x = self.odom_y = self.odom_th = self.vx = self.vth = 0.0
         self.amcl_pose, self.tf_map_odom, self._pose_fix_seq = [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0
         self.fuel_pct = self.raw_fuel_pct = self.vext_v = self.lds_hz = 0.0
-        self.fuel_valid, self.ext_pwr, self.wheel_drops = False, 0, False
+        self.fuel_valid, self.ext_pwr, self.wheel_drops, self.cliff_active = False, 0, False, False
         self.bumpers = {"LSIDE": False, "LFRONT": False, "RFRONT": False, "RSIDE": False, "LLDS": False, "RLDS": False}
         self.esp_mode = self.esp_wp_idx = self.valid_rays = self.vac_rpm = self.brush_rpm = 0
         self.lds_source = "unknown"

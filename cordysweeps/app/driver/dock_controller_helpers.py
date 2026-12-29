@@ -254,9 +254,19 @@ def apply_telem_power_and_drops(node, wd: bool, ep: int, mode: int = 0, vx_s: fl
     maybe_snap_docked_pose_on_ext_pwr(node, streak, mode, vx_s)
 
 
+def dock_hazard_active(owner) -> bool:
+    return bool(getattr(owner, "wheel_drops", False) or getattr(owner, "cliff_active", False))
+
+
+def _dock_hazard_abort_code(owner) -> str:
+    if getattr(owner, "wheel_drops", False):
+        return "WHEEL_DROP"
+    return "CLIFF" if getattr(owner, "cliff_active", False) else ""
+
+
 def _undock_interlock_tripped(drv) -> bool:
     cancel_ev = getattr(drv, "goal_cancel_ev", None)
-    return bool(getattr(drv, "wheel_drops", False) or (cancel_ev is not None and cancel_ev.is_set()) or getattr(drv, "dock_result", None) in ("WHEEL_DROP", "MOTOR_INTERLOCK", "WATCHDOG"))
+    return bool(dock_hazard_active(drv) or (cancel_ev is not None and cancel_ev.is_set()) or getattr(drv, "dock_result", None) in ("WHEEL_DROP", "MOTOR_INTERLOCK", "WATCHDOG"))
 
 
 def _undock_link_lost(drv) -> bool:
@@ -343,7 +353,7 @@ def _dock_link_abort_reason(drv) -> str:
 def dock_backup_abort_reason(drv) -> str:
     if drv.dock_result in ("WHEEL_DROP", "MOTOR_INTERLOCK", "WATCHDOG"):
         return drv.dock_result
-    return "WHEEL_DROP" if drv.wheel_drops else _dock_link_abort_reason(drv)
+    return _dock_hazard_abort_code(drv) or _dock_link_abort_reason(drv)
 
 
 def dock_recover_rotate(drv, dyaw: float) -> None:

@@ -38,7 +38,7 @@ class PathEventsMixin:
             self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"])
 
     def _ev_abort_status(self):
-        if self.wheel_drops:
+        if self.wheel_drops or getattr(self, "cliff_active", False):
             self._stop_all_motion()
             return GoalStatus.STATUS_ABORTED
         self._stop_motion_for_cancel()

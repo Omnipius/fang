@@ -377,3 +377,46 @@ class RootedVacuumBridgeTests(unittest.TestCase):
                 self.assertEqual(rb.next_matching(lambda f: f == "#E WATCHDOG"), "#E WATCHDOG")
         finally:
             srv.stop()
+
+    def test_malformed_shim_preserves_live_state_and_mains_overrides_full(self):
+        with tempfile.TemporaryDirectory() as td:
+            _write_files([
+                (os.path.join(td, "power_supply", "BAT0", "type"), "Battery"),
+                (os.path.join(td, "power_supply", "BAT0", "capacity"), "100"),
+                (os.path.join(td, "power_supply", "BAT0", "status"), "Full"),
+                (os.path.join(td, "power_supply", "AC", "type"), "Mains"),
+                (os.path.join(td, "power_supply", "AC", "online"), "0"),
+            ])
+            ad = SysfsLinuxAdapter(sysfs_root=td)
+            batt = ad.read_battery()
+            self.assertEqual((batt["ext_pwr"], batt["charging_active"]), (0, 0))
+            ad._handle_hw_line('{"type":"sensors","cliff":true,"wheel_drops":true,"bmask":4}')
+            ad._handle_hw_line('{"type":"sensors","cliff":"true","wheel_drops":null,"bmask":"bad"}')
+            s = ad.read_sensors()
+            self.assertEqual((s["cliff"], s["wheel_drops"], s["bmask"]), (True, True, 4))
+            ad._handle_hw_line('{"type":"battery","fuel_pct":12.0}')
+            ad._handle_hw_line('{"type":"battery","fuel_pct":"NaN"}')
+            self.assertAlmostEqual(ad._state["battery"]["fuel_pct"], 12.0)
+            ad._handle_hw_line('{"type":"odom","x":1.5,"y":2.0,"th":0.3,"vx":0.0,"vth":0.0}')
+            ad._handle_hw_line('{"type":"odom","x":1e309,"y":"bad"}')
+            self.assertEqual(ad.read_odometry()[:3], (1.5, 2.0, 0.3))
+
+    def test_dock_power_nonzero_stops_motors_and_stop_all_errors_contained(self):
+        ad = LoopbackSimAdapter(ext_pwr=0, fuel_pct=85.0)
+        sess = BridgeProtocolSession(ad)
+        sess.handle_line("#VAC 70")
+        self.assertTrue(sess.is_motion_or_motor_active())
+        sess.handle_line("#DOCK_BACK 300 25 20")
+        self.assertFalse(sess._active_motors)
+        sess.handle_line("#VAC 70")
+        ad.ext_pwr = 2
+        self.assertTrue(sess._docked_power_active())
+        self.assertIn("#E DOCKED", sess.tick_motion(0.05))
+        self.assertFalse(sess.is_motion_or_motor_active())
+        ad.ext_pwr = 0
+        ad.vext_v = 18.5
+        self.assertTrue(sess._docked_power_active())
+        srv = CordySweepsBridgeServer(ad, host="127.0.0.1", port=0)
+        ad.stop_all = lambda: (_ for _ in ()).throw(OSError("sysfs gone"))
+        srv._poll_client_io = lambda *_a: (_ for _ in ()).throw(RuntimeError("io err"))
+        self.assertEqual(srv._serve_iteration("x", {"tick": time.monotonic(), "telem": 0.0, "scan": 0.0}), "")

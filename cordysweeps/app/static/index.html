@@ -23,7 +23,7 @@
           <button id="btn_robot_del" class="danger sm" type="button">Delete</button>
         </div>
         <label class="menu-field">Default Map
-          <select id="robot_default_floor" aria-label="Robot default floor"></select>
+          <select id="robot_default_floor" aria-label="Default Map"></select>
         </label>
         <button id="btn_calib" type="button">Calibrate</button>
         <button id="btn_tuning" type="button">Tuning &amp; Defaults</button>
@@ -52,7 +52,7 @@
       <summary>Settings</summary>
       <div class="menu-body menu-wide">
         <label class="menu-field">UI Theme
-          <select id="theme_select" aria-label="Color theme">
+          <select id="theme_select" aria-label="UI Theme">
             <option value="auto">Auto</option>
             <option value="dark">Dark</option>
             <option value="light">Light</option>
@@ -360,7 +360,7 @@
       <label class="menu-field">Name<input id="rd_name" type="text" class="dlg-input" placeholder="Upstairs Vacuum" required></label>
       <label class="menu-field">Model Preset<select id="rd_model"></select></label>
       <label class="menu-field">Transport Backend<select id="rd_backend" aria-describedby="rd_backend_hint"><option value="esp32_bridge">CordySweeps Bridge (TCP:9100)</option><option value="ros2_cmd_vel">ROS 2 Transport (/cmd_vel)</option></select></label>
-      <div id="rd_backend_hint" class="dlg-hint"></div>
+      <div id="rd_backend_hint" class="dlg-hint" role="status" aria-live="polite"></div>
       <label class="menu-field" id="rd_host_wrap">Host / IP<input id="rd_host" type="text" class="dlg-input" placeholder="neato-vacuum.local" required></label>
       <label class="menu-field" id="rd_port_wrap">Port<input id="rd_port" type="number" min="1" max="65535" value="9100" required></label>
       <label class="menu-field" id="rd_switch_wrap">Bridge Switch Entity (optional)<input id="rd_switch" type="text" class="dlg-input" placeholder="switch.neato_vacuum_nav2_bridge"></label>

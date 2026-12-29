@@ -371,6 +371,17 @@ class PathFollowerMixin:
             return ls_xy, [], pts_is_ideal, GoalStatus.STATUS_ABORTED
         return ls_xy, pts, pts_is_ideal, None
 
+    def _pre_send_goal_abort(self):
+        if self._goal_hazard_blocked():
+            return GoalStatus.STATUS_ABORTED
+        if not self._goal_conn_ready() or self.goal_cancel_ev.is_set():
+            return GoalStatus.STATUS_CANCELED
+        return None
+
+    def _prepare_or_abort_goal(self, x, y, yaw, allow_goal_nudge, line_start, via_points, goal_gen):
+        ls_xy, pts, pts_is_ideal, early_st = self._prepare_goal_path(x, y, yaw, allow_goal_nudge, line_start, via_points, goal_gen)
+        return ls_xy, pts, pts_is_ideal, (early_st if early_st is not None else self._pre_send_goal_abort())
+
     def execute_path_goal(
         self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False,
         timeout_s: float = 120.0, allow_goal_nudge: bool = True,
@@ -380,7 +391,7 @@ class PathFollowerMixin:
             return GoalStatus.STATUS_ABORTED
         self.last_error, self._edge_hold_next_m = "", 0.0
         self._clear_goal_events((self.goal_cancel_ev, self.reached_ev, self.bumper_ev, self.obstacle_ev, self.snag_ev, self.stalled_ev))
-        ls_xy, pts, pts_is_ideal, early_st = self._prepare_goal_path(x, y, yaw, allow_goal_nudge, line_start, via_points, goal_gen)
+        ls_xy, pts, pts_is_ideal, early_st = self._prepare_or_abort_goal(x, y, yaw, allow_goal_nudge, line_start, via_points, goal_gen)
         if early_st is not None:
             return early_st
         self._clear_goal_events((self.stalled_ev, self.bumper_ev, self.obstacle_ev))

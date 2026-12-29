@@ -111,6 +111,18 @@ class CordySweepsBridgeServer:
         self._tx_buf = b""
         self.adapter.stop_all()
 
+    def _stop_all_quiet(self) -> None:
+        try:
+            self.adapter.stop_all()
+        except Exception:
+            pass
+
+    def _on_disconnect_quiet(self) -> None:
+        try:
+            self.session.on_disconnect()
+        except Exception:
+            self._stop_all_quiet()
+
     def _accept_new_client(self) -> None:
         try:
             conn, _addr = self._server_sock.accept()
@@ -120,7 +132,7 @@ class CordySweepsBridgeServer:
         _enable_keepalive(conn)
         if self._client_sock is not None:
             _close_quiet(self._client_sock)
-            self.session.on_disconnect()
+            self._on_disconnect_quiet()
         self._client_sock = conn
         self._tx_buf = b""
         self._last_rx_ts = time.monotonic()
@@ -130,7 +142,7 @@ class CordySweepsBridgeServer:
         _close_quiet(self._client_sock)
         self._client_sock = None
         self._tx_buf = b""
-        self.session.on_disconnect()
+        self._on_disconnect_quiet()
 
     def _queue_frames(self, frames: list) -> bool:
         if not frames or self._client_sock is None:
@@ -229,7 +241,7 @@ class CordySweepsBridgeServer:
             return buf
         except Exception:
             self._drop_client()
-            self.adapter.stop_all()
+            self._stop_all_quiet()
             return ""
 
     def _serve_loop(self) -> None:
@@ -239,7 +251,7 @@ class CordySweepsBridgeServer:
             while not self._stop_ev.is_set():
                 buf = self._serve_iteration(buf, state)
         finally:
-            self.adapter.stop_all()
+            self._stop_all_quiet()
 
 
 def _build_adapter(args):

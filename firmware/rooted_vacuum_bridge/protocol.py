@@ -187,9 +187,15 @@ class BridgeProtocolSession:
         self.mode = 0
         self.adapter.stop_all()
 
+    def _stop_clean_motors(self) -> None:
+        self._active_motors.clear()
+        self.adapter.set_vacuum(0)
+        self.adapter.set_brush(0)
+        self.adapter.set_side_brush(0)
+
     def _docked_power_active(self) -> bool:
         batt = self.adapter.read_battery()
-        return int(batt.get("ext_pwr", 0)) == 1 or float(batt.get("vext_v", 0.0)) >= 10.0
+        return int(batt.get("ext_pwr", 0)) != 0 or float(batt.get("vext_v", 0.0)) >= 10.0
 
     def _check_new_or_held_hazard(self, sensors: dict, key: str, flag_attr: str, new_ev: str, held_ev: str) -> str:
         if not sensors.get(key) and not getattr(self, flag_attr):
@@ -383,6 +389,7 @@ class BridgeProtocolSession:
         return [f"#ACK PATH {len(wps)}"]
 
     def _cmd_dock_back(self, arg: str) -> list:
+        self._stop_clean_motors()
         parts = arg.split()
         max_m = max(0.05, abs(safe_float(parts[0], 800.0)) / 1000.0) if parts else 0.80
         spd = _parse_speed_mms(parts, 1, 0.025, 0.015, 0.12)
