@@ -510,7 +510,7 @@ function handleCallApiFail(url, r, silentToast) {
 function handleStopDockError(r, silentToast) {
   if (!r || r.docking !== false || !r.dock_error) return false;
   const hasPrefix = r.message && !r.message.includes(r.dock_error);
-  const msg = hasPrefix ? `${r.message} — ${r.dock_error}` : r.dock_error;
+  const msg = hasPrefix ? `${r.message} — ${r.dock_error}` : (r.message || r.dock_error);
   setFoot(msg);
   if (!silentToast) showToast(msg);
   return true;
@@ -886,8 +886,11 @@ function undockBtnTitle(s, engaged, blocked) {
   if (!engaged) return 'Connect bridge first to undock';
   return isRobotDocked(s) ? 'Drive straight off the charging dock' : 'Robot is not on the dock';
 }
+function isRetrySwitchOff(canSleep) {
+  return canSleep && !!st.bridge_switch_dirty && !st.status?.engaged && !isCalibStackAwake();
+}
 function disengageBtnTitle(canSleep, inMap, flags) {
-  if (canSleep && st.bridge_switch_dirty && !st.status?.engaged) return 'Retry turning off the bridge switch';
+  if (isRetrySwitchOff(canSleep)) return 'Retry turning off the bridge switch';
   if (canSleep) return 'Release Test Mode and return Nav2 to low-CPU standby';
   return sleepBridgeBlocked(inMap, flags) ? busyLockMsg('sleeping bridge') : 'Bridge is already in standby';
 }
@@ -1639,7 +1642,8 @@ function floorReloadNeeded(afl) {
 async function commitReloadedFloor(afl) {
   const newEpoch = await reloadActiveFloorFromPoll(afl);
   if (newEpoch === null || newEpoch !== pollEpoch) return null;
-  if (afl) lastActiveFloor = afl;
+  const loaded = activeFloorId || afl;
+  if (loaded) lastActiveFloor = loaded;
   return newEpoch;
 }
 async function syncActiveFloorFromPoll() {

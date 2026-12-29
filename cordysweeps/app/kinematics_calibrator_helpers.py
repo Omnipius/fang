@@ -357,15 +357,14 @@ def zero_unset_round_laser_offsets(out: dict, raw) -> None:
 
 
 def _restore_dshape_laser_offsets(out: dict, raw) -> None:
-    from chassis_geom import normalize_chassis_shape
-    if not isinstance(raw, dict) or not str(raw.get("chassis_shape") or "").strip() or normalize_chassis_shape(raw) != "d_shape":
+    if not isinstance(raw, dict) or str(raw.get("chassis_shape") or "").strip().lower() != "d_shape":
         return
     _restore_offset_if_unset(out, raw, "laser_x_offset", "NEATO_LASER_X_OFFSET", -0.0929)
     _restore_offset_if_unset(out, raw, "laser_y_offset", "NEATO_LASER_Y_OFFSET", -0.0007)
 
 
 def _round_radius_from_raw(out: dict, raw) -> float:
-    if isinstance(raw, dict) and "chassis_radius_m" not in raw and "d_half_w" in raw:
+    if isinstance(raw, dict) and raw.get("chassis_radius_m") is None and raw.get("d_half_w") is not None:
         return float(out["d_half_w"])
     return float(out["chassis_radius_m"])
 
@@ -377,7 +376,7 @@ def sync_derived_turret_dims(out: dict, raw=None) -> dict:
     from robot_profiles_helpers import sync_unset_shape_lat_offset
     if out["chassis_shape"] == "round":
         r = _round_radius_from_raw(out, raw)
-        out["d_front_x"] = out["d_half_w"] = out["d_rear_r"] = out["corner_r"] = r
+        out["chassis_radius_m"] = out["d_front_x"] = out["d_half_w"] = out["d_rear_r"] = out["corner_r"] = r
         zero_unset_round_laser_offsets(out, raw)
     else:
         _restore_dshape_laser_offsets(out, raw)

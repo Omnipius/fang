@@ -269,7 +269,7 @@ class KinematicsCalibratorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             spin_solver._estimate_wheelbase([0.0, 0.0], [0.0, 0.0], [0.0, 0.0])
         nk = kch.sync_derived_turret_dims({"chassis_shape": "round", "d_half_w": 0.21, "chassis_radius_m": 0.16, "d_front_x": 0.21, "d_rear_r": 0.21, "laser_x_offset": 0.0, "laser_y_offset": 0.0}, {"chassis_shape": "round", "d_half_w": 0.21})
-        self.assertAlmostEqual(nk["chassis_radius_m"], 0.16)
+        self.assertAlmostEqual(nk["chassis_radius_m"], 0.21)
         self.assertAlmostEqual(nk["d_half_w"], 0.21)
         self.assertEqual(kch._clamp_lds_mm_from_tuning({"lds_min_range_m": float("nan"), "lds_max_range_m": float("nan")}), (140, 5000))
 

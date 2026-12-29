@@ -233,16 +233,17 @@ def apply_env_shape_sensor_defaults(out: dict) -> None:
 def _shape_lat_default(shape: str, raw: dict):
     if shape in ("round", "rect"):
         return 0.0
-    return 0.0135 if str(raw.get("chassis_shape") or "").strip() else None
+    rs = raw.get("chassis_shape")
+    return 0.0135 if (isinstance(rs, str) and rs.strip().lower() == "d_shape") else None
 
 
 def _explicit_d_shape(out: dict, raw: dict) -> bool:
     rs = raw.get("chassis_shape")
-    return out.get("chassis_shape") == "d_shape" and isinstance(rs, str) and bool(rs.strip())
+    return out.get("chassis_shape") == "d_shape" and isinstance(rs, str) and rs.strip().lower() == "d_shape"
 
 
 def _restore_dshape_blind_sectors(out: dict, raw: dict) -> None:
-    if _explicit_d_shape(out, raw) and "blind_sectors_deg" not in raw and out.get("blind_sectors_deg") == []:
+    if _explicit_d_shape(out, raw) and raw.get("blind_sectors_deg") is None and out.get("blind_sectors_deg") == []:
         out["blind_sectors_deg"] = [[248, 258], [294, 302]]
 
 
@@ -264,14 +265,14 @@ def _transition_blind_sectors(out: dict, prev_shape: str, new_shape: str):
 
 
 def _reset_transition_lat_and_blind(out: dict, prev_shape: str, new_shape: str, updates: dict) -> None:
-    if "lds_lat_offset_m" not in updates:
+    if updates.get("lds_lat_offset_m") is None:
         out["lds_lat_offset_m"] = 0.0135 if new_shape == "d_shape" else 0.0
-    if "blind_sectors_deg" not in updates:
+    if updates.get("blind_sectors_deg") is None:
         out["blind_sectors_deg"] = _transition_blind_sectors(out, prev_shape, new_shape)
 
 
 def _sync_same_shape_round_radius(out: dict, shape: str, updates: dict) -> None:
-    if shape == "round" and "d_half_w" in updates and "chassis_radius_m" not in updates:
+    if shape == "round" and updates.get("d_half_w") is not None and updates.get("chassis_radius_m") is None:
         out["chassis_radius_m"] = out["d_half_w"]
 
 
@@ -281,7 +282,7 @@ def prepare_kin_shape_transition(out: dict, prev_shape: str, updates: dict) -> d
     if new_shape == prev_shape:
         _sync_same_shape_round_radius(out, new_shape, updates)
         return out
-    if prev_shape == "round" and "corner_r" not in updates:
+    if prev_shape == "round" and updates.get("corner_r") is None:
         out["corner_r"] = 0.025 if new_shape == "rect" else 0.018
     _reset_transition_lat_and_blind(out, prev_shape, new_shape, updates)
     return updates

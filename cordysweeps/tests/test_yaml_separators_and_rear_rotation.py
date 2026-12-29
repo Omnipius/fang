@@ -149,7 +149,7 @@ class TestYamlSeparatorsAndRearRotationVacuum(unittest.TestCase):
             os.environ.pop("NEATO_LASER_X_OFFSET", None)
             os.environ.pop("NEATO_LASER_Y_OFFSET", None)
             nk = kch.sync_derived_turret_dims({"chassis_shape": "D-SHAPE_TYPO", "d_front_x": 0.15, "d_half_w": 0.16, "d_rear_r": 0.18, "chassis_radius_m": 0.16, "laser_x_offset": 0.0, "laser_y_offset": 0.0}, {"chassis_shape": "D-SHAPE_TYPO"})
-            self.assertEqual(nk["laser_x_offset"], -0.0929)
+            self.assertEqual(nk["laser_x_offset"], 0.0)
         self.assertTrue(math.isfinite(cg.chassis_point_clearance(-0.5, 0.0, 0.15, float("nan"), 0.0)))
         misc = {}
         ach._assign_misc_kin(misc, "lds_is_cw", "false")

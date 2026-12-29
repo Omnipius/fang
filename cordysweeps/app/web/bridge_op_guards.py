@@ -163,21 +163,39 @@ def stop_result_blocks_dock(res) -> bool:
     return isinstance(res, dict) and (res.get("success") is False or bool(res.get("disengaged")))
 
 
+def _active_dock_stop_result():
+    from web.routes_control import current_dock_job
+    cur_t, _cur_h, cur_ev = current_dock_job()
+    if cur_t is None:
+        return None
+    if cur_ev is not None and cur_ev.is_set():
+        msg = "Previous dock is cancelling; retry in a moment"
+        return {"success": False, "message": msg, "docking": False, "dock_error": msg}
+    return {"success": True, "message": "Dock already in progress", "docking": True}
+
+
 def _stop_running_res(start_dock_fn, mgr, mission, res, dock_after: bool) -> dict:
     if dock_after and stop_result_blocks_dock(res):
-        return res
+        return {**res, "docking": False, "dock_error": "Dock skipped after stop failsafe"}
     from web.routes_control_helpers import _maybe_start_stop_dock
     return _maybe_start_stop_dock(start_dock_fn, mgr, mission, res, dock_after, was_running=True)
 
 
+def _stop_standby_res(start_dock_fn, mgr, mission, dock_after: bool, dock_was_active: bool) -> dict:
+    from web.routes_control_helpers import _maybe_start_stop_dock
+    if not dock_after:
+        return standby_stop_result(dock_was_active)
+    return _maybe_start_stop_dock(start_dock_fn, mgr, mission, {"success": True, "message": "Returning to dock..."}, True, was_running=False)
+
+
 def stop_with_failsafe_core(mgr, mission, start_dock_fn, dock_after: bool, stop_driver_fn) -> dict:
     from web.routes_control import cancel_dock_job
+    if dock_after and (active_res := _active_dock_stop_result()) is not None:
+        return active_res
     dock_was_active = False if dock_after else cancel_dock_job()
     mission.cancel()
     if not mgr.is_running():
-        from web.routes_control_helpers import _maybe_start_stop_dock
-        base = {"success": True, "message": "Returning to dock..."}
-        return _maybe_start_stop_dock(start_dock_fn, mgr, mission, base, True, was_running=False) if dock_after else standby_stop_result(dock_was_active)
+        return _stop_standby_res(start_dock_fn, mgr, mission, dock_after, dock_was_active)
     return _stop_running_res(start_dock_fn, mgr, mission, stop_driver_fn(mgr), dock_after)
 
 
@@ -258,7 +276,7 @@ def _existing_dock_outcome(cur_t, cur_h, cur_ev) -> tuple:
 
 def reserve_dock_slot(mgr, mission) -> tuple:
     """Atomically validate dock conflicts and reserve mgr.docking_active under BRIDGE_OP_LOCK."""
-    from web.routes_control import current_dock_job
+    from web.routes_control import current_dock_cancel_gen, current_dock_job
     with BRIDGE_OP_LOCK:
         if (busy := _dock_map_or_cal_busy(mgr, mission)) is not None:
             return False, None, {"success": False, "message": busy, "_status": 409}
@@ -269,6 +287,7 @@ def reserve_dock_slot(mgr, mission) -> tuple:
             return _existing_dock_outcome(cur_t, cur_h, cur_ev)
         if getattr(mgr, "docking_active", False) is True:
             return False, None, {"success": False, "message": "Dock already in progress", "_status": 409}
+        cancel_gen = current_dock_cancel_gen()
         bump_bridge_cnt(mgr, "_dock_cnt", 1)
         mgr.docking_active = True
-        return True, None, None
+        return True, cancel_gen, None

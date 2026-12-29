@@ -4318,8 +4318,16 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   sandbox.syncButtonStates();
   assert.equal(getEl('btn_disengage').disabled, false);
   assert.match(getEl('btn_disengage').title, /retry turning off/i);
+  vm.runInContext('st = { stack_mode: "nav", nav_state: "idle", bridge_switch_dirty: true, mission: { state: "idle" }, status: { engaged: false } };', sandbox);
+  sandbox.syncButtonStates();
+  assert.match(getEl('btn_disengage').title, /release test mode/i);
   sandbox.resetRobotTelemetryState();
   assert.equal(vm.runInContext('st.bridge_switch_dirty', sandbox), false);
   assert.equal(sandbox.handleStopDockError({ docking: false, dock_error: 'busy', message: 'Stopped' }, false), true);
   assert.match(getEl('foot').innerText, /Stopped — busy/);
+  assert.equal(sandbox.handleStopDockError({ docking: false, dock_error: 'busy', message: 'Stopped; dock refused: busy' }, false), true);
+  assert.equal(getEl('foot').innerText, 'Stopped; dock refused: busy');
+  vm.runInContext('activeFloorId = "floor1"; lastActiveFloor = "old"; floorReloadDirty = false; reloadActiveFloorFromPoll = async () => pollEpoch;', sandbox);
+  await sandbox.commitReloadedFloor('floor2');
+  assert.equal(vm.runInContext('lastActiveFloor', sandbox), 'floor1');
 });

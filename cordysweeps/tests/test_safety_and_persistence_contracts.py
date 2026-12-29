@@ -53,7 +53,7 @@ class SafetyAndPersistenceContractTests(unittest.TestCase):
         self.assertIn("if (ctrl_mode == MODE_IDLE && cliff_retract_hold_until_ms != 0 && ms_before(now_ms, cliff_retract_hold_until_ms)) return false;", t20)
         self.assertIn("if (bmask & 48) return false;", t20)
         self.assertIn("parse_passive_digital_sensors", t20)
-        self.assertIn("if (raw_vext >= 0.0f || raw_ext >= 0) auto_power_polled = true;", t20)
+        self.assertIn("if (vext_ok || ext_ok) auto_power_polled = true;", t20)
         self.assertIn("clear_activating_aux();", t20)
         self.assertIn("clear_aux_wheel_cmds();", t20)
         self.assertIn("drain_aux_if_safe(uart, now_ms)", t50)

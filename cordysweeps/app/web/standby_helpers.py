@@ -188,16 +188,15 @@ def _tcp_standby_poll_due(mgr, now: float) -> bool:
 
 
 def _apply_tcp_flag(mgr, kv: dict, key: str, attr: str) -> None:
-    if key in kv:
-        setattr(mgr, attr, 1 if str(kv.get(key)).strip() in ("1", "true", "on") else 0)
+    from battery_cal import parse_ext_pwr_flag
+    val = parse_ext_pwr_flag(kv.get(key))
+    if val is not None:
+        setattr(mgr, attr, val)
 
 
 def _parse_raw_vext(raw):
-    try:
-        val = float(raw)
-        return val if 0.0 <= val <= 100.0 else None
-    except (TypeError, ValueError):
-        return None
+    from battery_cal import parse_vext_volts
+    return parse_vext_volts(raw)
 
 
 def _vext_decisive(kv: dict) -> bool:
@@ -206,7 +205,8 @@ def _vext_decisive(kv: dict) -> bool:
 
 
 def _has_tcp_power_key(kv: dict) -> bool:
-    return ("ExtPwrPresent" in kv) or _vext_decisive(kv)
+    from battery_cal import parse_ext_pwr_flag
+    return parse_ext_pwr_flag(kv.get("ExtPwrPresent")) is not None or _vext_decisive(kv)
 
 
 def _clear_charging_if_unpowered(mgr, kv: dict) -> None:

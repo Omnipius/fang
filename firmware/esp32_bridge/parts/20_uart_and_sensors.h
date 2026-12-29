@@ -25,7 +25,7 @@ inline void apply_vext_hysteresis(float vext, int raw_ext = -1) {
   vext_v = vext;
   if (vext >= 10.0f) ext_pwr = 1;
   else if (vext < 5.0f) ext_pwr = 0;
-  else if (raw_ext >= 0) ext_pwr = (raw_ext == 1) ? 1 : 0;
+  else if (raw_ext == 0 || raw_ext == 1) ext_pwr = raw_ext;
 }
 
 inline void lds_ray_body_xy(int deg, float rm, float &bx, float &by) {
@@ -35,18 +35,6 @@ inline void lds_ray_body_xy(int deg, float rm, float &bx, float &by) {
   float inv_s = 1.0f / (1.0f + 0.5f * u * u);
   bx = laser_x_offset + (px_raw + py_raw * u) * inv_s;
   by = laser_y_offset + (py_raw - px_raw * u) * inv_s;
-}
-
-inline float chassis_eff_front_x() {
-  return chassis_is_round ? fmaxf(d_front_x, fmaxf(d_half_w, d_rear_r)) : d_front_x;
-}
-
-inline float chassis_eff_rear_r() {
-  return chassis_is_round ? fmaxf(d_front_x, fmaxf(d_half_w, d_rear_r)) : d_rear_r;
-}
-
-inline float chassis_eff_half_w() {
-  return chassis_is_round ? fmaxf(d_front_x, fmaxf(d_half_w, d_rear_r)) : d_half_w;
 }
 
 inline bool lds_front_lunge_clear(float lunge_m) {
@@ -675,7 +663,7 @@ inline void parse_charger(esphome::uart::UARTComponent *uart, const std::string 
     while (ll > 0 && (*lp == '\r' || *lp == ' ')) { lp++; ll--; }
     if (ll > 14 && strncmp(lp, "ExtPwrPresent,", 14) == 0) {
       int iv = -1;
-      if (parse_strict_int(lp + 14, iv)) raw_ext = iv;
+      if (parse_strict_int(lp + 14, iv) && (iv == 0 || iv == 1)) raw_ext = iv;
     } else if (ll > 6 && strncmp(lp, "VExtV,", 6) == 0) {
       float v = 0.0f;
       if (parse_finite_float(lp + 6, v)) raw_vext = v;
@@ -686,12 +674,14 @@ inline void parse_charger(esphome::uart::UARTComponent *uart, const std::string 
     if (!nl) break;
     p = nl + 1;
   }
-  if (raw_vext >= 0.0f || raw_ext >= 0) auto_power_polled = true;
+  bool vext_ok = (raw_vext >= 0.0f && raw_vext <= 100.0f);
+  bool ext_ok = (raw_ext == 0 || raw_ext == 1);
+  if (vext_ok || ext_ok) auto_power_polled = true;
   if (!analog_seen) {
-    if (raw_vext >= 0.0f && raw_vext <= 100.0f) {
+    if (vext_ok) {
       apply_vext_hysteresis(raw_vext, raw_ext);
-    } else if (raw_ext >= 0) {
-      ext_pwr = (raw_ext == 1) ? 1 : 0;
+    } else if (ext_ok) {
+      ext_pwr = raw_ext;
       if (ext_pwr == 0) vext_v = 0.0f;
     }
   }
@@ -938,7 +928,7 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
       lds_scan_front_box_sym = eff_px;
     }
     float ry_pt = -side_s * (py + laser_y_offset);
-    float fb_wall_max = (x_chk > fmaxf(0.06f, t_front - 0.105f)) ? (eff_hw - 0.022f) : (eff_hw - 0.004f);
+    float fb_wall_max = eff_hw - 0.022f;
     if (eff_fwd && ry_pt <= fb_wall_max && ry_pt >= -(eff_hw + 0.010f)) {
       if (eff_px < lds_scan_front_box_nofit) lds_scan_front_box_nofit = eff_px;
     }
@@ -1253,7 +1243,7 @@ inline void sniff_standalone_interlocks(esphome::uart::UARTComponent *uart, cons
       if (parse_strict_int(lbuf + 26, iv) && (iv == 0 || iv == 1)) { seen_right = true; right_drop = (iv == 1); }
     } else if (cpy > 14 && strncmp(lbuf, "ExtPwrPresent,", 14) == 0) {
       int iv = -1;
-      if (parse_strict_int(lbuf + 14, iv)) raw_ext = iv;
+      if (parse_strict_int(lbuf + 14, iv) && (iv == 0 || iv == 1)) raw_ext = iv;
     } else if (cpy > 6 && strncmp(lbuf, "VExtV,", 6) == 0) {
       float v = 0.0f;
       if (parse_finite_float(lbuf + 6, v)) raw_vext = v;
@@ -1272,10 +1262,12 @@ inline void sniff_standalone_interlocks(esphome::uart::UARTComponent *uart, cons
   } else if (seen_left && seen_right) {
     raw_wheel_drop = false; wheel_drops = false;
   }
-  if (raw_vext >= 0.0f && raw_vext <= 100.0f) {
+  bool vext_ok = (raw_vext >= 0.0f && raw_vext <= 100.0f);
+  bool ext_ok = (raw_ext == 0 || raw_ext == 1);
+  if (vext_ok) {
     apply_vext_hysteresis(raw_vext, raw_ext);
-  } else if (raw_ext >= 0) {
-    ext_pwr = (raw_ext == 1) ? 1 : 0;
+  } else if (ext_ok) {
+    ext_pwr = raw_ext;
     if (ext_pwr == 0) vext_v = 0.0f;
   }
   if (uart && (raw_wheel_drop || wheel_drops || is_docked_power())) {

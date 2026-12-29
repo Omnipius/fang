@@ -79,25 +79,41 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         t.start()
         with rc._DOCK_LOCK:
             prev_st = list(rc._DOCK_STATE)
-            rc._DOCK_STATE[:] = [t, holder, threading.Event()]
+            rc._DOCK_STATE[:] = [t, holder, threading.Event(), prev_st[3]]
         try:
-            mgr = SimpleNamespace(_nav_starting_cnt=0, _undock_cnt=0, docking_active=True, calibrator=None, stack_mode="nav", nav_state="idle")
-            mission = SimpleNamespace(_starting=False, get_status=lambda: {"state": "idle"})
+            mgr = SimpleNamespace(_nav_starting_cnt=0, _undock_cnt=0, docking_active=True, calibrator=None, stack_mode="nav", nav_state="idle", _dock_cnt=0, is_running=lambda: True)
+            mission = SimpleNamespace(_starting=False, cancel=MagicMock(), get_status=lambda: {"state": "idle"})
+            stop_driver = MagicMock()
+            self.assertTrue(rch._stop_with_failsafe(mgr, mission, MagicMock(), True)["docking"])
+            stop_driver.assert_not_called()
+            with rc._DOCK_LOCK:
+                cancel_ev = threading.Event()
+                cancel_ev.set()
+                rc._DOCK_STATE[:] = [t, holder, cancel_ev, prev_st[3]]
+            self.assertEqual(bog.reserve_dock_slot(mgr, mission)[2]["_status"], 409)
+            self.assertFalse(bog.stop_with_failsafe_core(mgr, mission, MagicMock(), True, stop_driver)["docking"])
+            with rc._DOCK_LOCK:
+                rc._DOCK_STATE[:] = [t, holder, threading.Event(), prev_st[3]]
             timer = threading.Timer(0.05, gate.set)
             timer.start()
             res = rc._start_dock_job(mgr, mission, "test", blocking=True)
             timer.join()
             self.assertEqual(res["message"], "existing done")
-            with rc._DOCK_LOCK:
-                cancel_ev = threading.Event()
-                cancel_ev.set()
-                rc._DOCK_STATE[:] = [t, holder, cancel_ev]
-            self.assertEqual(bog.reserve_dock_slot(mgr, mission)[2]["_status"], 409)
         finally:
             gate.set()
             t.join(timeout=2.0)
             with rc._DOCK_LOCK:
                 rc._DOCK_STATE[:] = prev_st
+        # Reservation-to-spawn cancel generation aborts thread spawn cleanly and releases _dock_cnt
+        mgr_gen = SimpleNamespace(_nav_starting_cnt=0, _undock_cnt=0, docking_active=False, _dock_cnt=0, calibrator=None, stack_mode="nav", nav_state="idle")
+        with rc._DOCK_LOCK:
+            gen_before = rc._DOCK_STATE[3]
+        def _cancel_during_mission():
+            rc.cancel_dock_job()
+        miss_gen = SimpleNamespace(_starting=False, cancel=_cancel_during_mission, get_status=lambda: {"state": "idle"})
+        res_cancel = rc._start_dock_job(mgr_gen, miss_gen, "test", blocking=False)
+        self.assertEqual((res_cancel["success"], res_cancel["docking"], mgr_gen._dock_cnt), (False, False, 0))
+        self.assertGreater(rc.current_dock_cancel_gen(), gen_before)
         ev = threading.Event()
         ev.set()
         t0 = time.monotonic()
@@ -121,10 +137,33 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         self.assertEqual(rd_out["chassis_radius_m"], 0.19)
         self.assertTrue(rph._multi_robot_non_default({"active_robot": "upstairs", "robots": [{"id": "upstairs"}]}))
         import battery_cal as bc_mod
+        from driver.driver_services import DriverServicesMixin
         self.assertIsNone(bc_mod.parse_vext_volts("nan"))
         self.assertIsNone(bc_mod.parse_vext_volts("-1.0"))
+        self.assertIsNone(bc_mod.parse_vext_volts(True))
         self.assertEqual(bc_mod.parse_ext_pwr_flag("1.0"), 1)
         self.assertIsNone(bc_mod.parse_ext_pwr_flag("bad"))
+        drv = SimpleNamespace(vext_v=18.5, ext_pwr=1, charging_active=True, _record_raw_fuel=MagicMock())
+        drv._ext_pwr_from_vext = lambda v, kv: DriverServicesMixin._ext_pwr_from_vext(drv, v, kv)
+        drv._apply_power_kv = lambda kv: DriverServicesMixin._apply_power_kv(drv, kv)
+        drv._apply_charging_kv = lambda kv: DriverServicesMixin._apply_charging_kv(drv, kv)
+        DriverServicesMixin._apply_charger_kv(drv, {"FuelPercent": "bad", "ExtPwrPresent": "0", "ChargingActive": "true"})
+        self.assertEqual((drv.ext_pwr, drv.vext_v, drv.charging_active), (0, 0.0, False))
+        dm = SimpleNamespace(last_known_ext_pwr=1, last_known_charging=1)
+        sh._apply_tcp_flag(dm, {"ExtPwrPresent": "N/A"}, "ExtPwrPresent", "last_known_ext_pwr")
+        self.assertEqual(dm.last_known_ext_pwr, 1)
+        sh._apply_tcp_flag(dm, {"ExtPwrPresent": "1.0"}, "ExtPwrPresent", "last_known_ext_pwr")
+        self.assertEqual(dm.last_known_ext_pwr, 1)
+        from kinematics_calibrator_helpers import sync_derived_turret_dims
+        r_trans = {"chassis_shape": "round", "d_half_w": 0.19, "chassis_radius_m": 0.168}
+        sync_derived_turret_dims(r_trans, {"chassis_shape": "round", "d_half_w": 0.19})
+        self.assertEqual(r_trans["chassis_radius_m"], 0.19)
+        typo_out = {"chassis_shape": "d_shape", "blind_sectors_deg": []}
+        rph.sync_unset_shape_lat_offset(typo_out, {"chassis_shape": "roumd"})
+        self.assertEqual(typo_out["blind_sectors_deg"], [])
+        none_tr = {"chassis_shape": "round", "corner_r": 0.17, "lds_lat_offset_m": 0.0135, "blind_sectors_deg": [[248, 258]]}
+        rph.prepare_kin_shape_transition(none_tr, "d_shape", {"chassis_shape": "round", "blind_sectors_deg": None})
+        self.assertEqual((none_tr["lds_lat_offset_m"], none_tr["blind_sectors_deg"]), (0.0, []))
         tr_out = {"chassis_shape": "round", "corner_r": 0.17, "lds_lat_offset_m": 0.0135, "blind_sectors_deg": [[248, 258]]}
         rph.prepare_kin_shape_transition(tr_out, "d_shape", {"chassis_shape": "round"})
         self.assertEqual((tr_out["lds_lat_offset_m"], tr_out["blind_sectors_deg"]), (0.0, []))

@@ -68,9 +68,6 @@ inline float laser_x_offset = DEFAULT_LASER_X_OFFSET;
 inline float lds_lat_offset_m = DEFAULT_LDS_LAT_OFFSET_M;
 inline float wall_sensor_zero_mm = DEFAULT_WALL_SENSOR_ZERO_MM;
 
-inline float turret_to_front_m() { return fmaxf(0.05f, d_front_x - laser_x_offset); }
-inline float turret_to_rear_m() { return fmaxf(0.05f, d_rear_r + laser_x_offset); }
-inline float turret_to_fcorner_m() { return hypotf(turret_to_front_m(), d_half_w); }
 static constexpr float MAX_LIN_VEL = 0.24f;
 static constexpr float CLEAN_MAX_LIN_VEL = 0.22f;
 static constexpr float EDGE_MAX_LIN_VEL = 0.09f;
@@ -510,4 +507,20 @@ inline float rot_back_oy = 0.0f;
 inline bool chassis_is_round = false;
 inline bool chassis_is_rect = false;
 inline int wall_sensor_side = -1;  // -1=right, +1=left, 0=none
+
+inline float chassis_eff_front_x() {
+  return chassis_is_round ? fmaxf(d_front_x, fmaxf(d_half_w, d_rear_r)) : d_front_x;
+}
+
+inline float chassis_eff_rear_r() {
+  return chassis_is_round ? fmaxf(d_front_x, fmaxf(d_half_w, d_rear_r)) : d_rear_r;
+}
+
+inline float chassis_eff_half_w() {
+  return chassis_is_round ? fmaxf(d_front_x, fmaxf(d_half_w, d_rear_r)) : d_half_w;
+}
+
+inline float turret_to_front_m() { return fmaxf(0.05f, chassis_eff_front_x() - laser_x_offset); }
+inline float turret_to_rear_m() { return fmaxf(0.05f, chassis_eff_rear_r() + laser_x_offset); }
+inline float turret_to_fcorner_m() { return hypotf(turret_to_front_m(), chassis_eff_half_w()); }
 

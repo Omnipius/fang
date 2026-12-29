@@ -338,8 +338,8 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                   float dx_o = odom_x - lds_scan_odom_x;
                   float dy_o = odom_y - lds_scan_odom_y;
                   float lat_away = side_s * (-dx_o * lds_edge_fit_sin_wy + dy_o * lds_edge_fit_cos_wy);
-                  lds_center_gap_m = fmaxf(0.0f, lds_edge_fit_ry_center_proj - d_half_w + lat_away);
-                  lds_front_gap_m = fmaxf(0.0f, lds_edge_fit_ry_front_proj - d_half_w + lat_away);
+                  lds_center_gap_m = fmaxf(0.0f, lds_edge_fit_ry_center_proj - chassis_eff_half_w() + lat_away);
+                  lds_front_gap_m = fmaxf(0.0f, lds_edge_fit_ry_front_proj - chassis_eff_half_w() + lat_away);
                   lds_right_gap_m = fminf(lds_center_gap_m, lds_front_gap_m);
                 }
               }
@@ -424,7 +424,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 if (gap_err >= 0.0f) {
                   float eff_center_gap = has_lds_wall ? fminf(lds_center_gap_m, gap_m) : gap_m;
                   float base_p = clampf(atan2f(7.5f * gap_err, 1.0f), 0.0f, 0.28f);
-                  psi_arc_cap = asinf(clampf((eff_center_gap - 0.008f) / (1.15f * d_front_x), 0.0f, 0.22f));
+                  psi_arc_cap = asinf(clampf((eff_center_gap - 0.008f) / (1.15f * chassis_eff_front_x()), 0.0f, 0.22f));
                   float psi_arc = (!fr_step_ahead && !fr_intrude && gap_m > 0.024f && eff_center_gap > 0.022f)
                       ? (0.80f * psi_arc_cap)
                       : 0.0f;

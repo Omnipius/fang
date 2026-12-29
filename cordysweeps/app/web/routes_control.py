@@ -64,15 +64,19 @@ def build_mqtt_state(mgr, mission) -> dict:
 
 
 _DOCK_LOCK = threading.Lock()
-_DOCK_STATE = [None, None, None]
+_DOCK_STATE = [None, None, None, 0]
 _INDEX_HTML_CACHE = [None]
 
 
 def current_dock_job() -> tuple:
     """Return (thread, result_holder, cancel_ev) for the active dock thread, or (None, None, None)."""
     with _DOCK_LOCK:
-        cur_t, cur_h, cur_ev = _DOCK_STATE
+        cur_t, cur_h, cur_ev, _gen = _DOCK_STATE
         return (cur_t, cur_h, cur_ev) if (cur_t is not None and cur_t.is_alive()) else (None, None, None)
+
+
+def current_dock_cancel_gen() -> int:
+    with _DOCK_LOCK: return _DOCK_STATE[3]
 
 
 def is_dock_job_running() -> bool:
@@ -81,12 +85,12 @@ def is_dock_job_running() -> bool:
 
 
 def cancel_dock_job() -> bool:
-    """Signal the active dock job's own cancel event and return whether it was alive."""
+    """Bump cancel generation, signal any live dock job's cancel event, and return whether it was alive."""
     with _DOCK_LOCK:
-        cur_t, _cur_h, cur_ev = _DOCK_STATE
+        cur_t, _cur_h, cur_ev, gen = _DOCK_STATE
+        _DOCK_STATE[3] = gen + 1
         alive = cur_t is not None and cur_t.is_alive()
-        if alive and cur_ev is not None:
-            cur_ev.set()
+        if alive and cur_ev is not None: cur_ev.set()
         return alive
 
 
@@ -227,14 +231,14 @@ def _run_dock_job(mgr, mission, context: str, result_holder: list = None, cancel
         _finalize_dock_job(mgr, res, result_holder)
 
 
-def _acquire_dock_thread(mgr, mission, context: str):
+def _acquire_dock_thread(mgr, mission, context: str, expected_gen=None):
     with _DOCK_LOCK:
-        cur_t, cur_h, _cur_ev = _DOCK_STATE
-        if cur_t is not None and cur_t.is_alive():
-            return cur_t, cur_h, True
+        cur_t, cur_h, _cur_ev, cur_gen = _DOCK_STATE
+        if expected_gen is not None and cur_gen != expected_gen: return None, None, False
+        if cur_t is not None and cur_t.is_alive(): return cur_t, cur_h, True
         holder, job_ev = [], threading.Event()
         wait_t = threading.Thread(target=_run_dock_job, args=(mgr, mission, context, holder, job_ev), daemon=True)
-        _DOCK_STATE[:] = [wait_t, holder, job_ev]
+        _DOCK_STATE[:3] = [wait_t, holder, job_ev]
         wait_t.start()
         return wait_t, holder, False
 
@@ -253,15 +257,14 @@ def _release_dock_slot_if(mgr, cond: bool) -> None:
         _end_dock_flag(mgr)
 
 
-def _cancel_and_acquire_dock(mgr, mission, context: str, reserved: bool):
+def _cancel_and_acquire_dock(mgr, mission, context: str, reserved: bool, expected_gen=None):
     try:
-        if reserved:
-            mission.cancel()
-        wait_t, holder, existed = _acquire_dock_thread(mgr, mission, context)
+        if reserved: mission.cancel()
+        wait_t, holder, existed = _acquire_dock_thread(mgr, mission, context, expected_gen=expected_gen)
     except Exception:
         _release_dock_slot_if(mgr, reserved)
         raise
-    _release_dock_slot_if(mgr, reserved and existed)
+    _release_dock_slot_if(mgr, reserved and (existed or wait_t is None))
     return wait_t, holder, existed
 
 
@@ -274,12 +277,10 @@ def _await_dock_result(wait_t, holder, existed: bool, blocking: bool) -> dict:
 
 def _start_dock_job(mgr, mission, context: str, blocking: bool = False):
     reserved, existing, err = _reserve_dock_slot(mgr, mission)
-    if err is not None:
-        return err
-    if existing is not None:
-        return _await_dock_result(existing[0], existing[1], True, blocking)
-    wait_t, holder, existed = _cancel_and_acquire_dock(mgr, mission, context, reserved)
-    return _await_dock_result(wait_t, holder, existed, blocking)
+    if err is not None: return err
+    if not reserved: return _await_dock_result(existing[0], existing[1], True, blocking)
+    wait_t, holder, existed = _cancel_and_acquire_dock(mgr, mission, context, reserved, expected_gen=existing)
+    return {"success": False, "message": "Dock cancelled", "docking": False} if wait_t is None else _await_dock_result(wait_t, holder, existed, blocking)
 
 
 def _do_estop(mgr, mission) -> dict:
