@@ -381,7 +381,10 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         self.assertIn("bmask == side_graze_last_mask", fw20)
         self.assertGreaterEqual(fw10.count("side_graze_until_ms = 0;"), 3)
         self.assertGreaterEqual(fw40.count("side_graze_until_ms = 0;"), 7)
-        self.assertIn("if (is_single_drop_recovery && drop_clear_is_fwd && cap_analog && (analog_refresh_pending || last_analog_ms == 0)) {", fw50)
+        self.assertIn('if (strcmp(tag, "wheels") == 0 && cap_analog &&\n        (analog_refresh_pending || (is_single_drop_recovery && drop_clear_is_fwd && last_analog_ms == 0))) {', fw50)
+        self.assertIn("if (!pop_first_non_activating_aux(cmd)) return false;", fw50)
+        self.assertNotIn("if (aux_has_wheel_activate(cmd)) {\n    rear_clear_until_ms = 0;\n    rear_clear_recovery_cmd.clear();\n    analog_refresh_pending = false;", fw10)
+        self.assertEqual(fw20.count("rear_clear_until_ms = nonzero_deadline(now_ms, 1400u);"), 3)
         with open(os.path.join(fw_p, "00_header_and_types.h"), encoding="utf-8") as f:
             self.assertIn("inline bool analog_refresh_pending = false;", f.read())
         self.assertIn("analog_refresh_pending = cap_analog;", fw20)

@@ -143,9 +143,13 @@ def apply_backend_meta_update(r: dict, payload: dict) -> None:
         r["robot_backend"] = validate_robot_backend(payload["robot_backend"], r.get("model", ""))
 
 
+def _has_explicit_backend(payload: dict) -> bool:
+    return "robot_backend" in payload and not _is_blank_backend(payload.get("robot_backend"))
+
+
 def sync_backend_on_model_change(r: dict, prev_model: str, new_model: str, payload: dict) -> None:
     """Auto-align robot_backend when switching to/from neato_d8_d10 unless explicitly set."""
-    if "robot_backend" in payload and not _is_blank_backend(payload.get("robot_backend")):
+    if new_model == "custom" or _has_explicit_backend(payload):
         return
     if new_model == "neato_d8_d10":
         r["robot_backend"] = "ros2_cmd_vel"

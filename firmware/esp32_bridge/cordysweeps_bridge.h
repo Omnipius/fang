@@ -1282,8 +1282,6 @@ inline void clear_interlocked_cmd_state(const std::string &cmd) {
   if (aux_has_wheel_activate(cmd)) {
     rear_clear_until_ms = 0;
     rear_clear_recovery_cmd.clear();
-    analog_refresh_pending = false;
-    analog_refresh_until_ms = 0;
     if (!aux_queue_has_wheel_activate() && ctrl_mode == MODE_IDLE) {
       clear_wheels_after_stop();
     }
@@ -2318,7 +2316,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
           uint32_t lds_age_lim = lds_fresh_window_ms();
           bool lds_fresh_fwd = (last_lds_ms > 0 && (now_ms - last_lds_ms) < lds_age_lim);
           if (bmask == 0 && lds_fresh_fwd && lds_front_lunge_clear(0.10f)) {
-            rear_clear_until_ms = now_ms + 1400;
+            rear_clear_until_ms = nonzero_deadline(now_ms, 1400u);
             drop_clear_is_fwd = true;
             last_motion_ms = now_ms;
             motors_active = true;
@@ -2345,7 +2343,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
         bool lds_fresh_rot = (last_lds_ms > 0 && (now_ms - last_lds_ms) < lds_age_lim);
         bool rot_clear = (bmask == 0) && lds_fresh_rot && lds_rotate_unwind_clear(0.04f);
         if (rot_clear) {
-          rear_clear_until_ms = now_ms + 1400;
+          rear_clear_until_ms = nonzero_deadline(now_ms, 1400u);
           drop_clear_is_fwd = true;
           last_motion_ms = now_ms;
           motors_active = true;
@@ -2372,7 +2370,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
         uint32_t lds_age_lim = lds_fresh_window_ms();
         bool lds_fresh = (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_age_lim));
         if ((bmask & 48) == 0 && lds_fresh && lds_rear_retract_clear(0.10f)) {
-          rear_clear_until_ms = now_ms + 1400;
+          rear_clear_until_ms = nonzero_deadline(now_ms, 1400u);
           drop_clear_is_fwd = false;
           last_motion_ms = now_ms;
           motors_active = true;
@@ -5362,8 +5360,14 @@ inline bool drain_aux_if_safe(esphome::uart::UARTComponent *uart, uint32_t now_m
          rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms) &&
          !wheel_drops && !is_docked_power() && !cliff_hold_active(now_ms) &&
          !bump_blocks_recovery);
-    if (is_single_drop_recovery && drop_clear_is_fwd && cap_analog && (analog_refresh_pending || last_analog_ms == 0)) {
-      return false;
+    if (strcmp(tag, "wheels") == 0 && cap_analog &&
+        (analog_refresh_pending || (is_single_drop_recovery && drop_clear_is_fwd && last_analog_ms == 0))) {
+      if (!pop_first_non_activating_aux(cmd)) return false;
+      apply_aux_dequeued_wheel_state(cmd, now_ms);
+      write_uart_line(uart, cmd);
+      wait_state = WAIT_AUX;
+      wait_sent_ms = now_ms;
+      return true;
     }
     if (wheel_drops || is_docked_power() || (raw_wheel_drop && !is_single_drop_recovery)) {
       cmd = aux_queue[aux_head];

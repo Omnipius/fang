@@ -53,8 +53,14 @@ inline bool drain_aux_if_safe(esphome::uart::UARTComponent *uart, uint32_t now_m
          rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms) &&
          !wheel_drops && !is_docked_power() && !cliff_hold_active(now_ms) &&
          !bump_blocks_recovery);
-    if (is_single_drop_recovery && drop_clear_is_fwd && cap_analog && (analog_refresh_pending || last_analog_ms == 0)) {
-      return false;
+    if (strcmp(tag, "wheels") == 0 && cap_analog &&
+        (analog_refresh_pending || (is_single_drop_recovery && drop_clear_is_fwd && last_analog_ms == 0))) {
+      if (!pop_first_non_activating_aux(cmd)) return false;
+      apply_aux_dequeued_wheel_state(cmd, now_ms);
+      write_uart_line(uart, cmd);
+      wait_state = WAIT_AUX;
+      wait_sent_ms = now_ms;
+      return true;
     }
     if (wheel_drops || is_docked_power() || (raw_wheel_drop && !is_single_drop_recovery)) {
       cmd = aux_queue[aux_head];

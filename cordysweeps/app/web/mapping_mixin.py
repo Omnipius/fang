@@ -210,7 +210,7 @@ class MappingManagerMixin:
     def _mapping_start_blocked(self):
         from web.standby_helpers import _is_ros2_cmd_vel_backend
         if _is_ros2_cmd_vel_backend():
-            return {"success": False, "message": "Mapping is not supported on ros2_cmd_vel backend"}
+            return {"success": False, "message": "Mapping is not supported on ros2_cmd_vel backend", "_status": 409}
         if self.is_running():
             self.stop_stack()
         return None
@@ -263,13 +263,21 @@ class MappingManagerMixin:
         from web.routes_map_helpers import compile_keepout_before_launch
         return compile_keepout_before_launch(self)
 
-    def start_quiet_remap(self, timeout_s: float = 50.0) -> dict:
-        """Launch Nav2 + isolated parallel slam_toolbox for quiet brushless 2 cm auto-remapping."""
+    def _remap_start_blocked(self):
+        from web.standby_helpers import _is_ros2_cmd_vel_backend
+        if _is_ros2_cmd_vel_backend():
+            return {"success": False, "message": "Mapping is not supported on ros2_cmd_vel backend", "_status": 409}
         ko_err = self._compile_remap_keepout()
         if ko_err is not None:
             return ko_err
         if self.is_running():
             self.stop_stack()
+        return None
+
+    def start_quiet_remap(self, timeout_s: float = 50.0) -> dict:
+        """Launch Nav2 + isolated parallel slam_toolbox for quiet brushless 2 cm auto-remapping."""
+        if (blocked := MappingManagerMixin._remap_start_blocked(self)) is not None:
+            return blocked
         self.logger.info("Launching quiet remap stack (Nav2 + parallel slam_toolbox)...")
         expected_proc = self._spawn_stack_if_idle("remap_launch.py", "remap")
         if not expected_proc:

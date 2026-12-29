@@ -56,7 +56,8 @@ def edge_replan_max_len(ectx: dict, ring_len: int) -> int:
 
 
 def can_final_dock(rs: dict, cancelled: bool, wheel_drops: bool) -> bool:
-    if rs["final_state"] not in ("done", "partial_low_batt"):
+    from web.standby_helpers import _is_ros2_cmd_vel_backend
+    if rs["final_state"] not in ("done", "partial_low_batt") or _is_ros2_cmd_vel_backend():
         return False
     return bool(rs["dock_after"]) and (not cancelled) and (not wheel_drops)
 

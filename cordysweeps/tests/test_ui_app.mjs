@@ -4741,4 +4741,50 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   vm.runInContext('recordTuningCommit("bot_a", { max_linear_vel: 0.28 }, "Saved")', ivCtx.sandbox);
   ivCtx.sandbox.applyRobotSaveRes({ success: true, active_robot: 'other_bot', robots: [] }, 'bot_a', 0, true);
   assert.equal(vm.runInContext('lastTuningCommit', ivCtx.sandbox), null);
+  // D8 -> custom -> D3 restores esp32_bridge; D3 -> D8 keeping esp32_bridge includes explicit robot_backend in diff; effectiveNextBackend mirrors preset
+  ivCtx.sandbox.openRobotModal(true);
+  ivCtx.getEl('rd_model').value = 'neato_d8_d10';
+  ivCtx.sandbox.onRobotModelSelectChange();
+  ivCtx.getEl('rd_model').value = 'custom';
+  ivCtx.sandbox.onRobotModelSelectChange();
+  ivCtx.getEl('rd_model').value = 'neato_d3_d7';
+  ivCtx.sandbox.onRobotModelSelectChange();
+  assert.equal(ivCtx.getEl('rd_backend').value, 'esp32_bridge');
+  const explDiff = ivCtx.sandbox.diffRobotPayload({ model: 'neato_d3_d7', robot_backend: 'esp32_bridge' }, { model: 'neato_d8_d10', robot_backend: 'esp32_bridge' });
+  assert.equal(explDiff.robot_backend, 'esp32_bridge');
+  assert.equal(ivCtx.sandbox.effectiveNextBackend({ model: 'neato_d3_d7', robot_backend: 'esp32_bridge' }, { model: 'neato_d8_d10' }), 'ros2_cmd_vel');
+  // tuningFetchSeq drops stale open GET that resolves after newer resync GET
+  const seqResolvers = [];
+  const sqCtx = loadAppSandbox((url) => {
+    if (url.endsWith('/tuning')) return new Promise((r) => { seqResolvers.push(r); });
+    if (url === 'api/robots') return Promise.resolve({ ok: true, json: async () => ({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d3_d7', tuning: { max_linear_vel: 0.2 } }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', group: 'driving', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }) });
+    return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
+  });
+  const sqOpen = sqCtx.sandbox.openTuningModal();
+  await new Promise((r) => setImmediate(r));
+  const sqResync = sqCtx.sandbox.resyncInvalidatedTuning('bot_a');
+  await new Promise((r) => setImmediate(r));
+  seqResolvers[1]({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.27 }, model_defaults: { max_linear_vel: 0.2 } }) });
+  await sqResync;
+  seqResolvers[0]({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.19 }, model_defaults: { max_linear_vel: 0.2 } }) });
+  await sqOpen;
+  const sqVals = [];
+  const walkSq = (el) => { if (!el) return; if (el.id === 'tn_max_linear_vel') sqVals.push(el.value); (el.children || []).forEach(walkSq); };
+  walkSq(sqCtx.getEl('tuning_body'));
+  assert.equal(sqVals.at(-1), '0.27');
+  // retryInvalidatedTuningOpen closes modal when active_robot changes during reload
+  let activeSwap = 'bot_a';
+  const rtCtx = loadAppSandbox((url) => {
+    if (url.endsWith('/tuning')) return Promise.resolve({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.2 }, model_defaults: { max_linear_vel: 0.2 } }) });
+    if (url === 'api/robots') return Promise.resolve({ ok: true, json: async () => ({ active_robot: activeSwap, robots: [{ id: activeSwap, name: activeSwap, model: 'neato_d3_d7', tuning: { max_linear_vel: 0.2 } }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', group: 'driving', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }) });
+    return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
+  });
+  await rtCtx.sandbox.openTuningModal();
+  activeSwap = 'bot_b';
+  await rtCtx.sandbox.retryInvalidatedTuningOpen({ id: 'bot_a' }, vm.runInContext('tuningModalEpoch', rtCtx.sandbox), vm.runInContext('tuningFetchSeq', rtCtx.sandbox), true);
+  assert.equal(rtCtx.getEl('tuning_modal').open, false);
+  // finishTuningFullRes rejects missing res.tuning without poisoning lastTuningCommit
+  vm.runInContext('lastTuningCommit = null;', ivCtx.sandbox);
+  await ivCtx.sandbox.finishTuningFullRes({ success: true }, vm.runInContext('tuningModalEpoch', ivCtx.sandbox), 'Tuning saved.', 'Fail', 'bot_a');
+  assert.equal(vm.runInContext('lastTuningCommit', ivCtx.sandbox), null);
 });

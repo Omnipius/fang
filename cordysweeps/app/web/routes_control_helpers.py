@@ -486,8 +486,7 @@ async def h_relocalize(request):
 
 async def h_engage(request):
     from web.routes_control import run_reserved_bridge_op; c = _ctx(request); return await run_reserved_bridge_op(c, "engage", lambda: c["mgr"].engage())
-async def h_undock(request):
-    from web.routes_control import run_reserved_bridge_op; c = _ctx(request); return await run_reserved_bridge_op(c, "undock", lambda: c["mgr"].call_driver("POST", "/internal/undock", None, 35.0))
+async def h_undock(request): from web.standby_helpers import handle_undock_req; return await handle_undock_req(_ctx(request))
 
 
 async def h_uart_recover(request): from web.standby_helpers import do_uart_recover; return await json_bg(do_uart_recover, _ctx(request)["mgr"])

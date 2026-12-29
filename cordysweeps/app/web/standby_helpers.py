@@ -166,6 +166,20 @@ def dock_backend_blocked_err():
     return None
 
 
+def undock_backend_blocked_err():
+    if _is_ros2_cmd_vel_backend():
+        return {"success": False, "message": "Undock is not supported on ros2_cmd_vel backend", "_status": 409}
+    return None
+
+
+async def handle_undock_req(ctx):
+    from aiohttp import web
+    from web.routes_control import run_reserved_bridge_op
+    if (bk := undock_backend_blocked_err()) is not None:
+        return web.json_response({"success": False, "message": bk["message"]}, status=409)
+    return await run_reserved_bridge_op(ctx, "undock", lambda: ctx["mgr"].call_driver("POST", "/internal/undock", None, 35.0))
+
+
 def _default_tcp_standby(sw: str) -> bool:
     from web.config import SUPERVISOR_TOKEN
     return bool(SUPERVISOR_TOKEN) and sw == ""

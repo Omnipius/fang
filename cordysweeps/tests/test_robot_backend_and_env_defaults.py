@@ -83,9 +83,26 @@ class RobotBackendAndEnvDefaultsTests(unittest.TestCase):
             self.assertEqual(rph.robot_target_changes({"model": "neato_d8_d10"}, {"robot_backend": "esp32_bridge"}), (True, False))
             with patch("web.standby_helpers._is_ros2_cmd_vel_backend", return_value=True):
                 from web import bridge_op_guards as bog
+                from web import mission_phase_helpers as mph
                 from web import routes_control_helpers as rch_local
+                from web import routes_map as rm
+                from web.mission_helpers import MissionHelpersMixin
+                from web.mission_runner import CleanMissionRunner
+                from web.nav2_manager import Nav2Manager
                 self.assertEqual(bog.reserve_dock_slot(SimpleNamespace(), None)[2]["_status"], 409)
                 self.assertEqual(rch_local.engaged_dock_err(SimpleNamespace())["_status"], 409)
+                self.assertEqual(sh.undock_backend_blocked_err()["_status"], 409)
+                self.assertFalse(mph.can_final_dock({"final_state": "done", "dock_after": True}, False, False))
+                self.assertEqual(Nav2Manager.dock_with_reconnect(SimpleNamespace())["_status"], 409)
+                mh = object.__new__(MissionHelpersMixin)
+                self.assertEqual(mh._maybe_recharge({}, 0.0, True, [], True, True), ("ok", 0.0, False))
+                mr = SimpleNamespace(mgr=SimpleNamespace(latest_status={"ext_pwr": 1}, call_driver=MagicMock()), _set_msg=MagicMock())
+                CleanMissionRunner._undock_if_needed(mr)
+                mr.mgr.call_driver.assert_not_called()
+                self.assertEqual(rm._map_start_precheck_err(SimpleNamespace())["_status"], 409)
+                rm_mgr = object.__new__(MappingManagerMixin); rm_mgr.stop_stack = MagicMock()
+                self.assertEqual(rm_mgr.start_quiet_remap()["_status"], 409)
+                rm_mgr.stop_stack.assert_not_called()
             unsynced = SimpleNamespace(_robot_target_synced=False, robot_backend="esp32_bridge")
             with patch.dict(os.environ, {"NEATO_ROBOT_BACKEND": "esp32_bridge"}, clear=False):
                 self.assertTrue(rr._target_changed(unsynced, "h", 9100, "", "ros2_cmd_vel"))
@@ -110,6 +127,9 @@ class RobotBackendAndEnvDefaultsTests(unittest.TestCase):
             self.assertEqual(rp.get_active_robot(data_dir=tmp)["robot_backend"], "ros2_cmd_vel")
             rp.apply_preset_kinematics("neato_d3_d7", data_dir=tmp)
             self.assertEqual(rp.get_active_robot(data_dir=tmp)["robot_backend"], "esp32_bridge")
+            rp.apply_preset_kinematics("neato_d8_d10", data_dir=tmp)
+            rp.apply_preset_kinematics("custom", data_dir=tmp)
+            self.assertEqual(rp.get_active_robot(data_dir=tmp)["robot_backend"], "ros2_cmd_vel")
             rpath = os.path.join(tmp, "robots.json")
             with open(rpath, "r", encoding="utf-8") as f:
                 raw = json.load(f)
