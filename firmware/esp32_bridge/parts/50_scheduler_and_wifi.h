@@ -44,7 +44,6 @@ inline bool drain_aux_if_safe(esphome::uart::UARTComponent *uart, uint32_t now_m
     }
     if (rear_clear_until_ms == 0 || !ms_before(now_ms, rear_clear_until_ms)) {
       rear_clear_recovery_cmd.clear();
-      analog_refresh_pending = false;
     }
     bool bump_blocks_recovery =
         (last_bump_mask != 0 && (drop_clear_is_fwd || (last_bump_mask & 48) != 0));
@@ -77,6 +76,10 @@ inline bool drain_aux_if_safe(esphome::uart::UARTComponent *uart, uint32_t now_m
 inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   if (!auto_mode || client_fd < 0) return;
   uint32_t now_ms = esphome::millis();
+  if (analog_refresh_pending && analog_refresh_until_ms != 0 && ms_reached(now_ms, analog_refresh_until_ms)) {
+    analog_refresh_pending = false;
+    analog_refresh_until_ms = 0;
+  }
 
   if (uart_dead) {
     if ((int32_t) (now_ms - uart_recover_next_ms) >= 0) {
@@ -337,8 +340,9 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
              ? edge_analog_ms
              : (is_moving ? 150u : ANALOG_IDLE_INTERVAL_MS));
   int min_analog_cycles = (ctrl_mode == MODE_DOCK_BACK || motion_profile == PROFILE_EDGE || is_moving) ? 1 : 2;
-  bool analog_due = cap_analog && ((last_analog_ms == 0) ||
-                    (fast_cycles_since_analog >= min_analog_cycles && (now_ms - last_analog_ms >= analog_period)));
+  bool analog_due = cap_analog &&
+                    ((last_analog_ms == 0 && (!analog_refresh_pending || fast_cycles_since_analog >= 1)) ||
+                     (fast_cycles_since_analog >= min_analog_cycles && (now_ms - last_analog_ms >= analog_period)));
   if (analog_due) {
     last_analog_ms = now_ms;
     fast_cycles_since_analog = 0;

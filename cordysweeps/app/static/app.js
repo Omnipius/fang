@@ -22,7 +22,7 @@ let activePlanReq = null, planBusyKind = '', planElapsedTimer = null, dialogColo
 let poseDraft = null, robotEditId = '', robotsData = { active_robot: '', robots: [], models: [], tuning_schema: [] };
 let calibManualDirty = false, calibModelDirty = false, tuningModelDefaults = {}, poseCommitSeq = 0;
 let tuningModalEpoch = 0, tuningBusy = false, robotModalEpoch = 0, defaultFloorReqSeq = 0;
-let autoCalActive = false, robotsLoadSeq = 0, tuningRobotId = '', tuningBusyEpoch = 0, tuningOpsInFlight = 0, tuningWriteSeq = 0, tuningCommitEpoch = 0, tuningGlobalResetEpoch = 0, lastTuningCommit = null, tuningLoaded = false, robotActionsBusy = false, calibBlockedHintShown = false, deleteOpInFlight = false;
+let autoCalActive = false, robotsLoadSeq = 0, tuningRobotId = '', tuningBusyEpoch = 0, tuningOpsInFlight = 0, tuningWriteSeq = 0, tuningCommitEpoch = 0, tuningGlobalResetEpoch = 0, lastTuningCommit = null, tuningLoaded = false, robotActionsBusy = false, calibBlockedHintShown = false, deleteOpInFlight = false, robotModalPrevModel = '';
 const tuningResetEpoch = {};
 const ROBOT_BACKEND_OPTS = [{ id: 'esp32_bridge', label: 'ESP32 Bridge (TCP:9100)' }, { id: 'ros2_cmd_vel', label: 'ROS 2 /cmd_vel' }];
 let robotsLoaded = false, defaultFloorInFlight = false, calibPreserveStatus = false, robotsLoadErr = '', robotsRetryAfter = 0;
@@ -3876,8 +3876,17 @@ async function saveManualCalib() {
     await finishCalibSaveRes(res, 'Manual calibration saved.', 'Failed to save manual calibration.', myEp, mySeq, false, editSnap);
   });
 }
+function presetBackendFor(existing, model) {
+  if (model === 'neato_d8_d10') return 'ros2_cmd_vel';
+  if (model === 'custom') return defaultRobotBackend(existing?.robot_backend, existing?.model);
+  return existing?.model && existing.model !== 'neato_d8_d10' ? defaultRobotBackend(existing.robot_backend, existing.model) : 'esp32_bridge';
+}
 async function confirmLoadCalibPreset(model) {
-  return showUiDialog('Load Model Defaults', `Load defaults for "${model}"? This will overwrite calibrated kinematics and reset per-robot tuning.`, { mode: 'confirm' });
+  const cur = currentRobotObj();
+  const curBk = defaultRobotBackend(cur?.robot_backend, cur?.model);
+  const nextBk = presetBackendFor(cur, model);
+  const bkNote = cur && curBk !== nextBk ? ` It will also switch the transport backend from ${curBk} to ${nextBk}.` : '';
+  return showUiDialog('Load Model Defaults', `Load defaults for "${model}"? This will overwrite calibrated kinematics and reset per-robot tuning.${bkNote}`, { mode: 'confirm' });
 }
 function canProceedAfterCalibConfirm(myEp) {
   return myEp === calibModalEpoch && calibModalVisible() && !isCalibBlocked(!!st.status?.engaged) && !calibActionBlocked('btn_cal_load_preset', false);
@@ -4118,19 +4127,25 @@ function defaultRobotBackend(raw, model = '') {
   if (low === 'ros2_cmd_vel') return 'ros2_cmd_vel';
   return String(model || '').trim().toLowerCase() === 'neato_d8_d10' ? 'ros2_cmd_vel' : 'esp32_bridge';
 }
+function backendAfterLeavingD8(existing, nextModel) {
+  if (existing && existing.model !== 'neato_d8_d10') return defaultRobotBackend(existing.robot_backend, existing.model);
+  return defaultRobotBackend('', nextModel);
+}
 function onRobotModelSelectChange() {
   const modelEl = document.getElementById('rd_model'), bkEl = document.getElementById('rd_backend');
   if (!modelEl || !bkEl) return;
-  const existing = findRobotById(robotEditId);
-  const nextModel = modelEl.value;
+  const prevModel = robotModalPrevModel, nextModel = modelEl.value;
+  robotModalPrevModel = nextModel;
+  if (nextModel === 'custom') return;
   if (nextModel === 'neato_d8_d10') bkEl.value = 'ros2_cmd_vel';
-  else if (existing?.model === 'neato_d8_d10' || !existing) bkEl.value = 'esp32_bridge';
+  else if (prevModel === 'neato_d8_d10') bkEl.value = backendAfterLeavingD8(findRobotById(robotEditId), nextModel);
 }
 function fillRobotModalFields(active) {
   const titleEl = document.getElementById('robot_dlg_title');
   if (titleEl) titleEl.innerText = active ? `Edit Robot: ${active.name}` : 'Add Robot';
   const modelId = active ? active.model : 'neato_d3_d7';
   const floorId = active ? active.default_floor : activeFloorId;
+  robotModalPrevModel = modelId;
   fillSelectOpts(document.getElementById('rd_model'), robotsData.models || [], modelId);
   const bkVal = defaultRobotBackend(active?.robot_backend, modelId);
   fillSelectOpts(document.getElementById('rd_backend'), ROBOT_BACKEND_OPTS, bkVal);
@@ -4204,10 +4219,14 @@ function applyRobotSaveRes(res, editId, myEp, clearOverlays = true) {
   if (committed) maybeRefreshActiveMeta(res, editId, clearOverlays);
   showToast(editId ? 'Robot updated.' : 'Robot added.');
 }
+function effectiveNextBackend(existing, payload) {
+  if ('robot_backend' in payload) return defaultRobotBackend(payload.robot_backend, payload.model || existing.model);
+  return defaultRobotBackend(existing.robot_backend, payload.model || existing.model);
+}
 function modelPresetResetMsg(existing, payload) {
-  const base = "Changing the model preset will reset this robot's calibrated kinematics and tuning to the new preset defaults.";
-  const swapsBackend = payload.model === 'neato_d8_d10' || existing.model === 'neato_d8_d10';
-  return `${base}${swapsBackend ? ' It will also switch the transport backend and stop the active stack.' : ''} Continue?`;
+  const base = "Changing the model preset will reset this robot's calibrated kinematics and tuning to the new preset defaults and stop any active stack.";
+  const swapsBackend = defaultRobotBackend(existing.robot_backend, existing.model) !== effectiveNextBackend(existing, payload);
+  return `${base}${swapsBackend ? ' It will also switch the transport backend.' : ''} Continue?`;
 }
 async function confirmRobotPresetReset(editId, payload) {
   if (!editId) return true;
@@ -4333,14 +4352,20 @@ function tuningModalOpen() {
 function isTuningFresh(ep) {
   return ep === tuningModalEpoch && tuningModalOpen();
 }
+function isPlainObj(v) {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
 function isValidTuningResp(data) {
-  return Boolean(data && data.success !== false && (data.tuning || data.model_defaults));
+  return Boolean(isPlainObj(data) && data.success !== false && isPlainObj(data.tuning) && isPlainObj(data.model_defaults));
+}
+function applyTuningSchemaIfValid(d) {
+  if (Array.isArray(d?.tuning_schema) && d.tuning_schema.length) robotsData.tuning_schema = d.tuning_schema;
 }
 function applyOpenedTuning(data, active) {
   const d = isValidTuningResp(data) ? data : null;
-  if (d?.tuning_schema) robotsData.tuning_schema = d.tuning_schema;
-  tuningModelDefaults = d?.model_defaults || {};
-  tuningLoaded = Boolean(d && (robotsData.tuning_schema || []).length);
+  applyTuningSchemaIfValid(d);
+  tuningModelDefaults = d ? d.model_defaults : {};
+  tuningLoaded = Boolean(d && Array.isArray(robotsData.tuning_schema) && robotsData.tuning_schema.length);
   renderTuningModal(d?.tuning || active.tuning || {}, tuningModelDefaults);
   setModalStatus('tuning_status', tuningStatusText(tuningLoaded), !tuningLoaded);
   syncTuningButtons(tuningBusy);
@@ -4353,7 +4378,8 @@ function syncTuningButtons(disabled) {
   const flag = !!disabled || !tuningLoaded;
   setBtnDisabled('btn_tuning_save', flag);
   setBtnDisabled('btn_tuning_reset_all', flag);
-  (robotsData.tuning_schema || []).forEach((s) => {
+  const schema = Array.isArray(robotsData.tuning_schema) ? robotsData.tuning_schema : [];
+  schema.forEach((s) => {
     setBtnDisabled(`tn_rst_${s.key}`, flag);
     setBtnDisabled(`tn_${s.key}`, flag);
   });
@@ -4386,6 +4412,30 @@ function applyFreshOpenedTuning(data, active, openWriteSeq) {
   applyOpenedTuning(merged, active);
   if (tuningLoaded) setModalStatus('tuning_status', lastTuningCommit.msg, false);
 }
+async function retryInvalidatedTuningOpen(active, myEp, allowRetry) {
+  if (!allowRetry) { applyOpenedTuning(null, active); return; }
+  await loadRobots();
+  if (myEp !== tuningModalEpoch) return;
+  const cur = currentRobotObj();
+  if (cur?.id === active.id) await fetchAndApplyTuning(cur, myEp, false);
+}
+async function fetchAndApplyTuning(active, myEp, allowRetry = true) {
+  const openWriteSeq = tuningWriteSeq, openCommitEpoch = tuningCommitEpoch;
+  const data = await apiRequest(`api/robots/${encodeURIComponent(active.id)}/tuning`, null, 'GET').catch(() => null);
+  if (myEp !== tuningModalEpoch) return;
+  if (isTuningCommitInvalidated(active.id, openCommitEpoch)) {
+    await retryInvalidatedTuningOpen(active, myEp, allowRetry);
+    return;
+  }
+  applyFreshOpenedTuning(data, active, openWriteSeq);
+}
+async function resyncInvalidatedTuning(rid) {
+  clearPlanOverlaysForRobot(rid);
+  await loadRobots();
+  if (!tuningModalOpen() || tuningRobotId !== rid) return;
+  const active = currentRobotObj();
+  if (active?.id === rid) await fetchAndApplyTuning(active, tuningModalEpoch, false);
+}
 async function openTuningModal() {
   closeMenus();
   const myEp = ++tuningModalEpoch;
@@ -4402,9 +4452,7 @@ async function openTuningModal() {
   const active = currentRobotObj();
   if (!active) { closeTuningModal(); showToast('Unable to load robot profiles.'); return; }
   tuningRobotId = active.id;
-  const openWriteSeq = tuningWriteSeq;
-  const data = await apiRequest(`api/robots/${encodeURIComponent(active.id)}/tuning`, null, 'GET').catch(() => null);
-  if (myEp === tuningModalEpoch) applyFreshOpenedTuning(data, active, openWriteSeq);
+  await fetchAndApplyTuning(active, myEp, true);
 }
 function closeTuningModal() {
   tuningModalEpoch++;
@@ -4480,7 +4528,7 @@ function reportTuningFail(res, fresh, failMsg) {
 async function finishTuningFullRes(res, myEp, okMsg, failMsg, rid, startCommitEpoch = tuningCommitEpoch) {
   const fresh = isTuningFresh(myEp);
   if (!res || res.success === false) { reportTuningFail(res, fresh, failMsg); return; }
-  if (isTuningCommitInvalidated(rid, startCommitEpoch)) { await loadRobots(); return; }
+  if (isTuningCommitInvalidated(rid, startCommitEpoch)) { await resyncInvalidatedTuning(rid); return; }
   recordTuningCommit(rid, res.tuning, okMsg);
   clearPlanOverlaysForRobot(rid);
   if (fresh) {
@@ -4512,7 +4560,7 @@ function applySingleTuningReset(key, tuning) {
 async function finishSingleTuningRes(res, myEp, key, rid, startCommitEpoch = tuningCommitEpoch) {
   const fresh = isTuningFresh(myEp);
   if (!res || res.success === false) { reportTuningFail(res, fresh, 'Failed to reset value.'); return; }
-  if (isTuningCommitInvalidated(rid, startCommitEpoch)) { await loadRobots(); return; }
+  if (isTuningCommitInvalidated(rid, startCommitEpoch)) { await resyncInvalidatedTuning(rid); return; }
   const spec = (robotsData.tuning_schema || []).find((s) => s.key === key);
   const okMsg = `Restored default for ${spec?.label || key}.`;
   recordTuningCommit(rid, res.tuning, okMsg);

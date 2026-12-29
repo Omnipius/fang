@@ -440,19 +440,21 @@ def safe_robot_port(raw, default: int = 9100) -> int:
 
 
 _ROBOT_VAL_NORMALIZERS = {
-    "port": lambda v: safe_robot_port(v, -1),
-    "robot_backend": lambda v: __import__("robot_tuning_env").normalize_robot_backend(v),
-    "model": lambda v: str(v or "").strip().lower(),
+    "port": lambda v, _m: safe_robot_port(v, -1),
+    "robot_backend": lambda v, m: __import__("robot_tuning_env").normalize_robot_backend(v, m),
+    "model": lambda v, _m: str(v or "").strip().lower(),
 }
 
 
-def _norm_robot_val(key: str, val):
+def _norm_robot_val(key: str, val, model: str = ""):
     fn = _ROBOT_VAL_NORMALIZERS.get(key)
-    return fn(val) if fn is not None else str(val or "").strip()
+    return fn(val, model) if fn is not None else str(val or "").strip()
 
 
 def _field_changed(existing: dict, body: dict, k: str) -> bool:
-    return k in body and _norm_robot_val(k, body[k]) != _norm_robot_val(k, existing.get(k))
+    if k not in body: return False
+    em = existing.get("model", "")
+    return _norm_robot_val(k, body[k], body.get("model") or em) != _norm_robot_val(k, existing.get(k), em)
 
 
 def _publish_discovery_quiet(bridge) -> None:

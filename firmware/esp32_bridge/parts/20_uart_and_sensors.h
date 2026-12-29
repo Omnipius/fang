@@ -334,6 +334,10 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
     rear_clear_until_ms = 0;
     rear_clear_recovery_cmd.clear();
   }
+  if (analog_refresh_pending && analog_refresh_until_ms != 0 && ms_reached(now_ms, analog_refresh_until_ms)) {
+    analog_refresh_pending = false;
+    analog_refresh_until_ms = 0;
+  }
 
   if (raw_drop) {
     if (wheel_drop_start_ms == 0) {
@@ -380,6 +384,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
           rear_clear_cooldown_ms = now_ms;
           last_analog_ms = 0;
           analog_refresh_pending = cap_analog;
+          analog_refresh_until_ms = cap_analog ? nonzero_deadline(now_ms, 1800u) : 0;
           wheel_drop_streak = 0;
           wheel_drops = false;
           ctrl_mode = MODE_IDLE;
@@ -410,6 +415,8 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
         v_cmd = 0.0f;
         w_cmd = 0.0f;
         clear_aux();
+        rear_clear_until_ms = 0;
+        rear_clear_recovery_cmd.clear();
         uint32_t lds_age_lim = lds_fresh_window_ms();
         bool lds_fresh_rot = (last_lds_ms > 0 && (now_ms - last_lds_ms) < lds_age_lim);
         bool rot_clear = (bmask == 0) && lds_fresh_rot && lds_rotate_unwind_clear(0.04f);
@@ -436,6 +443,8 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
         v_cmd = 0.0f;
         w_cmd = 0.0f;
         clear_aux();
+        rear_clear_until_ms = 0;
+        rear_clear_recovery_cmd.clear();
         uint32_t lds_age_lim = lds_fresh_window_ms();
         bool lds_fresh = (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_age_lim));
         if ((bmask & 48) == 0 && lds_fresh && lds_rear_retract_clear(0.10f)) {
@@ -605,6 +614,10 @@ inline void handle_dock_power_check(esphome::uart::UARTComponent *uart) {
           dock_seat_stage = 0;
           dock_rock_start_ms = 0;
           clear_aux();
+          rear_clear_until_ms = 0;
+          rear_clear_recovery_cmd.clear();
+          analog_refresh_pending = false;
+          analog_refresh_until_ms = 0;
           disable_clean_motors_queue();
           motors_active = false;
           emit_telemetry();
@@ -626,6 +639,10 @@ inline void maybe_stop_clean_motors_on_pwr() {
   if (ctrl_mode == MODE_DOCK_BACK) return;
   if (!(ext_pwr == 1 || vext_v >= 10.0f)) return;
   clear_aux_wheel_cmds();
+  rear_clear_until_ms = 0;
+  rear_clear_recovery_cmd.clear();
+  analog_refresh_pending = false;
+  analog_refresh_until_ms = 0;
   bool any_vac = (desired_vac_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_VAC) != 0);
   bool any_brush = (desired_brush_rpm > 0) || ((raw_clean_motor_mask & RAW_CLEAN_BRUSH) != 0);
   bool any_side = (desired_side_brush_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_SIDE) != 0);
@@ -652,6 +669,8 @@ inline bool handle_cliff_sensor(esphome::uart::UARTComponent *uart, char side_ch
   }
   rear_clear_until_ms = 0;
   rear_clear_recovery_cmd.clear();
+  analog_refresh_pending = false;
+  analog_refresh_until_ms = 0;
   last_reverse_ms = 0;
   disable_clean_motors_queue();
   if (cliff_cooldown_ms == 0 || (now_ms - cliff_cooldown_ms) > 1500) {
@@ -850,7 +869,7 @@ inline bool parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::
     p = nl + 1;
   }
   bool both_drops_seen = seen_left_drop && seen_right_drop;
-  if (both_drops_seen) analog_refresh_pending = false;
+  if (both_drops_seen) { analog_refresh_pending = false; analog_refresh_until_ms = 0; }
   maybe_stop_clean_motors_on_pwr();
   handle_dock_power_check(uart);
   return both_drops_seen;
@@ -1418,6 +1437,7 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
     if (wait_state == WAIT_ANALOG) {
       cap_analog = false;
       analog_refresh_pending = false;
+      analog_refresh_until_ms = 0;
       cap_wall_sensor = false;
       wait_state = WAIT_NONE;
       uart_bad_resp_streak = 0;
@@ -1459,6 +1479,7 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
       last_lds_attempt_ms = 0;
       last_analog_ms = 0;
       analog_refresh_pending = false;
+      analog_refresh_until_ms = 0;
       last_chg_ms = 0;
       auto_digital_polled = false;
       auto_power_polled = false;
@@ -1514,6 +1535,8 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
       payload.find("BatteryVoltage") != std::string::npos ||
       payload.find("DropSensorLeft") != std::string::npos ||
       payload.find("LeftDropInMM") != std::string::npos ||
+      payload.find("DropSensorRight") != std::string::npos ||
+      payload.find("RightDropInMM") != std::string::npos ||
       payload.find("WallSensor") != std::string::npos) {
     uart_bad_resp_streak = 0;
     bool both_drops_seen = parse_analog_sensors(uart, payload);

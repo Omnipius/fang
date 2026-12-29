@@ -292,6 +292,9 @@ def _dock_slot_taken_outcome(mgr):
 def reserve_dock_slot(mgr, mission) -> tuple:
     """Atomically validate dock conflicts and reserve mgr.docking_active under BRIDGE_OP_LOCK."""
     from web.routes_control import begin_dock_pending
+    from web.standby_helpers import dock_backend_blocked_err
+    if (bk_err := dock_backend_blocked_err()) is not None:
+        return False, None, bk_err
     with BRIDGE_OP_LOCK:
         if (busy := _dock_map_or_cal_busy(mgr, mission)) is not None:
             return False, None, {"success": False, "message": busy, "_status": 409}

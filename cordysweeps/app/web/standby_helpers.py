@@ -160,6 +160,12 @@ def do_uart_recover(mgr) -> dict:
     return mgr.call_driver("POST", "/internal/uart_recover", {}, 35.0)
 
 
+def dock_backend_blocked_err():
+    if _is_ros2_cmd_vel_backend():
+        return {"success": False, "message": "Dock is not supported on ros2_cmd_vel backend", "_status": 409}
+    return None
+
+
 def _default_tcp_standby(sw: str) -> bool:
     from web.config import SUPERVISOR_TOKEN
     return bool(SUPERVISOR_TOKEN) and sw == ""

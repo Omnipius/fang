@@ -3065,7 +3065,7 @@ test('Set Pose drag & aim, rect/round/d_shape hull, multi-robot, tuning, manual/
     if (url === 'api/zones') return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
     if (url === 'api/robots' && !opts?.body) return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'Slugo', model: 'neato_d3_d7', host: '10.5.20.125', port: 9100, default_floor: 'main', tuning: { lane_spacing_m: 0.19, suction_preset: 'normal', side_brush_enabled: false } }], models: [{ id: 'neato_d3_d7', label: 'Neato D3-D7', chassis_shape: 'd_shape' }, { id: 'generic_rect', label: 'Rect', chassis_shape: 'rect' }], tuning_schema: [{ key: 'lane_spacing_m', label: 'Lane Spacing', group: 'planning', type: 'float', unit: 'm', min: 0.12, max: 0.35, step: 0.005, default: 0.19 }, { key: 'suction_preset', label: 'Suction', group: 'driving', type: 'select', unit: '', options: ['eco', 'normal', 'turbo'], default: 'normal' }, { key: 'side_brush_enabled', label: 'Side Brush', group: 'sensors', type: 'bool', unit: '', default: false }] }) };
     if (url === 'api/robots' || url.startsWith('api/robots/default/activate') || url === 'api/robots/r2/activate') return { ok: true, status: 200, json: async () => ({ success: true, active_robot: 'r2', robot: { id: 'r2', name: 'Upstairs' }, robots: [{ id: 'default', name: 'Slugo', model: 'neato_d3_d7', host: '10.5.20.125', port: 9100, default_floor: 'main', tuning: {} }, { id: 'r2', name: 'Upstairs', model: 'generic_rect', host: '10.5.20.126', port: 9100, default_floor: 'main', tuning: {} }], models: [{ id: 'neato_d3_d7', label: 'Neato D3-D7' }], tuning_schema: [] }) };
-    if (url === 'api/robots/default/tuning' && (!opts?.method || opts.method === 'GET')) return { ok: true, status: 200, json: async () => ({ success: true, tuning: { lane_spacing_m: 0.21, suction_preset: 'normal', side_brush_enabled: false }, tuning_schema: [{ key: 'lane_spacing_m', label: 'Lane Spacing', group: 'planning', type: 'float', unit: 'm', min: 0.12, max: 0.35, step: 0.005, default: 0.19 }, { key: 'suction_preset', label: 'Suction', group: 'driving', type: 'select', unit: '', options: ['eco', 'normal', 'turbo'], default: 'normal' }, { key: 'side_brush_enabled', label: 'Side Brush', group: 'sensors', type: 'bool', unit: '', default: false }] }) };
+    if (url === 'api/robots/default/tuning' && (!opts?.method || opts.method === 'GET')) return { ok: true, status: 200, json: async () => ({ success: true, tuning: { lane_spacing_m: 0.21, suction_preset: 'normal', side_brush_enabled: false }, model_defaults: { lane_spacing_m: 0.19, suction_preset: 'normal', side_brush_enabled: false }, tuning_schema: [{ key: 'lane_spacing_m', label: 'Lane Spacing', group: 'planning', type: 'float', unit: 'm', min: 0.12, max: 0.35, step: 0.005, default: 0.19 }, { key: 'suction_preset', label: 'Suction', group: 'driving', type: 'select', unit: '', options: ['eco', 'normal', 'turbo'], default: 'normal' }, { key: 'side_brush_enabled', label: 'Side Brush', group: 'sensors', type: 'bool', unit: '', default: false }] }) };
     if (url === 'api/robots/default/tuning' || url === 'api/robots/default/tuning/reset') return { ok: true, status: 200, json: async () => ({ success: true, tuning: { lane_spacing_m: 0.19, suction_preset: 'normal', side_brush_enabled: false } }) };
     if (url === 'api/robots/default' && opts?.method === 'PATCH') return { ok: true, status: 200, json: async () => ({ success: true, active_robot: 'default', robots: [{ id: 'default', name: 'Slugo', model: 'neato_d3_d7', host: '10.5.20.125', port: 9100, default_floor: 'main', tuning: {} }], models: [{ id: 'neato_d3_d7', label: 'Neato D3-D7' }], tuning_schema: [] }) };
     return { ok: true, status: 200, json: async () => ({ success: true, saved: { chassis_shape: 'rect', wheel_base_m: 0.255 }, status: { active: false, saved: { chassis_shape: 'rect', wheel_base_m: 0.255 }, draft: {} } }) };
@@ -4563,7 +4563,7 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   const tnCtx = loadAppSandbox((url, opt) => {
     if (url.endsWith('/tuning') && opt?.method === 'PATCH') return new Promise((r) => { resolveTuneSave = r; });
     if (url.endsWith('/tuning/reset')) { tuneResetCalls++; return Promise.resolve({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.2 } }) }); }
-    if (url.endsWith('/tuning')) return Promise.resolve({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.18 } }) });
+    if (url.endsWith('/tuning')) return Promise.resolve({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.18 }, model_defaults: { max_linear_vel: 0.2 } }) });
     if (url === 'api/robots') return Promise.resolve({ ok: true, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'Bot', model: 'neato_d3_d7', tuning: { max_linear_vel: 0.18 } }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }) });
     return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
   });
@@ -4590,7 +4590,7 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   });
   const op1 = trCtx.sandbox.openTuningModal();
   await new Promise((r) => setImmediate(r));
-  resolveStaleGet({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.18 } }) });
+  resolveStaleGet({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.18 }, model_defaults: { max_linear_vel: 0.2 } }) });
   await op1;
   trCtx.getEl('tn_max_linear_vel').value = '0.25';
   const saveRaceP = trCtx.sandbox.saveTuningModal();
@@ -4602,7 +4602,7 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   failRobots = true;
   resolveSaveRace({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.25 } }) });
   await saveRaceP;
-  lateGet({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.18 } }) });
+  lateGet({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.18 }, model_defaults: { max_linear_vel: 0.2 } }) });
   await reopenP;
   assert.equal(vm.runInContext('lastTuningCommit.tuning.max_linear_vel', trCtx.sandbox), 0.25);
   assert.equal(trCtx.getEl('tuning_status').innerText, 'Tuning saved.');
@@ -4661,17 +4661,26 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.equal(tcCtx.getEl('tuning_status').innerText, 'Fresh open');
   tcCtx.sandbox.clearTuningCommitForRobot('bot_a');
   assert.equal(vm.runInContext('lastTuningCommit', tcCtx.sandbox), null);
-  // HTTP 200 { success: false } and empty {} keep tuningLoaded false and do not wipe model defaults
+  // HTTP 200 { success: false }, empty {}, partial payloads, and invalid schema keep tuningLoaded false and reset model defaults
   tcCtx.sandbox.applyOpenedTuning({ success: false, message: 'Missing' }, { id: 'bot_a', tuning: {} });
   assert.equal(vm.runInContext('tuningLoaded', tcCtx.sandbox), false);
+  assert.equal(Object.keys(vm.runInContext('tuningModelDefaults', tcCtx.sandbox)).length, 0);
   tcCtx.sandbox.applyFreshOpenedTuning({}, { id: 'bot_a', tuning: {} }, 0);
   assert.equal(vm.runInContext('tuningLoaded', tcCtx.sandbox), false);
-  // In-flight pre-reset tuning PATCH is invalidated by clearTuningCommitForRobot
-  let resolveLateSave;
+  tcCtx.sandbox.applyOpenedTuning({ success: true, tuning: { max_linear_vel: 0.2 } }, { id: 'bot_a', tuning: {} });
+  assert.equal(vm.runInContext('tuningLoaded', tcCtx.sandbox), false);
+  tcCtx.sandbox.applyOpenedTuning({ success: true, model_defaults: { max_linear_vel: 0.2 } }, { id: 'bot_a', tuning: {} });
+  assert.equal(vm.runInContext('tuningLoaded', tcCtx.sandbox), false);
+  tcCtx.sandbox.applyOpenedTuning({ success: true, tuning: { max_linear_vel: 0.2 }, model_defaults: { max_linear_vel: 0.2 }, tuning_schema: 'bad' }, { id: 'bot_a', tuning: {} });
+  assert.equal(Array.isArray(vm.runInContext('robotsData.tuning_schema', tcCtx.sandbox)), true);
+  tcCtx.sandbox.applyOpenedTuning({ success: true, tuning: { max_linear_vel: 0.2 }, model_defaults: { max_linear_vel: 0.2 }, tuning_schema: [] }, { id: 'bot_a', tuning: {} });
+  assert.ok(vm.runInContext('robotsData.tuning_schema.length', tcCtx.sandbox) > 0);
+  // In-flight pre-reset tuning PATCH resyncs server truth & clears overlays when invalidated
+  let resolveLateSave, lateGets = 0;
   const ivCtx = loadAppSandbox((url, opt) => {
     if (url.endsWith('/tuning') && opt?.method === 'PATCH') return new Promise((r) => { resolveLateSave = r; });
-    if (url.endsWith('/tuning')) return Promise.resolve({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.2 }, model_defaults: { max_linear_vel: 0.2 } }) });
-    if (url === 'api/robots') return Promise.resolve({ ok: true, json: async () => ({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d3_d7', robot_backend: 'esp32_bridge', tuning: { max_linear_vel: 0.2 } }], models: [{ id: 'neato_d3_d7', label: 'D3' }, { id: 'neato_d8_d10', label: 'D8' }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }) });
+    if (url.endsWith('/tuning')) { lateGets++; return Promise.resolve({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: lateGets >= 3 ? 0.27 : 0.2 }, model_defaults: { max_linear_vel: 0.2 } }) }); }
+    if (url === 'api/robots') return Promise.resolve({ ok: true, json: async () => ({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d3_d7', robot_backend: 'esp32_bridge', tuning: { max_linear_vel: 0.2 } }], models: [{ id: 'neato_d3_d7', label: 'D3' }, { id: 'neato_d8_d10', label: 'D8' }, { id: 'custom', label: 'Custom' }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', group: 'driving', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }) });
     return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
   });
   await ivCtx.sandbox.openTuningModal();
@@ -4680,18 +4689,55 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   ivCtx.sandbox.closeTuningModal();
   ivCtx.sandbox.clearTuningCommitForRobot('bot_a');
   await ivCtx.sandbox.openTuningModal();
-  ivCtx.getEl('tuning_status').innerText = 'Preset loaded';
   resolveLateSave({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.33 } }) });
   await lateP;
-  assert.equal(ivCtx.getEl('tuning_status').innerText, 'Preset loaded');
+  const ivRendered = [];
+  const walkIv = (el) => { if (!el) return; if (el.id === 'tn_max_linear_vel') ivRendered.push(el.value); (el.children || []).forEach(walkIv); };
+  walkIv(ivCtx.getEl('tuning_body'));
+  assert.equal(ivRendered.at(-1), '0.27');
   assert.equal(vm.runInContext('lastTuningCommit', ivCtx.sandbox), null);
-  // Robot modal backend selector, warning copy, and clearTuningCommitForRobot on uncommitted active mismatch
+  // Open GET invalidated mid-flight retries once
+  let midOpenRes, midGets = 0;
+  const mgCtx = loadAppSandbox((url) => {
+    if (url.endsWith('/tuning')) {
+      midGets++;
+      if (midGets === 1) return new Promise((r) => { midOpenRes = r; });
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.24 }, model_defaults: { max_linear_vel: 0.2 } }) });
+    }
+    if (url === 'api/robots') return Promise.resolve({ ok: true, json: async () => ({ active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d3_d7', robot_backend: 'esp32_bridge', tuning: { max_linear_vel: 0.2 } }], tuning_schema: [{ key: 'max_linear_vel', label: 'Max Drive Speed', group: 'driving', type: 'float', min: 0.05, max: 0.5, default: 0.2 }] }) });
+    return Promise.resolve({ ok: true, json: async () => ({ success: true }) });
+  });
+  const mgP = mgCtx.sandbox.openTuningModal();
+  await new Promise((r) => setImmediate(r));
+  mgCtx.sandbox.clearTuningCommitForRobot('bot_a');
+  midOpenRes({ ok: true, json: async () => ({ success: true, tuning: { max_linear_vel: 0.18 }, model_defaults: { max_linear_vel: 0.2 } }) });
+  await mgP;
+  assert.equal(midGets, 2);
+  const mgRendered = [];
+  const walkEl = (el) => { if (!el) return; if (el.id === 'tn_max_linear_vel') mgRendered.push(el.value); (el.children || []).forEach(walkEl); };
+  walkEl(mgCtx.getEl('tuning_body'));
+  assert.equal(mgRendered.at(-1), '0.24');
+  // Robot modal backend selector: revert D8->D3 restores esp32_bridge, D8->custom keeps ros2_cmd_vel, add mode preserves manual choice
   ivCtx.sandbox.openRobotModal(true);
   assert.equal(ivCtx.getEl('rd_backend').value, 'esp32_bridge');
   ivCtx.getEl('rd_model').value = 'neato_d8_d10';
   ivCtx.sandbox.onRobotModelSelectChange();
   assert.equal(ivCtx.getEl('rd_backend').value, 'ros2_cmd_vel');
-  assert.match(ivCtx.sandbox.modelPresetResetMsg({ model: 'neato_d3_d7' }, { model: 'neato_d8_d10' }), /transport backend/);
+  ivCtx.getEl('rd_model').value = 'neato_d3_d7';
+  ivCtx.sandbox.onRobotModelSelectChange();
+  assert.equal(ivCtx.getEl('rd_backend').value, 'esp32_bridge');
+  ivCtx.getEl('rd_model').value = 'neato_d8_d10';
+  ivCtx.sandbox.onRobotModelSelectChange();
+  ivCtx.getEl('rd_model').value = 'custom';
+  ivCtx.sandbox.onRobotModelSelectChange();
+  assert.equal(ivCtx.getEl('rd_backend').value, 'ros2_cmd_vel');
+  ivCtx.sandbox.openRobotModal(false);
+  ivCtx.getEl('rd_backend').value = 'ros2_cmd_vel';
+  ivCtx.getEl('rd_model').value = 'generic_round';
+  ivCtx.sandbox.onRobotModelSelectChange();
+  assert.equal(ivCtx.getEl('rd_backend').value, 'ros2_cmd_vel');
+  assert.match(ivCtx.sandbox.modelPresetResetMsg({ model: 'neato_d3_d7', robot_backend: 'esp32_bridge' }, { model: 'neato_d8_d10', robot_backend: 'ros2_cmd_vel' }), /transport backend/);
+  assert.doesNotMatch(ivCtx.sandbox.modelPresetResetMsg({ model: 'neato_d3_d7', robot_backend: 'ros2_cmd_vel' }, { model: 'neato_d8_d10', robot_backend: 'ros2_cmd_vel' }), /transport backend/);
   vm.runInContext('recordTuningCommit("bot_a", { max_linear_vel: 0.28 }, "Saved")', ivCtx.sandbox);
   ivCtx.sandbox.applyRobotSaveRes({ success: true, active_robot: 'other_bot', robots: [] }, 'bot_a', 0, true);
   assert.equal(vm.runInContext('lastTuningCommit', ivCtx.sandbox), null);

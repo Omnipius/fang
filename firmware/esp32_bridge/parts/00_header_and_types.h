@@ -190,6 +190,7 @@ inline uint32_t passive_last_dig_ms = 0;
 inline bool auto_digital_polled = false;
 inline bool auto_power_polled = false;
 inline bool analog_refresh_pending = false;
+inline uint32_t analog_refresh_until_ms = 0;
 inline bool wait_interrupted_by_stop = false;
 inline bool in_uart_rx_body = false;
 inline uint32_t retract_hold_until_ms = 0;

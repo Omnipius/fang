@@ -79,6 +79,16 @@ class RobotBackendAndEnvDefaultsTests(unittest.TestCase):
             self.assertEqual(r_d3["robot_backend"], "esp32_bridge")
             self.assertEqual(rph.build_robot_env(r_d8)["NEATO_ROBOT_BACKEND"], "ros2_cmd_vel")
             self.assertEqual(rph.robot_target_changes(r_d3, {"robot_backend": "ros2_cmd_vel"}), (True, False))
+            self.assertEqual(rph.robot_target_changes(r_d8, {"robot_backend": ""}), (False, False))
+            self.assertEqual(rph.robot_target_changes({"model": "neato_d8_d10"}, {"robot_backend": "esp32_bridge"}), (True, False))
+            with patch("web.standby_helpers._is_ros2_cmd_vel_backend", return_value=True):
+                from web import bridge_op_guards as bog
+                from web import routes_control_helpers as rch_local
+                self.assertEqual(bog.reserve_dock_slot(SimpleNamespace(), None)[2]["_status"], 409)
+                self.assertEqual(rch_local.engaged_dock_err(SimpleNamespace())["_status"], 409)
+            unsynced = SimpleNamespace(_robot_target_synced=False, robot_backend="esp32_bridge")
+            with patch.dict(os.environ, {"NEATO_ROBOT_BACKEND": "esp32_bridge"}, clear=False):
+                self.assertTrue(rr._target_changed(unsynced, "h", 9100, "", "ros2_cmd_vel"))
             with self.assertRaises(ValueError):
                 rte.validate_robot_backend("invalid_backend")
             with self.assertRaises(ValueError):

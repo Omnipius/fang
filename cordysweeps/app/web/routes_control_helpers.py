@@ -87,10 +87,10 @@ def estop_call_path(mgr, path: str) -> None:
 
 
 def engaged_dock_err(mgr):
-    if mgr.is_running() and mgr.get_live_state(force=True)["status"].get("engaged"):
-        return None
-    eng = mgr.engage()
-    return None if eng.get("success") else eng
+    from web.standby_helpers import dock_backend_blocked_err
+    if (bk_err := dock_backend_blocked_err()) is not None: return bk_err
+    if mgr.is_running() and mgr.get_live_state(force=True)["status"].get("engaged"): return None
+    eng = mgr.engage(); return None if eng.get("success") else eng
 
 
 def mqtt_stop(mgr, mission) -> None:

@@ -88,16 +88,14 @@ def _reset_standby_cache(mgr) -> None:
     mgr.standby_fuel_live = False
 
 
-def _target_changed(mgr, host, port, sw, backend) -> bool:
-    if not getattr(mgr, "_robot_target_synced", False): return False
-    return (getattr(mgr, "robot_host", None), getattr(mgr, "robot_port", None), getattr(mgr, "bridge_switch_entity", None), getattr(mgr, "robot_backend", None)) != (host, port, sw, backend)
-
-
+def _prev_mgr_target(mgr) -> tuple:
+    if getattr(mgr, "_robot_target_synced", False): return (getattr(mgr, "robot_host", None), getattr(mgr, "robot_port", None), getattr(mgr, "bridge_switch_entity", None), getattr(mgr, "robot_backend", None))
+    from robot_tuning_env import normalize_robot_backend; from web.config import BRIDGE_SWITCH, ROBOT_HOST, ROBOT_PORT
+    return (ROBOT_HOST, ROBOT_PORT, BRIDGE_SWITCH, normalize_robot_backend(None))
+def _target_changed(mgr, host, port, sw, backend) -> bool: return _prev_mgr_target(mgr) != (host, port, sw, backend)
 def _resolved_robot_target(mgr, robot: dict) -> tuple:
     from robot_tuning_env import normalize_robot_backend
     return (robot.get("host", getattr(mgr, "robot_host", "")), safe_robot_port(robot.get("port"), safe_robot_port(getattr(mgr, "robot_port", 9100))), str(robot.get("bridge_switch_entity") or "").strip(), normalize_robot_backend(robot.get("robot_backend"), robot.get("model", "")))
-
-
 def _sync_active_mgr_fields(mgr, calibrator, robot: dict, clear_draft: bool = False) -> None:
     _sync_calibrator_target(calibrator, robot, clear_draft=clear_draft)
     if mgr is None or not isinstance(robot, dict): return

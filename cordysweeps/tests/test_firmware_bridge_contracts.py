@@ -123,7 +123,7 @@ HEADER_CONTRACTS = {
         'int valid_cnt = 0;',
         'if ((lds_rot_rpm >= 0.0f && lds_rot_rpm < 1.0f) || valid_cnt == 0)',
         'lds_tap_active = false;\n      last_lds_ms = 0;',
-        'clear_aux();\n          disable_clean_motors_queue();',
+        'clear_aux();\n          rear_clear_until_ms = 0;\n          rear_clear_recovery_cmd.clear();\n          analog_refresh_pending = false;\n          analog_refresh_until_ms = 0;\n          disable_clean_motors_queue();',
         'inline bool handle_cliff_sensor(',
         'disable_clean_motors_queue();',
         'inline void maybe_stop_clean_motors_on_pwr()',
@@ -253,7 +253,7 @@ HEADER_CONTRACTS = {
 }
 
 COUNT_CONTRACTS = (
-    ('10_lds_tap_and_transport.h', 'rear_clear_until_ms = 0;', 4, True),
+    ('10_lds_tap_and_transport.h', 'rear_clear_until_ms = 0;', 5, True),
     ('40_tcp_protocol.h', 'rear_clear_until_ms = 0;', 7, False),
     ('40_tcp_protocol.h', 'clear_aux_wheel_cmds();', 8, False),
     ('20_uart_and_sensors.h', 'dock_seat_stage = 0;', 4, False),
