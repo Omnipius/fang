@@ -2474,7 +2474,7 @@ async function submitToggleZoneRename(kind, id, name, myEp = pollEpoch) {
   if (!cur) { setFoot('Zone no longer exists.'); return; }
   const url = kind === 'brush_off' ? 'api/zones/brush_off' : 'api/zones/keepout';
   const r = await callApi(url, { id: cur.id, name, update_only: true });
-  if (r && r.success !== false) await refreshZonesIfSameFloor(myEp);
+  if (r && r.success !== false) { warnKeepoutSync(r); await refreshZonesIfSameFloor(myEp); }
 }
 async function renameToggleZone(kind, item, fallbackName) {
   const myEp = pollEpoch;
@@ -2604,7 +2604,7 @@ function formatHeaderStatus(s, err) {
   return s.engaged ? ['Ready', 'ok'] : ['Standby', ''];
 }
 function batteryStatusSuffix(s, hideDocked = false) {
-  if (s.charging_active || (!s.engaged && st.last_known_charging === 1 && isRobotDocked(s))) return ' (Charging)';
+  if (s.charging_active || (!s.engaged && st.last_known_charging === 1 && st.last_known_ext_pwr !== 0)) return ' (Charging)';
   return (!hideDocked && isRobotDocked(s)) ? ' (Docked)' : '';
 }
 function formatCachedFuelBadge(s, suffix) {

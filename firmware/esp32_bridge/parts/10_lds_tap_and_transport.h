@@ -895,9 +895,13 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   lds_room_axis_world_rad = 0.0f;
 }
 
+inline bool cliff_hold_active(uint32_t now_ms) {
+  return cliff_retract_hold_until_ms != 0 && ms_before(now_ms, cliff_retract_hold_until_ms);
+}
+
 inline void stop_wheels_only(esphome::uart::UARTComponent *uart) {
   retract_hold_until_ms = 0;
-  cliff_retract_hold_until_ms = 0;
+  if (!cliff_hold_active(esphome::millis())) cliff_retract_hold_until_ms = 0;
   if (uart && wheels_moving) {
     if (!in_uart_rx_body && wait_state != WAIT_NONE && wait_state != WAIT_SETMOTOR) {
       wait_interrupted_by_stop = true;

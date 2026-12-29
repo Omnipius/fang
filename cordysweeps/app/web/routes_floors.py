@@ -81,10 +81,10 @@ def _maybe_recompute_floor_rooms(zm, fp: dict, meta: dict, synced: bool) -> None
 
 def _apply_compiled_keepout_status(mgr, compiled: dict) -> None:
     if isinstance(compiled, dict) and compiled.get("skipped_corrupt"):
-        mgr.keepout_sync_ok, mgr.keepout_sync_msg = False, "Keepout sync skipped (corrupt zones.json)"
+        mgr.keepout_sync_ok, mgr.keepout_sync_msg, mgr._keepout_sync_local_err = False, "Keepout sync skipped (corrupt zones.json)", True
         return
     cnt = compiled.get("enabled_keepouts", 0) if isinstance(compiled, dict) else 0
-    mgr.keepout_sync_ok, mgr.keepout_sync_msg = True, f"Standby ({cnt} active)"
+    mgr.keepout_sync_ok, mgr.keepout_sync_msg, mgr._keepout_sync_local_err = True, f"Standby ({cnt} active)", False
 
 
 def _commit_reloaded_floor(mgr, new_zm, fp: dict, meta: dict, mission=None) -> None:
@@ -293,6 +293,7 @@ def _restore_mgr_floor(mgr, snap: tuple, mission=None) -> None:
     (mgr.meta, prev_zm, mgr.last_amcl, mgr.has_known_pose,
      mgr.last_preview, mgr._last_pose_save_ts, mgr._last_saved_pose,
      prev_zv, mgr.error_state, mgr.keepout_sync_ok, mgr.keepout_sync_msg, amcl, msnap) = snap
+    mgr._keepout_sync_local_err = (not mgr.keepout_sync_ok)
     set_zones_mgr_and_bump(mgr, prev_zm, floor_val=prev_zv)
     if amcl is not None and isinstance(getattr(mgr, "latest_status", None), dict):
         mgr.latest_status["amcl"] = amcl

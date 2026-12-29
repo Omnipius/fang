@@ -166,14 +166,21 @@ def _refresh_ha_standby_cache(mgr) -> None:
     refresh_standby_cache(mgr)
 
 
+def _record_live_ext_pwr(mgr, ep) -> None:
+    if ep not in (0, 1):
+        return
+    mgr.last_known_ext_pwr = int(ep)
+    if int(ep) == 0:
+        mgr._dock_snap_ext_pwr = 0
+
+
 def resolve_standby_telemetry(mgr, status: dict) -> tuple:
     from web.standby_helpers import sync_docked_pose_on_ext_pwr, update_last_known_fuel
     st = status or {}
     if st.get("engaged") or st.get("passive_mapping"):
         mgr.standby_fuel_live = False
         ep = st.get("ext_pwr")
-        if ep in (0, 1):
-            mgr.last_known_ext_pwr = int(ep)
+        _record_live_ext_pwr(mgr, ep)
         return bool(st.get("fuel_valid")), update_last_known_fuel(mgr, st), ep
     update_last_known_fuel(mgr, st)
     _refresh_ha_standby_cache(mgr)

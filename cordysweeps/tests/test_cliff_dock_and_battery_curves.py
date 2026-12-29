@@ -193,6 +193,13 @@ class TestCliffDockAndBatteryCurvesMqtt(unittest.TestCase):
         runner = MagicMock()
         runner.mgr.robot_host = "10.0.0.7"
         runner.mgr.robot_port = 9100
+        runner.mgr.is_running.return_value = False
+        runner.mgr.docking_active = False
+        runner.mgr.calib_active = False
+        runner.mgr.calibrator = None
+        runner.mgr._engage_handshake_active = False
+        runner.mgr.stack_mode = "standby"
+        runner.mgr.latest_status = {"engaged": False, "passive_mapping": False}
         runner.cancel_ev = threading.Event()
         with patch("socket.create_connection", return_value=cm):
             got = poll_charger_via_tcp("10.0.0.7", 9100)

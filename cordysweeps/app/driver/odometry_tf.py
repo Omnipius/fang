@@ -280,6 +280,7 @@ class OdometryTfMixin:
     def get_status_dict(self) -> dict:
         return {
             "engaged": self.engaged, "auto_mode": self.auto_mode, "busy": self.busy_maneuver,
+            "passive_mapping": bool(getattr(self, "passive_mapping", False)),
             "nav_state": self.nav_state,
             "odom": [round(self.odom_x, 3), round(self.odom_y, 3), round(self.odom_th, 3)],
             "vx": round(float(getattr(self, "vx", 0.0)), 3),

@@ -353,12 +353,12 @@ def safe_recompute_rooms(mgr, map_pgm: str) -> list:
     """Recompute rooms safely; skip and flag keepout status when zones.json is corrupt."""
     zm = mgr.zones_mgr
     if getattr(zm, "_corrupt_on_disk", False) is True:
-        mgr.keepout_sync_ok, mgr.keepout_sync_msg = False, "Keepout sync skipped (corrupt zones.json)"
+        mgr.keepout_sync_ok, mgr.keepout_sync_msg, mgr._keepout_sync_local_err = False, "Keepout sync skipped (corrupt zones.json)", True
         return []
     try:
         return zm.recompute_rooms(mgr.meta, map_pgm)
     except RuntimeError:
-        mgr.keepout_sync_ok, mgr.keepout_sync_msg = False, "Keepout sync skipped (corrupt zones.json)"
+        mgr.keepout_sync_ok, mgr.keepout_sync_msg, mgr._keepout_sync_local_err = False, "Keepout sync skipped (corrupt zones.json)", True
         return []
 
 

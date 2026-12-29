@@ -348,6 +348,8 @@ class SafetyAndPersistenceContractTests(unittest.TestCase):
         self.assertGreaterEqual(tcp.count("if (reject_if_cliff_hold()) return;"), 9)
         self.assertIn("if (activates && reject_if_cliff_hold())", tcp)
         self.assertLess(tcp.index("raw_clean_motor_mask &= (uint8_t) ~final_off_mask;"), tcp.index("if (activates && reject_if_cliff_hold())"))
+        self.assertIn("if (!cliff_hold_active(esphome::millis())) cliff_retract_hold_until_ms = 0;", lds)
+        self.assertEqual(tcp.count("if (!cliff_hold_active(esphome::millis())) cliff_retract_hold_until_ms = 0;"), 2)
         sb = tcp[tcp.index('if (starts_with(line, "#SIDE_BRUSH "))'):]
         self.assertIn('emit_frame("#E MOTOR_INTERLOCK side_brush\\x1A");\n      return;', sb)
 
@@ -421,6 +423,15 @@ class SafetyAndPersistenceContractTests(unittest.TestCase):
         self.assertFalse(ko["nav2_reload_ok"])
         self.assertEqual(ko["message"], "disk full")
         self.assertFalse(mgr.keepout_sync_ok)
+        self.assertTrue(mgr._keepout_sync_local_err)
+        from web import nav2_manager_helpers as nmh
+        nmh.store_keepout_sync(mgr, {"ok": True, "message": "stale ok"})
+        self.assertFalse(mgr.keepout_sync_ok)
+        nmh._apply_keepout_result(mgr, True, "synced", 0, 1)
+        self.assertTrue(mgr.keepout_sync_ok)
+        self.assertFalse(mgr._keepout_sync_local_err)
+        mgr.sync_keepout_mask = MagicMock(side_effect=ValueError("bad meta"))
+        self.assertFalse(routes_zones._sync_keepout_and_publish(mgr)["nav2_reload_ok"])
 
     def test_tcp_session_busy_skips_standby_poll_and_clear_err(self):
         from web import standby_helpers

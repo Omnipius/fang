@@ -176,9 +176,12 @@ def cached_state_fresh(mgr, force: bool, now: float) -> bool:
 
 
 def store_keepout_sync(mgr, ks):
-    if ks:
-        mgr.keepout_sync_ok = bool(ks.get("ok"))
-        mgr.keepout_sync_msg = ks.get("message") or mgr.keepout_sync_msg
+    if not ks:
+        return
+    if getattr(mgr, "_keepout_sync_local_err", False) and bool(ks.get("ok")):
+        return
+    mgr.keepout_sync_ok = bool(ks.get("ok"))
+    mgr.keepout_sync_msg = ks.get("message") or mgr.keepout_sync_msg
 
 
 def standby_state_snapshot(mgr) -> dict:
@@ -468,7 +471,7 @@ def _keepout_sync_result(ok: bool, code: int, count: int, msg: str, skipped: boo
 
 
 def _apply_keepout_result(mgr, ok: bool, msg: str, code: int, count: int, skipped: bool = False) -> dict:
-    mgr.keepout_sync_ok, mgr.keepout_sync_msg = ok, msg
+    mgr.keepout_sync_ok, mgr.keepout_sync_msg, mgr._keepout_sync_local_err = ok, msg, (not ok)
     return _keepout_sync_result(ok, code, count, msg, skipped=skipped)
 
 

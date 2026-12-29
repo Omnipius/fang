@@ -4149,6 +4149,15 @@ test('Auto-cal stays enabled when idle awake, robot edit sends diff only, zone 4
   assert.equal(toasts.includes('Reload failed'), true);
   vm.runInContext('st.last_known_charging = 1; st.last_known_ext_pwr = 0;', sandbox);
   assert.equal(sandbox.batteryStatusSuffix({ engaged: false, ext_pwr: 0 }), '');
+  vm.runInContext('st.last_known_charging = 1; st.last_known_ext_pwr = null;', sandbox);
+  assert.equal(sandbox.batteryStatusSuffix({ engaged: false, ext_pwr: 0 }), ' (Charging)');
+  // Keepout rename triggers warnKeepoutSync on nav2_reload_ok: false
+  vm.runInContext('zones.keepout_zones = [{ id: "ko1", name: "Old", polygon: [[0,0],[1,0],[1,1]] }];', sandbox);
+  const origApi = sandbox.callApi;
+  sandbox.callApi = async (u) => (u === 'api/zones/keepout' ? { success: true, nav2_reload_ok: false, message: 'Rename reload failed' } : { success: true });
+  await sandbox.submitToggleZoneRename('keepout', 'ko1', 'New', vm.runInContext('pollEpoch', sandbox));
+  sandbox.callApi = origApi;
+  assert.equal(toasts.includes('Rename reload failed'), true);
   vm.runInContext('st.keepout_sync = { ok: false, message: "Mask failed" };', sandbox);
   sandbox.renderDiagnosticBadges({ engaged: false }, null);
   assert.equal(getEl('diag_badges').children.some((c) => c.textContent === 'Mask failed'), true);

@@ -273,7 +273,8 @@ def _charger_flag_str(val) -> str:
 
 def _recharge_mgr_idle_for_off(mgr) -> bool:
     from web.standby_helpers import _calibrator_or_handshake_busy
-    if getattr(mgr, "docking_active", False) or _calibrator_or_handshake_busy(mgr):
+    fn = getattr(mgr, "is_running", None)
+    if (callable(fn) and fn()) or getattr(mgr, "docking_active", False) or _calibrator_or_handshake_busy(mgr):
         return False
     return getattr(mgr, "stack_mode", "") not in ("mapping", "remap")
 
@@ -286,6 +287,8 @@ def _recharge_can_turn_off_switch(runner) -> bool:
 
 
 def _tcp_recharge_reading(runner, parse_float, valid_fuel):
+    if not _recharge_can_turn_off_switch(runner):
+        return None
     host, port = _robot_host_port(runner.mgr)
     kv = poll_charger_via_tcp(host, port, should_turn_off_fn=lambda: _recharge_can_turn_off_switch(runner))
     raw_fuel = valid_fuel(parse_float(kv.get("FuelPercent")))

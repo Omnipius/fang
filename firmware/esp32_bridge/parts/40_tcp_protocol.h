@@ -1,7 +1,3 @@
-inline bool cliff_hold_active(uint32_t now_ms) {
-  return cliff_retract_hold_until_ms != 0 && ms_before(now_ms, cliff_retract_hold_until_ms);
-}
-
 inline bool reject_if_cliff_hold() {
   if (!cliff_hold_active(esphome::millis())) return false;
   emit_frame("#E CLIFF_HOLD\x1A");
@@ -762,7 +758,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       if (has_wheel_cmd) {
         rear_clear_until_ms = 0;
         retract_hold_until_ms = 0;
-        cliff_retract_hold_until_ms = 0;
+        if (!cliff_hold_active(esphome::millis())) cliff_retract_hold_until_ms = 0;
         clear_aux_wheel_cmds();
         if (auto_mode) reset_auto_motion_for_raw_wheels();
       }
@@ -794,7 +790,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (has_wheel_cmd) {
       rear_clear_until_ms = 0;
       retract_hold_until_ms = 0;
-      cliff_retract_hold_until_ms = 0;
+      if (!cliff_hold_active(esphome::millis())) cliff_retract_hold_until_ms = 0;
       clear_aux_wheel_cmds();
     }
     if (final_on_mask != 0) {
