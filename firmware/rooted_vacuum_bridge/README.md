@@ -1,6 +1,6 @@
-# CordySweeps Rooted-Vacuum Linux Bridge
+# Vac'Ra Rooted-Vacuum Linux Bridge
 
-A standalone, **zero-Valetudo**, **zero-dependency** Python 3 daemon that speaks the **CordySweeps TCP:9100 Bridge Protocol v3** on rooted Linux robot vacuums (Roborock, Dreame, Xiaomi, Ecovacs, or custom SBC rovers).
+A standalone, **zero-Valetudo**, **zero-dependency** Python 3 daemon that speaks the **Vac'Ra TCP:9100 Bridge Protocol v3** on rooted Linux robot vacuums (Roborock, Dreame, Xiaomi, Ecovacs, or custom SBC rovers).
 
 No external pip packages, ROS 2 runtime, or Valetudo APIs are required on the vacuum.
 
@@ -9,14 +9,14 @@ No external pip packages, ROS 2 runtime, or Valetudo APIs are required on the va
 Run directly on the rooted vacuum (or test locally with `--adapter sim`):
 
 ```bash
-python3 -m firmware.rooted_vacuum_bridge.cordysweeps_linux_bridge \
+python3 -m firmware.rooted_vacuum_bridge.vacra_linux_bridge \
   --host 0.0.0.0 --port 9100 --adapter sim
 ```
 
 For real hardware backed by Linux `/sys/class/power_supply` plus your vacuum's native MCU/LiDAR shim:
 
 ```bash
-python3 -m firmware.rooted_vacuum_bridge.cordysweeps_linux_bridge \
+python3 -m firmware.rooted_vacuum_bridge.vacra_linux_bridge \
   --host 0.0.0.0 --port 9100 --adapter sysfs \
   --hw-cmd "/usr/local/bin/my_vacuum_shim"
 ```
@@ -47,12 +47,12 @@ The bridge exchanges **newline-delimited JSON** over stdin/stdout with `--hw-cmd
 
 - Wheel and cleaning motor commands are refused whenever `wheel_drops` or `cliff` is active (`#E MOTOR_INTERLOCK ...`, `#E WHEEL_DROP`, `#E CLIFF_HOLD`).
 - Active motion immediately halts wheels and motors on client disconnect, `SIGINT`/`SIGTERM`, cliff trigger, or wheel-drop trigger.
-- Velocities are clamped to the `#GEOM2` limits sent by CordySweeps.
+- Velocities are clamped to the `#GEOM2` limits sent by Vac'Ra.
 
-## CordySweeps Web UI Setup
+## Vac'Ra Web UI Setup
 
-1. Open **Robot -> Edit / Add Robot** in CordySweeps.
-2. Choose **CordySweeps Bridge (TCP:9100 — ESP32 / Rooted Vacuum)**.
+1. Open **Robot -> Edit / Add Robot** in Vac'Ra.
+2. Choose **Vac'Ra Bridge (TCP:9100 — ESP32 / Rooted Vacuum)**.
 3. Set **Host** to the vacuum's IP or hostname and **Port** to `9100`.
 4. Leave **Bridge Switch Entity** blank (`""`).
 
@@ -60,12 +60,12 @@ The bridge exchanges **newline-delimited JSON** over stdin/stdout with `--hw-cmd
 
 ```ini
 [Unit]
-Description=CordySweeps Rooted-Vacuum Bridge
+Description=Vac'Ra Rooted-Vacuum Bridge
 After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 /opt/cordysweeps/cordysweeps_linux_bridge.py --adapter sysfs --hw-cmd /usr/local/bin/my_vacuum_shim
+ExecStart=/usr/bin/python3 /opt/vacra/vacra_linux_bridge.py --adapter sysfs --hw-cmd /usr/local/bin/my_vacuum_shim
 Restart=on-failure
 RestartSec=3
 

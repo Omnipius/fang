@@ -1,0 +1,401 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>__ROBOT_NAME__</title>
+  <link rel="stylesheet" href="static/styles.css?v=__ASSET_VER__">
+</head>
+<body>
+<header class="top">
+  <h1 id="app_title">__ROBOT_NAME__ Control</h1>
+  <div class="badges" id="badges">Loading...</div>
+  <nav class="top-menus" aria-label="Application menus">
+    <details class="menu-pop" id="menu_robot">
+      <summary>Robot</summary>
+      <div class="menu-body menu-wide">
+        <label class="menu-field">Active Robot
+          <select id="robot_select" aria-label="Active robot"></select>
+        </label>
+        <div class="toolbar compact">
+          <button id="btn_robot_add" class="sm" type="button">+ Add</button>
+          <button id="btn_robot_edit" class="sm" type="button">Edit</button>
+          <button id="btn_robot_del" class="danger sm" type="button">Delete</button>
+        </div>
+        <label class="menu-field">Default Map
+          <select id="robot_default_floor" aria-label="Default Map"></select>
+        </label>
+        <button id="btn_calib" type="button">Calibrate</button>
+        <button id="btn_tuning" type="button">Tuning &amp; Defaults</button>
+      </div>
+    </details>
+
+    <details class="menu-pop" id="menu_mapping">
+      <summary>Mapping</summary>
+      <div class="menu-body menu-wide">
+        <label class="menu-field">Floor
+          <select id="floor_select" aria-label="Active floor"></select>
+        </label>
+        <div class="toolbar compact">
+          <button id="btn_floor_add" class="sm" type="button">+ Add</button>
+          <button id="btn_floor_rename" class="sm" type="button">Rename</button>
+          <button id="btn_floor_del" class="danger sm" type="button">Delete</button>
+        </div>
+        <button id="btn_map_home" class="primary" type="button">Map Home</button>
+        <button id="btn_quiet_remap" class="primary" type="button">Quiet Auto-Map</button>
+        <button id="btn_save_map" class="ok" type="button">Save Map</button>
+        <button id="btn_stop_map" class="danger" type="button">Stop Map</button>
+      </div>
+    </details>
+
+    <details class="menu-pop" id="menu_settings">
+      <summary>Settings</summary>
+      <div class="menu-body menu-wide">
+        <label class="menu-field">UI Theme
+          <select id="theme_select" aria-label="UI Theme">
+            <option value="auto">Auto</option>
+            <option value="dark">Dark</option>
+            <option value="light">Light</option>
+          </select>
+        </label>
+        <details class="sec" id="sec_diag">
+          <summary><span>Diagnostics</span><span id="diag_ver" class="badge badge-xs">v--</span></summary>
+          <div class="diag-badges" id="diag_badges"></div>
+          <div class="sub" id="motion_txt"></div>
+          <div class="toolbar compact">
+            <button id="btn_engage" class="sm" type="button" title="Wake Nav2 and connect to the robot in Test Mode for live scan diagnostics">Connect Bridge</button>
+            <button id="btn_undock" class="sm" type="button" title="Drive straight off the charging dock">Undock</button>
+            <button id="btn_disengage" class="sm" type="button" title="Release Test Mode and return Nav2 to low-CPU standby">Sleep Bridge</button>
+          </div>
+        </details>
+      </div>
+    </details>
+  </nav>
+  <div id="sr_status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+</header>
+
+<div id="api_banner" class="banner warn-banner" role="alert" hidden>
+  <span id="api_err_txt"></span>
+  <button id="btn_api_retry" class="sm primary" type="button">Retry</button>
+</div>
+
+<div id="toast_box" class="toast-box" role="status" aria-live="polite" popover="manual" hidden>
+  <span id="toast_txt"></span>
+  <button id="btn_toast_close" class="sm" type="button" aria-label="Dismiss notification">Dismiss</button>
+</div>
+
+<div id="err_banner" class="banner err-banner" role="alert" style="display:none">
+  <div class="err-body">
+    <strong>FAULT:</strong> <span id="err_txt"></span>
+    <div id="err_hint" class="sub"></div>
+  </div>
+  <button id="btn_clear_err" class="danger sm" type="button">Clear Error</button>
+</div>
+
+<main class="layout">
+  <section class="card map-card" aria-label="Floorplan and map tools">
+    <div class="toolbar map-toolbar">
+      <div class="btn-group" role="group" aria-label="Map interaction mode">
+        <button id="m_select" class="active" type="button" aria-pressed="true" title="Click rooms on the map to select them for cleaning">Select Rooms</button>
+        <button id="m_nav" type="button" aria-pressed="false" title="Click anywhere on the floor to send the robot to that spot">Navigate</button>
+        <button id="m_pose" type="button" aria-pressed="false" title="Place the robot on the map and set its orientation">Set Pose</button>
+        <button id="m_ko" type="button" aria-pressed="false" title="Draw a polygon the robot must avoid">+ Keep-Out</button>
+        <button id="m_bo" type="button" aria-pressed="false" title="Draw a polygon where the main brush turns off">+ Brush-Off</button>
+        <button id="m_div" type="button" aria-pressed="false" title="Draw a polyline between walls to split a room">+ Divider</button>
+      </div>
+
+      <span class="spacer"></span>
+
+      <div class="zoom-group" role="group" aria-label="Map orientation and zoom">
+        <button id="btn_rotate_view" class="sm" type="button" aria-label="Rotate map view 90 degrees" aria-pressed="false" title="Rotate map view 90°">&#8635; Rotate</button>
+        <button id="btn_zoom_out" class="sm" type="button" aria-label="Zoom out" title="Zoom Out">-</button>
+        <span id="zoom_lbl" class="zoom-lbl">100%</span>
+        <button id="btn_zoom_in" class="sm" type="button" aria-label="Zoom in" title="Zoom In">+</button>
+        <button id="btn_zoom_reset" class="sm" type="button" aria-label="Reset zoom (1:1)" title="Reset Zoom">1:1</button>
+      </div>
+    </div>
+
+    <div class="sub map-hint" id="foot" aria-live="polite">Click the map to select zones, draw keep-out areas, set robot pose, or set a navigation goal.</div>
+
+    <div id="onboarding_card" class="onboarding-card" hidden>
+      <strong>Welcome — First-Time Setup</strong>
+      <ol class="onboard-steps">
+        <li>Calibrate wheel &amp; sensor geometry on a flat wall.</li>
+        <li>Map your home so rooms and obstacles appear below.</li>
+        <li>Split rooms if needed, then select rooms to clean.</li>
+      </ol>
+      <div class="toolbar compact">
+        <button id="btn_onboard_calib" type="button">1. Calibrate Robot</button>
+        <button id="btn_onboard_map" class="primary" type="button">2. Map Your Home</button>
+      </div>
+    </div>
+
+    <div id="drawbar" class="drawbar">
+      <span id="draw_hint">Click corners on map (3+ points)</span>
+      <input id="draw_name" type="text" aria-label="Zone name" placeholder="Zone name...">
+      <button id="draw_save_btn" class="ok sm" type="button">Save Zone</button>
+      <button id="draw_undo_btn" class="sm" type="button">Undo Point</button>
+      <button id="draw_cancel_btn" class="danger sm" type="button">Cancel</button>
+    </div>
+
+    <div class="map-wrap" id="map_wrap">
+      <canvas id="cv" tabindex="0" aria-label="Interactive floorplan map"></canvas>
+    </div>
+
+    <details class="legend-sec" id="sec_legend">
+      <summary>Map Layers &amp; Legend</summary>
+      <div class="legend-groups" aria-label="Map layers and legend">
+        <div class="legend-group">
+          <span class="legend-title">Layers</span>
+          <div class="legend">
+            <label class="lchip ltoggle"><input type="checkbox" id="layer_legs_cb" checked> <span class="lswatch lswatch-dot" style="background:#0ea5e9"></span>Furniture Legs</label>
+            <label class="lchip ltoggle"><input type="checkbox" id="layer_outlines_cb" checked> <span class="lswatch lswatch-box" style="background:rgba(56,189,248,0.22);border:1px dashed #0284c7"></span>Outlines</label>
+            <label class="lchip ltoggle"><input type="checkbox" id="layer_live_scan_cb" checked> <span class="lswatch" style="background:#38bdf8"></span>Live Scan</label>
+            <label class="lchip ltoggle"><input type="checkbox" id="layer_live_obs_cb" checked> <span class="lswatch" style="background:#dc2626"></span>Live Obstacle</label>
+          </div>
+        </div>
+        <div class="legend-group">
+          <span class="legend-title">Map &amp; Zones</span>
+          <div class="legend">
+            <span class="lchip"><span class="lswatch lswatch-dot" style="background:#f43f5e"></span>Robot</span>
+            <span class="lchip"><span class="lswatch lswatch-box" style="background:#10b981;border:1px solid #fde047"></span>Dock</span>
+            <span class="lchip"><span class="lswatch" style="background:#ef4444"></span>Keep-Out</span>
+            <span class="lchip"><span class="lswatch ldash" style="background:#f59e0b"></span>Brush-Off</span>
+            <span class="lchip"><span class="lswatch ldash" style="background:#facc15"></span>Divider</span>
+            <span class="lchip"><span class="lswatch lswatch-split"></span>Floor / Wall</span>
+          </div>
+        </div>
+        <div class="legend-group">
+          <span class="legend-title">Paths</span>
+          <div class="legend">
+            <span class="lchip"><span class="lswatch" style="background:#06b6d4"></span>Planned</span>
+            <span class="lchip"><span class="lswatch ldash" style="background:#64748b"></span>Transit / Backup</span>
+            <span class="lchip"><span class="lswatch ldash" style="background:#a855f7"></span>Active / Sim</span>
+            <span class="lchip"><span class="lswatch" style="background:#22c55e"></span>Cleaned</span>
+          </div>
+        </div>
+        <details class="legend-diag" id="sec_diag_layers">
+          <summary>Sensor Diagnostics</summary>
+          <div class="legend">
+            <label class="lchip ltoggle"><input type="checkbox" id="layer_lidar_cb"> <span class="lswatch" style="background:#1d4ed8"></span>LiDAR</label>
+            <label class="lchip ltoggle"><input type="checkbox" id="layer_ir_both_cb"> <span class="lswatch" style="background:#6d28d9"></span>IR + LiDAR</label>
+            <label class="lchip ltoggle"><input type="checkbox" id="layer_ir_only_cb"> <span class="lswatch" style="background:#db2777"></span>IR Only</label>
+            <label class="lchip ltoggle"><input type="checkbox" id="layer_glass_cb"> <span class="lswatch" style="background:#14b8a6"></span>Glass</label>
+            <label class="lchip ltoggle"><input type="checkbox" id="layer_low_cb"> <span class="lswatch" style="background:#ea580c"></span>Low / Bump</label>
+            <label class="lchip ltoggle"><input type="checkbox" id="layer_recessed_cb"> <span class="lswatch" style="background:#ca8a04"></span>Recessed</label>
+          </div>
+        </details>
+      </div>
+    </details>
+  </section>
+
+  <aside class="card side-card" aria-label="Mission and zone management">
+    <div id="mission_box" class="mission-box" aria-live="polite">
+      <strong>Mission:</strong> <span id="mission_txt">Idle</span>
+    </div>
+
+    <div class="safety-bar" role="region" aria-label="Active mission and safety controls">
+      <button id="btn_pause_resume" type="button" title="Pause or resume the active cleaning mission">Pause</button>
+      <button id="btn_stop_clean" class="warn" type="button" title="Stop active cleaning, navigation, and motors">Stop</button>
+      <button id="btn_dock" class="primary" type="button" title="Send the robot back to its charging dock">Return to Dock</button>
+    </div>
+
+    <details open class="sec" id="sec_rooms">
+      <summary><span>Rooms (<span id="rooms_cnt">0</span>)</span></summary>
+      <div class="list-header">
+        <label class="inline-opt"><input type="checkbox" id="rooms_select_all"><span>Select All</span></label>
+      </div>
+      <div class="list" id="rooms_list"></div>
+      <div class="toolbar compact">
+        <button id="btn_preview" type="button">Preview Path</button>
+        <button id="btn_sim" type="button">Simulate</button>
+        <button id="btn_clean_sel" class="ok" type="button">Clean Selected</button>
+        <button id="btn_clean_all" class="primary" type="button">Clean All</button>
+      </div>
+      <details class="sec-mini" id="sec_clean_opts">
+        <summary>Options</summary>
+        <label class="inline-opt"><input type="checkbox" id="quiet_test_cb"> Quiet Test (Vacuum &amp; Brush OFF)</label>
+      </details>
+      <div class="sub" id="preview_stats" aria-live="polite"></div>
+    </details>
+
+    <details open class="sec" id="sec_divs">
+      <summary><span>Room Dividers (<span id="div_cnt">0</span>)</span></summary>
+      <div class="list" id="div_list"></div>
+    </details>
+
+    <details open class="sec" id="sec_ko">
+      <summary><span>Keep-Out Zones (<span id="ko_cnt">0</span>)</span></summary>
+      <div class="list" id="ko_list"></div>
+    </details>
+
+    <details open class="sec" id="sec_bo">
+      <summary><span>Brush-Off Zones (<span id="bo_cnt">0</span>)</span></summary>
+      <div class="list" id="bo_list"></div>
+    </details>
+  </aside>
+</main>
+
+<dialog id="calib_modal" class="modal-dlg" aria-labelledby="calib_title">
+  <div class="dlg-head">
+    <strong id="calib_title">Robot Kinematics Calibration</strong>
+    <button id="btn_calib_close" class="sm" type="button" aria-label="Close calibration wizard">Close</button>
+  </div>
+  <div class="sub" id="calib_status" aria-live="polite">Ready</div>
+
+  <div class="calib-preset-bar">
+    <label class="menu-field">Model Preset
+      <select id="cal_model_select" aria-label="Vacuum model preset"></select>
+    </label>
+    <button id="btn_cal_load_preset" class="sm" type="button">Load Model Defaults</button>
+    <label class="menu-field">Chassis Shape
+      <select id="cal_shape_select" aria-label="Chassis shape">
+        <option value="d_shape">D-Shape</option>
+        <option value="round">Round</option>
+        <option value="rect">Square / Rectangle</option>
+      </select>
+    </label>
+    <label class="menu-field">Wall Sensor
+      <select id="cal_wall_select" aria-label="Side wall sensor">
+        <option value="right">Right</option>
+        <option value="left">Left</option>
+        <option value="none">None</option>
+      </select>
+    </label>
+  </div>
+
+  <div class="toolbar compact">
+    <button id="btn_cal_auto_all" class="sm primary" type="button">Auto-Calibrate All</button>
+    <span class="sub" id="cal_auto_msg"></span>
+  </div>
+
+  <div class="calib-grid">
+    <div class="item calib-step">
+      <strong id="cal_rw_title">1. Side Wall Flush</strong>
+      <span id="cal_rw_desc" class="sub">Place the robot's side flat against a wall.</span>
+      <div class="step-foot">
+        <span id="cal_rw" class="sub">--</span>
+        <button id="btn_cal_rw" class="sm primary" type="button">Measure Side</button>
+      </div>
+    </div>
+    <div class="item calib-step">
+      <strong id="cal_fw_title">2. Front Bumper Flush</strong>
+      <span id="cal_fw_desc" class="sub">Place the flat front bumper flush against a wall.</span>
+      <div class="step-foot">
+        <span id="cal_fw" class="sub">--</span>
+        <button id="btn_cal_fw" class="sm primary" type="button">Measure Front</button>
+      </div>
+    </div>
+    <div class="item calib-step">
+      <strong id="cal_bw_title">3. Back Edge Flush</strong>
+      <span id="cal_bw_desc" class="sub">Place the flat back edge flush against a wall.</span>
+      <div class="step-foot">
+        <span id="cal_bw" class="sub">--</span>
+        <button id="btn_cal_bw" class="sm primary" type="button">Measure Rear</button>
+      </div>
+    </div>
+    <div class="item calib-step">
+      <strong>4. 360° Clear-Floor Spin</strong>
+      <span class="sub">Clear space around the robot; spins in place ~36s.</span>
+      <div class="step-foot">
+        <span id="cal_sp" class="sub">--</span>
+        <button id="btn_cal_sp" class="sm primary" type="button">Run 360° Spin</button>
+      </div>
+    </div>
+  </div>
+  <div class="toolbar compact">
+    <button id="btn_calib_apply" class="ok sm" type="button" disabled>Save Step Measurements</button>
+    <button id="btn_calib_cancel" class="warn sm" type="button" hidden disabled>Cancel Calibration</button>
+    <button id="btn_calib_reset" class="danger sm" type="button">Reset to Defaults</button>
+  </div>
+  <div class="calib-step-msg sub" id="calib_user_summary"></div>
+
+  <details open class="adv-box" id="sec_cal_manual">
+    <summary>Manual Calibration Values</summary>
+    <div class="form-grid" id="cal_manual_grid">
+      <label class="menu-field">Wheelbase (m)<input id="cm_wheel_base_m" type="number" step="0.0005" min="0.15" max="0.45"></label>
+      <label class="menu-field" id="cm_wrap_radius">Radius (m)<input id="cm_chassis_radius_m" type="number" step="0.001" min="0.08" max="0.60"></label>
+      <label class="menu-field" id="cm_wrap_front">Front Extent (m)<input id="cm_d_front_x" type="number" step="0.001" min="0.08" max="0.60"></label>
+      <label class="menu-field" id="cm_wrap_halfw">Half Width (m)<input id="cm_d_half_w" type="number" step="0.001" min="0.08" max="0.60"></label>
+      <label class="menu-field" id="cm_wrap_rear">Rear Extent (m)<input id="cm_d_rear_r" type="number" step="0.001" min="0.08" max="0.60"></label>
+      <label class="menu-field" id="cm_wrap_corner">Corner Radius (m)<input id="cm_corner_r" type="number" step="0.001" min="0.0" max="0.50"></label>
+      <label class="menu-field">LiDAR X Offset (m)<input id="cm_laser_x_offset" type="number" step="0.001" min="-0.50" max="0.50"></label>
+      <label class="menu-field">LiDAR Y Offset (m)<input id="cm_laser_y_offset" type="number" step="0.001" min="-0.30" max="0.30"></label>
+      <label class="menu-field">Brush Width (m)<input id="cm_brush_width_m" type="number" step="0.005" min="0.08" max="1.00"></label>
+      <label class="menu-field">Brush X Offset (m)<input id="cm_brush_offset_x_m" type="number" step="0.005" min="-0.50" max="0.50"></label>
+      <label class="menu-field">Wall Sensor Zero (mm)<input id="cm_wall_sensor_zero_mm" type="number" step="0.5" min="-40" max="120"></label>
+      <label class="inline-opt"><input id="cm_lds_is_cw" type="checkbox"> LiDAR Spins CW</label>
+    </div>
+    <div class="toolbar compact">
+      <button id="btn_cal_save_manual" class="ok sm" type="button">Save Manual Values</button>
+    </div>
+  </details>
+
+  <details id="sec_cal_adv" class="adv-box">
+    <summary>Advanced Diagnostics</summary>
+    <div id="calib_summary" class="mono-box"></div>
+    <button id="btn_calib_cpp" class="sm" type="button" aria-expanded="false" aria-controls="calib_cpp">Toggle C++ Snippet</button>
+    <pre id="calib_cpp" class="mono-box" style="display:none"></pre>
+  </details>
+</dialog>
+
+<dialog id="tuning_modal" class="modal-dlg" aria-labelledby="tuning_title">
+  <div class="dlg-head">
+    <strong id="tuning_title">Robot Tuning &amp; Defaults</strong>
+    <button id="btn_tuning_close" class="sm" type="button" aria-label="Close tuning dialog">Close</button>
+  </div>
+  <div class="sub modal-status" id="tuning_status" role="status" aria-live="polite">Per-robot planning, driving, and sensor parameters.</div>
+  <div id="tuning_body" class="tuning-body"></div>
+  <div class="toolbar compact dlg-actions">
+    <button id="btn_tuning_reset_all" class="danger sm" type="button">Restore All Defaults</button>
+    <span class="spacer"></span>
+    <button id="btn_tuning_save" class="ok sm" type="button">Save Tuning</button>
+  </div>
+</dialog>
+
+<dialog id="robot_modal" class="modal-dlg small-dlg" aria-labelledby="robot_dlg_title">
+  <form method="dialog" id="robot_dlg_form">
+    <strong id="robot_dlg_title">Add Robot</strong>
+    <div class="form-stack">
+      <label class="menu-field">Name<input id="rd_name" type="text" class="dlg-input" placeholder="Upstairs Vacuum" required></label>
+      <label class="menu-field">Model Preset<select id="rd_model"></select></label>
+      <label class="menu-field">Transport Backend<select id="rd_backend" aria-describedby="rd_backend_hint"><option value="esp32_bridge">Vac'Ra Bridge (TCP:9100)</option><option value="ros2_cmd_vel">ROS 2 Transport (/cmd_vel)</option></select></label>
+      <div id="rd_backend_hint" class="dlg-hint" role="status" aria-live="polite"></div>
+      <label class="menu-field" id="rd_host_wrap">Host / IP<input id="rd_host" type="text" class="dlg-input" placeholder="neato-vacuum.local" required></label>
+      <label class="menu-field" id="rd_port_wrap">Port<input id="rd_port" type="number" min="1" max="65535" value="9100" required></label>
+      <label class="menu-field" id="rd_switch_wrap">Bridge Switch Entity (optional)<input id="rd_switch" type="text" class="dlg-input" placeholder="switch.neato_vacuum_nav2_bridge"></label>
+      <label class="menu-field">Default Map<select id="rd_floor"></select></label>
+    </div>
+    <div id="robot_dlg_status" class="modal-status" role="status" aria-live="polite"></div>
+    <div class="toolbar compact dlg-actions">
+      <span class="spacer"></span>
+      <button id="rd_cancel" class="sm" type="button">Cancel</button>
+      <button id="rd_save" class="sm primary" type="submit">Save Robot</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="ui_dialog" class="modal-dlg small-dlg" aria-labelledby="ui_dlg_title" aria-describedby="ui_dlg_msg">
+  <form method="dialog" id="ui_dlg_form">
+    <strong id="ui_dlg_title">Confirm</strong>
+    <p id="ui_dlg_msg" class="dlg-msg"></p>
+    <input id="ui_dlg_input" type="text" class="dlg-input" aria-label="Dialog input" hidden>
+    <div id="ui_dlg_color_wrap" class="dlg-color-wrap" hidden>
+      <span class="dlg-color-lbl">Room color</span>
+      <div id="ui_dlg_swatches" class="dlg-swatches" role="radiogroup" aria-label="Preset room colors"></div>
+      <label class="dlg-color-pick">Custom
+        <input id="ui_dlg_color" type="color" aria-label="Custom room color" value="#38bdf8">
+      </label>
+    </div>
+    <select id="ui_dlg_select" class="dlg-input" aria-label="Dialog selection" hidden></select>
+    <div class="toolbar compact dlg-actions">
+      <span class="spacer"></span>
+      <button id="ui_dlg_cancel" class="sm" type="button">Cancel</button>
+      <button id="ui_dlg_ok" class="sm primary" type="submit">OK</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="static/app.js?v=__ASSET_VER__"></script>
+</body>
+</html>

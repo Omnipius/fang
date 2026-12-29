@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Omnipius
-"""CordySweeps TCP:9100 Bridge Protocol v3 session handler for rooted Linux vacuums."""
+"""Vac'Ra TCP:9100 Bridge Protocol v3 session handler for rooted Linux vacuums."""
 
 import math
 import time

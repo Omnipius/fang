@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Omnipius
-// CordySweeps onboard ESP32 closed-loop pure-pursuit motion controller & TCP:9100 bridge.
+// Vac'Ra onboard ESP32 closed-loop pure-pursuit motion controller & TCP:9100 bridge.
 
 #pragma once
 
@@ -47,9 +47,9 @@
 #endif
 #include "esphome/components/wifi/wifi_component.h"
 
-namespace cordysweeps_bridge {
+namespace vacra_bridge {
 
-static const char *const TAG = "cordysweeps_bridge";
+static const char *const TAG = "vacra_bridge";
 
 // Physical & slew-rate parameters (Neato Botvac Gen3 / D3-D7; overridable at runtime via #GEOM)
 static constexpr float DEFAULT_WHEEL_BASE_M = 0.2555f;

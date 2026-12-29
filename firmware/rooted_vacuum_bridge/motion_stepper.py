@@ -90,7 +90,7 @@ def _apply_geom2_key(out: dict, key: str, raw: str) -> None:
 
 
 def format_caps_frame(caps: dict) -> str:
-    """Format a #CAPS capability response matching the CordySweeps driver parser."""
+    """Format a #CAPS capability response matching the Vac'Ra driver parser."""
     return (
         f"#CAPS gen={int(caps.get('gen', 0))} tap={int(bool(caps.get('tap', False)))} "
         f"accel={int(bool(caps.get('accel', False)))} analog={int(bool(caps.get('analog', False)))} "
@@ -127,7 +127,7 @@ def format_digital_sensors_reply(sensors: dict) -> str:
 
 
 def format_telem_frame(odom: tuple, sensors: dict, batt: dict, mode: int, wp_idx: int, ts_ms: int = 0) -> str:
-    """Format a timestamped #T telemetry frame for CordySweepsDriver FrameParserMixin."""
+    """Format a timestamped #T telemetry frame for VacRaDriver FrameParserMixin."""
     ox, oy, oth, vx, vth = odom
     bmask = max(0, min(63, int(sensors.get("bmask", 0))))
     wd = 1 if sensors.get("wheel_drops") else 0
