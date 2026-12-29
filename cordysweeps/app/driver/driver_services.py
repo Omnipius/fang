@@ -477,9 +477,11 @@ class DriverServicesMixin:
     def srv_undock(self, req, res):
         from driver.dock_controller_helpers import undock_abort_reason
         if (reason := undock_abort_reason(self)):
-            res.success, res.message = False, reason
-            return res
+            res.success, res.message = False, reason; return res
+        if hasattr(self, "cancel_active_goal"): self.cancel_active_goal()
         with self.ctrl_lock:
+            if (reason := undock_abort_reason(self)):
+                res.success, res.message = False, reason; return res
             self.busy_maneuver = "undock"
             try:
                 res.success, res.message = self._run_undock_move()

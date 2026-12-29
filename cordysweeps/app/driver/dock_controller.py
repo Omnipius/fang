@@ -120,12 +120,15 @@ class DockControllerMixin:
     def _steer_loop_active(self, done: bool, deadline: float) -> bool:
         return (not done) and time.monotonic() < deadline and (not self._dock_backup_finished())
 
+    def _wait_dock_ev_no_scan(self, timeout_s: float) -> None:
+        if not self.dock_ev.wait(timeout=timeout_s):
+            self._stop_wheels_if_undocked()
+
     def _steer_dock_backup_loop(self, lat_off: float, use_side_wall: bool, eff_target: float, timeout_s: float = 35.0):
         """Continuously steer reverse docking heading & speed using live LIDAR until dock_ev sets."""
         scan_ev = getattr(self, "scan_ev", None)
         if scan_ev is None:
-            self.dock_ev.wait(timeout=timeout_s)
-            return
+            self._wait_dock_ev_no_scan(timeout_s); return
         deadline, last_steer_ts, done = time.monotonic() + timeout_s, 0.0, False
         while self._steer_loop_active(done, deadline):
             last_steer_ts, done = steer_loop_step(self, scan_ev, lat_off, use_side_wall, eff_target, last_steer_ts)

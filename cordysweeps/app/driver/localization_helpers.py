@@ -470,12 +470,12 @@ def spin_alive(drv) -> bool:
 
 def clear_spin_ev(drv, ev) -> None:
     from driver.dock_controller_helpers import clear_named_ev
-    ev.clear(); [clear_named_ev(drv, n) for n in ("stalled_ev", "snag_ev", "bumper_ev")]
+    ev.clear(); [clear_named_ev(drv, n) for n in ("stalled_ev", "snag_ev", "bumper_ev", "obstacle_ev")]
 
 
-def wait_spin_ev(drv, ev, timeout_s: float) -> bool:
+def wait_spin_ev(drv, ev, timeout_s: float, stop_on_obstacle: bool = False) -> bool:
     if hasattr(drv, "_wait_motion_ev"):
-        return drv._wait_motion_ev(ev, timeout_s, stop_on_bumper=True) == "done" and spin_alive(drv)
+        return drv._wait_motion_ev(ev, timeout_s, stop_on_bumper=True, stop_on_obstacle=stop_on_obstacle) == "done" and spin_alive(drv)
     ok = ev.wait(timeout=timeout_s)
     if not ok:
         drv._send_line("#STOP_WHEELS")

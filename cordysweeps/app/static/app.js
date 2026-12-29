@@ -25,7 +25,7 @@ let tuningModalEpoch = 0, tuningBusy = false, robotModalEpoch = 0, defaultFloorR
 let autoCalActive = false, robotsLoadSeq = 0, tuningRobotId = '', tuningBusyEpoch = 0, tuningOpsInFlight = 0, tuningWriteSeq = 0, tuningCommitEpoch = 0, tuningGlobalResetEpoch = 0, tuningFetchSeq = 0, lastTuningCommit = null, tuningLoaded = false, robotActionsBusy = false, calibBlockedHintShown = false, deleteOpInFlight = false, robotModalWasD8 = false;
 const tuningResetEpoch = {};
 const ROBOT_BACKEND_OPTS = [{ id: 'esp32_bridge', label: 'ESP32 Bridge (TCP:9100)' }, { id: 'ros2_cmd_vel', label: 'ROS 2 /cmd_vel' }];
-let robotsLoaded = false, defaultFloorInFlight = false, calibPreserveStatus = false, robotsLoadErr = '', robotsRetryAfter = 0, robotsLoadPromise = null, activeRobotsLoadSeq = 0, robotsCommittedSeq = 0, lastTuningOpenFailEp = 0, calibReturnFocusEl = null;
+let robotsLoaded = false, defaultFloorInFlight = false, calibPreserveStatus = false, robotsLoadErr = '', robotsRetryAfter = 0, robotsLoadPromise = null, activeRobotsLoadSeq = 0, robotsCommittedSeq = 0, lastTuningOpenFailEp = -1, calibReturnFocusEl = null;
 let calibManualEditSeq = 0, calibModelEditSeq = 0, apiRetryInFlight = false;
 const MANUAL_KIN_LABELS = {
   wheel_base_m: 'Wheelbase (m)', chassis_radius_m: 'Radius (m)', d_front_x: 'Front Extent (m)',
@@ -572,7 +572,7 @@ function hasHiddenAncestor(el) {
 function isElHidden(el) {
   if (!el || isElSelfHidden(el) || isOwnDetailsHidden(el)) return true;
   const start = hideCheckStart(el);
-  if (start?.closest?.('[hidden], details:not([open]), dialog:not([open]), .drawbar:not(.show), [style*="display:none"], [style*="display: none"]')) return true;
+  if (start?.closest?.('[hidden], details:not([open]), dialog:not([open]):not([data-fallback-open="1"]), .drawbar:not(.show), [style*="display:none"], [style*="display: none"]')) return true;
   return hasHiddenAncestor(el);
 }
 function uiDialogFallbackBtn() {
@@ -3602,6 +3602,19 @@ function captureCalibOpener() {
   const act = document.activeElement;
   return (act && act !== document.body && !act.closest?.('#menu_robot') && !act.closest?.('#calib_modal')) ? act : null;
 }
+function showCalibDialog(dlg) {
+  if (!dlg) return;
+  if (typeof dlg.showModal === 'function') { if (!dlg.open) dlg.showModal(); return; }
+  dlg.style.display = 'block';
+  dlg.setAttribute?.('data-fallback-open', '1');
+}
+function hideCalibDialog(dlg) {
+  if (!dlg) return;
+  if (typeof dlg.close === 'function') { dlg.close(); return; }
+  dlg.style.display = 'none';
+  dlg.removeAttribute?.('data-fallback-open');
+  restoreToastHost();
+}
 function openCalib() {
   if (!calibModalVisible()) calibReturnFocusEl = captureCalibOpener();
   closeMenus();
@@ -3609,9 +3622,7 @@ function openCalib() {
   clearCalibFlags();
   calibPreReopenInFlight = calibActionsInFlight;
   resetCalibDisplay();
-  const dlg = document.getElementById('calib_modal');
-  if (dlg && typeof dlg.showModal === 'function') dlg.showModal();
-  else if (dlg) dlg.style.display = 'block';
+  showCalibDialog(document.getElementById('calib_modal'));
   restoreToastHost();
   syncButtonStates();
   void refreshCalib();
@@ -3635,9 +3646,7 @@ function closeCalib() {
   clearCalibFlags();
   calibPreReopenInFlight = 0;
   calibLoading = false;
-  const dlg = document.getElementById('calib_modal');
-  if (dlg && typeof dlg.close === 'function') dlg.close();
-  else if (dlg) { dlg.style.display = 'none'; restoreToastHost(); }
+  hideCalibDialog(document.getElementById('calib_modal'));
   clearCalibTimer();
   syncButtonStates();
   renderStatus();
@@ -3703,7 +3712,7 @@ function formatCalibSummary(k, c) {
 function calibModalVisible() {
   const dlg = document.getElementById('calib_modal');
   if (!dlg) return false;
-  return typeof dlg.open === 'boolean' ? dlg.open : dlg.style.display !== 'none';
+  return typeof dlg.open === 'boolean' ? dlg.open : dlg.style?.display === 'block';
 }
 function setCalibStepTexts(d) {
   document.getElementById('cal_rw').innerText = d.right_wall ? `${d.right_wall.wall_sensor_zero_mm} mm` : '--';
@@ -4004,7 +4013,7 @@ function recordRobotsLoadErr(msg) {
 }
 function applyRobotsPayload(data, mySeq = robotsLoadSeq) {
   if (!data || !Array.isArray(data.robots)) { recordRobotsLoadErr('Robot list error: invalid response'); return false; }
-  if (data.robots.length > 0) lastTuningOpenFailEp = 0;
+  if (data.robots.length > 0) lastTuningOpenFailEp = -1;
   robotsCommittedSeq = Math.max(robotsCommittedSeq, mySeq);
   robotsLoaded = true; robotsData = data; clearRobotsLoadErr(); renderRobotControls();
   return true;
@@ -4057,7 +4066,7 @@ async function finishSwitchRobotOk(res, robotId) {
   robotsCommittedSeq = robotsLoadSeq;
   robotsLoadPromise = hasRobots ? Promise.resolve(true) : null;
   activeRobotsLoadSeq = 0;
-  lastTuningOpenFailEp = 0;
+  lastTuningOpenFailEp = -1;
   clearRobotsLoadErr();
   defaultFloorReqSeq++;
   defaultFloorInFlight = false;
@@ -4264,14 +4273,20 @@ function handleRobotSaveErr(res, myEp) {
 function clearEditTuningIfModelChanged(editId, clearOverlays) {
   if (editId && clearOverlays) clearTuningCommitForRobot(editId);
 }
+function sameActiveRobotRes(res) {
+  return !res.active_robot || res.active_robot === robotsData.active_robot;
+}
+function finishRobotSaveMetaAndToast(res, editId, committed, clearOverlays) {
+  if (committed || sameActiveRobotRes(res)) maybeRefreshActiveMeta(res, editId, clearOverlays);
+  const base = editId ? 'Robot updated.' : 'Robot added.';
+  showToast(committed ? base : `${base} Refreshing robot list...`);
+}
 function applyRobotSaveRes(res, editId, myEp, clearOverlays = true, startSeq = -1) {
   if (!res || res.success === false) { handleRobotSaveErr(res, myEp); return; }
   clearEditTuningIfModelChanged(editId, clearOverlays);
   const committed = commitRobotsData(res, true, startSeq);
   if (myEp === robotModalEpoch) closeRobotModal();
-  if (committed) maybeRefreshActiveMeta(res, editId, clearOverlays);
-  const base = editId ? 'Robot updated.' : 'Robot added.';
-  showToast(committed ? base : `${base} Refreshing robot list...`);
+  finishRobotSaveMetaAndToast(res, editId, committed, clearOverlays);
 }
 function effectiveNextBackend(existing, payload) {
   if (payload.robot_backend) return defaultRobotBackend(payload.robot_backend, payload.model || existing.model);
@@ -4440,6 +4455,7 @@ function applyOpenedTuning(data, active) {
   tuningLoaded = Boolean(d && Array.isArray(robotsData.tuning_schema) && robotsData.tuning_schema.length);
   setTuningModalTitle(active);
   renderTuningModal(d?.tuning || active.tuning || {}, tuningModelDefaults);
+  if (!tuningLoaded) ensureFailedTuningBody();
   setModalStatus('tuning_status', tuningStatusText(tuningLoaded, tuningErrDetail(data)), !tuningLoaded);
   syncTuningButtons(tuningBusy);
   showDialogOnce('tuning_modal');
@@ -4522,7 +4538,7 @@ function tuningOpenJustFailed(ok) {
 async function syncClosedTuningToast(rid, okMsg) {
   if (!isTuningLoadingModal()) { showClosedResyncToast(rid, okMsg, true); await loadRobots(); return; }
   const ok = await loadRobots();
-  if (!tuningOpenJustFailed(ok)) showClosedResyncToast(rid, okMsg, true);
+  if (!tuningOpenJustFailed(ok)) showClosedResyncToast(rid, okMsg, ok);
 }
 function showOutsideResyncResult(rid, closedToast, ok) {
   if (!closedToast || tuningOpenJustFailed(ok)) return;
@@ -4604,7 +4620,7 @@ async function resyncInvalidatedTuning(rid, closedToast = '') {
 async function openTuningModal() {
   closeMenus();
   const myEp = ++tuningModalEpoch;
-  lastTuningOpenFailEp = 0;
+  lastTuningOpenFailEp = -1;
   tuningRobotId = '';
   setTuningModalTitle(null);
   tuningBusy = tuningOpsInFlight > 0;
@@ -5271,20 +5287,20 @@ function handleDrawKey(ev) {
   if (isInteractiveTarget(ev.target)) return;
   handleDrawMapKey(ev, minPts);
 }
-function closeFallbackModalOnEsc() {
-  const cal = document.getElementById('calib_modal');
-  if (calibModalVisible() && typeof cal?.showModal !== 'function') { closeCalib(); return true; }
-  const tun = document.getElementById('tuning_modal');
-  if (tuningModalOpen() && typeof tun?.showModal !== 'function') { closeTuningModal(); return true; }
-  const rob = document.getElementById('robot_modal');
-  if (rob?.open && typeof rob?.showModal !== 'function') { closeRobotModal(); return true; }
+function closeFallbackModalOnEsc(ev) {
+  if (document.getElementById('ui_dialog')?.open) return false;
+  const pairs = [['tuning_modal', closeTuningModal], ['robot_modal', closeRobotModal], ['calib_modal', closeCalib]];
+  for (const [id, closeFn] of pairs) {
+    const el = document.getElementById(id);
+    if (isDialogElOpen(id, el) && typeof el?.showModal !== 'function') { ev?.preventDefault?.(); closeFn(); return true; }
+  }
   return false;
 }
 function anyModalVisible() {
   return Boolean(calibModalVisible() || document.getElementById('ui_dialog')?.open || document.getElementById('tuning_modal')?.open || document.getElementById('robot_modal')?.open);
 }
 function handleKeydown(ev) {
-  if (ev.key === 'Escape' && closeFallbackModalOnEsc()) return;
+  if (ev.key === 'Escape' && closeFallbackModalOnEsc(ev)) return;
   if (anyModalVisible()) return;
   if (ev.key === 'Escape') { handleEscapeKey(); return; }
   if (isDrawMode(mode)) handleDrawKey(ev);

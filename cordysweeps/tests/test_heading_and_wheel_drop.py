@@ -264,8 +264,9 @@ class HeadingAndWheelDropTests(unittest.TestCase):
             ok2, attempts2 = drv2._lidar_dock_servo()
         self.assertFalse(ok2)
         self.assertEqual(attempts2, 1)
-        self.assertEqual(len(sent2), 1)
+        self.assertEqual(len(sent2), 2)
         self.assertTrue(sent2[0].startswith("#DOCK_BACK "))
+        self.assertEqual(sent2[1], "#STOP_WHEELS")
 
 
 if __name__ == "__main__":

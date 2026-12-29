@@ -58,7 +58,7 @@ def _make_base_driver():
         bumper_ev=ev_bump,
         uart_fault_ev=ev_uart,
         _send_line=lambda line: sent.append(line),
-        _send_move_m=lambda dist, spd: sent.append(f"#MOVE {int(round(dist * 1000))} {int(round(spd * 1000))}"),
+        _send_move_m=lambda dist, spd, **_kw: sent.append(f"#MOVE {int(round(dist * 1000))} {int(round(spd * 1000))}"),
         _wait_fresh_scan=lambda timeout=2.0: None,
         _measure_dock_walls=lambda _scan: None,
         _front_corner_tight=lambda _scan: True,
@@ -121,6 +121,7 @@ class InterlockAndUndockSafetyTests(unittest.TestCase):
         drv._escape_ready = lambda: BumperSensorsMixin._escape_ready(drv)
         drv._wait_escape_ev = lambda ev, timeout_s: BumperSensorsMixin._wait_escape_ev(drv, ev, timeout_s)
         drv._sidestep_turn_sign = lambda: PathEventsMixin._sidestep_turn_sign(drv)
+        drv._sidestep_backup_and_rot = lambda r, t: PathEventsMixin._sidestep_backup_and_rot(drv, r, t)
         BumperTapActionsMixin._back_and_rotate(drv, 0.05, True, 0.4)
         BumperTapActionsMixin._hazard_single_step(drv, 0.12)
         BumperTapActionsMixin._rotate_away_front_bump(drv, 2)
@@ -291,6 +292,75 @@ class InterlockAndUndockSafetyTests(unittest.TestCase):
             self.assertEqual(DockControllerMixin._eval_dock_backup_result(drv, 1, True, (0.0, 0.0, 0.0)), "fail")
         drv._dock_no_motion_detected.assert_not_called()
         mock_sleep.assert_not_called()
+
+    def test_escape_rotate_and_trim_and_move_reject_snag(self):
+        from driver.bumper_sensors import BumperSensorsMixin
+        from driver.corner_rotate import CornerRotateMixin
+        drv = _make_base_driver()
+        drv._make_turn_room = lambda *_a: None
+        drv._escape_ready = lambda: True
+        drv._escape_turn_ready = lambda: True
+        drv.snag_ev.set()
+        drv.stalled_ev.set()
+        drv.bumper_ev.set()
+        seen = {}
+        drv._wait_motion_ev = lambda _ev, _t, **kw: (seen.update(kw), "stalled")[1]
+        drv._wait_escape_ev = lambda ev, t, stop_on_bumper=False: BumperSensorsMixin._wait_escape_ev(drv, ev, t, stop_on_bumper=stop_on_bumper)
+        self.assertFalse(BumperSensorsMixin._rotate_for_escape(drv, 0.5, {0: 1.0}, False, False))
+        self.assertFalse(drv.snag_ev.is_set() or drv.stalled_ev.is_set() or drv.bumper_ev.is_set())
+        self.assertTrue(seen.get("stop_on_bumper"))
+        drv._send_rotate_uart_retry = lambda *_a: "snag"
+        self.assertEqual(CornerRotateMixin._run_trim_rotate(drv, 1.0, 0.2, True)["status"], "snag")
+        drv._wait_motion_ev = lambda *_a, **_kw: "snag"
+        self.assertFalse(MotionPrimitivesMixin._run_move_primitive_body(drv, 0.1, 0.06, False, False)["success"])
+        drv.snag_ev.set()
+        drv._ir_snag_or_stall = lambda: MotionPrimitivesMixin._ir_snag_or_stall(drv)
+        self.assertEqual(MotionPrimitivesMixin._ir_wall_abort(drv, 200.0), "snag")
+
+    def test_confirmed_obs_and_pre_turn_and_edge_hold_abort_guards(self):
+        from driver.corner_rotate import CornerRotateMixin
+        drv = _make_base_driver()
+        drv._send_back_wait = lambda *_a: False
+        drv._rotate_away_front_bump = MagicMock()
+        drv._maybe_set_edge_hold = lambda *_a: None
+        drv._clear_costmaps = lambda **_kw: None
+        BumperTapActionsMixin._exec_confirmed_obs_action(drv, {"bmask": 4, "consec": 1, "local_tap_count": 0, "max_back": 0.1, "x": 0.0, "y": 0.0})
+        drv._rotate_away_front_bump.assert_not_called()
+        drv2 = _make_base_driver()
+        drv2.kinematics = {}
+        drv2._front_corner_tight = lambda *_a, **_kw: True
+        drv2._rear_clear_for_turn_back = lambda: True
+        drv2._wait_motion_ev = lambda *_a, **_kw: "snag"
+        drv2._abort_status = lambda: None
+        drv2._run_pre_turn_backup = lambda: CornerRotateMixin._run_pre_turn_backup(drv2)
+        self.assertFalse(CornerRotateMixin._maybe_back_before_rotate(drv2, 0.5))
+        drv3 = _make_base_driver()
+        drv3.motion_profile = "edge"
+        drv3._edge_hold_next_m = 0.4
+        drv3._ev_abort_status = lambda: "aborted"
+        self.assertEqual(PathEventsMixin._flush_edge_hold_and_send(drv3, {}, [], lambda: True), "aborted")
+        self.assertEqual(drv3._sent, [])
+
+    def test_undock_snag_no_stop_dock_wheel_drop_and_spin_obstacle(self):
+        from driver.dock_controller_helpers import dock_abort_if_unengaged, send_and_wait_undock_move
+        from driver.localization_helpers import clear_spin_ev, wait_spin_ev
+        drv = _make_base_driver()
+        drv.snag_ev.set()
+        drv._wait_motion_ev = lambda *_a, **_kw: "snag"
+        self.assertIn("snag", send_and_wait_undock_move(drv))
+        self.assertNotIn("#STOP", drv._sent)
+        res = SimpleNamespace(success=True, message="")
+        drv.wheel_drops = True
+        self.assertTrue(dock_abort_if_unengaged(drv, res))
+        self.assertFalse(res.success)
+        drv2 = _make_base_driver()
+        drv2.obstacle_ev.set()
+        clear_spin_ev(drv2, drv2.move_done_ev)
+        self.assertFalse(drv2.obstacle_ev.is_set())
+        seen = {}
+        drv2._wait_motion_ev = lambda _ev, _t, **kw: (seen.update(kw), "touch")[1]
+        self.assertFalse(wait_spin_ev(drv2, drv2.move_done_ev, 4.0, stop_on_obstacle=True))
+        self.assertTrue(seen.get("stop_on_obstacle"))
 
 
 if __name__ == "__main__":

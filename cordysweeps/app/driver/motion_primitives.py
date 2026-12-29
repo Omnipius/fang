@@ -71,7 +71,7 @@ class MotionPrimitivesMixin:
         return self._check_obstacle_interrupt(stop_on_obstacle, stop_on_bumper)
 
     def _check_abort_flags(self):
-        if not self.engaged or self.wheel_drops:
+        if not self.engaged or self.wheel_drops or getattr(self, "sock", object()) is None:
             return "fault"
         if self.goal_cancel_ev.is_set():
             self._send_line("#STOP_WHEELS")
@@ -120,7 +120,7 @@ class MotionPrimitivesMixin:
         spd_mms = int(round(max(0.05, float(speed_mps)) * 1000.0))
         proto = int((getattr(self, "bridge_caps", None) or {}).get("proto", 1))
         suffix = " 1" if (allow_rear_touch and proto >= 3) else ""
-        self._send_line(f"#MOVE {dist_mm} {spd_mms}{suffix}")
+        return bool(self._send_line(f"#MOVE {dist_mm} {spd_mms}{suffix}"))
 
     def _move_reverse_with_ir_falloff(self, d_m: float, spd: float, zero: float) -> dict:
         from chassis_geom import normalize_wall_sensor
@@ -134,14 +134,25 @@ class MotionPrimitivesMixin:
             return {"success": True, "status": "no_wall_skip_backup"}
         self.move_done_ev.clear()
         self.stalled_ev.clear()
+        self.snag_ev.clear()
+        self.obstacle_ev.clear()
+        self.bumper_ev.clear()
         self._send_move_m(d_m, spd)
         res_st = self._wait_ir_falloff_loop(max(3.5, abs(d_m) / spd + 2.5), zero + 125.0)
-        return {"success": res_st not in ("cancelled", "fault"), "status": res_st}
+        return {"success": res_st not in ("cancelled", "fault", "snag"), "status": res_st}
 
-    def _ir_wall_abort(self, max_ws_mm: float):
+    def _ir_snag_or_stall(self):
         if self.stalled_ev.is_set():
             self.stalled_ev.clear()
             return "stalled"
+        if self.snag_ev.is_set():
+            self.snag_ev.clear()
+            return "snag"
+        return None
+
+    def _ir_wall_abort(self, max_ws_mm: float):
+        if (hit := self._ir_snag_or_stall()) is not None:
+            return hit
         if self.move_done_ev.is_set():
             return "move_done"
         ws = self.wall_sensor_mm
@@ -191,7 +202,7 @@ class MotionPrimitivesMixin:
         self._send_move_m(d_m, spd, allow_rear_touch=allow_rear_touch)
         tout = max(3.5, abs(d_m) / spd + 2.5)
         st_m = self._wait_motion_ev(self.move_done_ev, tout, stop_on_obstacle=bool(stop_on_obstacle))
-        return {"success": st_m not in ("cancelled", "fault"), "status": st_m}
+        return {"success": st_m not in ("cancelled", "fault", "snag"), "status": st_m}
 
     def execute_move_primitive(
         self, dist_m: float, speed_mps: float = 0.06,
@@ -285,7 +296,7 @@ class MotionPrimitivesMixin:
         post_front_gap = self._measure_post_creep_gap(crept_m, pre_front_gap, t_front)
         rec_back_m = self._recommended_corner_back(corner_r, d_front_x, post_front_gap)
         return {
-            "success": st_c not in ("cancelled", "fault"), "crept_m": round(crept_m, 3),
+            "success": st_c not in ("cancelled", "fault", "snag"), "crept_m": round(crept_m, 3),
             "front_gap_m": round(post_front_gap, 4), "recommended_back_m": round(rec_back_m, 3),
             "status": st_c,
         }

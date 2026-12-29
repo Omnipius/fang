@@ -73,19 +73,23 @@ class CornerRotateMixin:
         t_rear = turret_extent_rear_m(getattr(self, "kinematics", None))
         return self._rear_vals_min(self.last_ranges, lo, hi) > (t_rear + 0.16) and (time.monotonic() - float(getattr(self, "_last_rear_collision_ts", 0.0))) >= 30.0
 
-    def _maybe_back_before_rotate(self, pre_err: float):
+    def _run_pre_turn_backup(self) -> bool:
+        self.get_logger().info("[TURN_CLEAR] Front corner tight -> backing 65mm before rotation")
+        self.move_done_ev.clear(); self.stalled_ev.clear(); self.snag_ev.clear()
+        self._send_move_m(-0.065, 0.06)
+        st_b = self._wait_motion_ev(self.move_done_ev, 3.5)
+        if st_b in ("cancelled", "fault", "snag") or self._abort_status() is not None:
+            return False
+        self._stationary_pose_fix("pre_turn_clear")
+        return True
+
+    def _maybe_back_before_rotate(self, pre_err: float) -> bool:
         kin = getattr(self, "kinematics", None) or {}
         d_fx, d_hw = chassis_front_x_m(kin), chassis_half_w_m(kin)
         thresh = max(0.20, math.hypot(d_fx, d_hw) + 0.028)
         if not self._front_corner_tight(thresh, turn_rad=pre_err) or not self._rear_clear_for_turn_back():
-            return
-        self.get_logger().info("[TURN_CLEAR] Front corner tight -> backing 65mm before rotation")
-        self.move_done_ev.clear()
-        self.stalled_ev.clear()
-        self.snag_ev.clear()
-        self._send_move_m(-0.065, 0.06)
-        self._wait_motion_ev(self.move_done_ev, 3.5)
-        self._stationary_pose_fix("pre_turn_clear")
+            return True
+        return self._run_pre_turn_backup()
 
     def _back_after_rotate_bump(self, back_m: float, wait_s: float):
         if back_m < 0.010:
@@ -126,7 +130,7 @@ class CornerRotateMixin:
     def _run_trim_rotate(self, tyaw: float, post_err: float, is_clean: bool):
         self.get_logger().info(f"[TURN_TRIM] post_err={math.degrees(post_err):+.1f}deg -> fine rotate to {math.degrees(tyaw):+.1f}deg")
         st_t = self._send_rotate_uart_retry(tyaw, 5.0, "Re-issuing fine trim after UART recovery")
-        if st_t in ("cancelled", "fault", "bumper", "stalled", "timeout"):
+        if st_t in ("cancelled", "fault", "snag", "bumper", "stalled", "timeout"):
             return {"success": False, "status": st_t}
         if abs(post_err) > math.radians(6.0 if is_clean else 4.0):
             time.sleep(0.12)
@@ -191,16 +195,21 @@ class CornerRotateMixin:
             return ab
         return {"success": True, "status": st_r, "final_err_deg": round(math.degrees(wrap_angle(tyaw - float(self.amcl_pose[2]))), 1)}
 
+    def _pre_turn_backup_err(self, pre_err: float):
+        if self._maybe_back_before_rotate(pre_err):
+            return None
+        return self._abort_status() or {"success": False, "status": "snag"}
+
     def _execute_rotate_body(self, target_yaw: float, wait_scan: bool) -> dict:
         tyaw = wrap_angle(float(target_yaw))
         self._stop_and_pre_fix(wait_scan)
-        ab = self._abort_status()
-        if ab is not None:
+        if (ab := self._abort_status()) is not None:
             return ab
         pre_err = wrap_angle(tyaw - float(self.amcl_pose[2]))
         if abs(pre_err) <= math.radians(2.5):
             return {"success": True, "status": "already_aligned", "err_deg": round(math.degrees(pre_err), 1)}
-        self._maybe_back_before_rotate(pre_err)
+        if (err := self._pre_turn_backup_err(pre_err)) is not None:
+            return err
         st_r, ab = self._run_rotate_with_retries(tyaw)
         return ab if ab is not None else self._finish_rotate_result(tyaw, st_r, wait_scan)
 

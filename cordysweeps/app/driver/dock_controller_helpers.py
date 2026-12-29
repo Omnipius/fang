@@ -165,14 +165,20 @@ def undock_abort_reason(owner) -> str:
     return "Wheel extended (pickup/drop) active" if getattr(owner, "wheel_drops", False) else _undock_ready_err(owner)
 
 
+def _dock_unengaged_msg(owner) -> str:
+    if getattr(owner, "wheel_drops", False):
+        return "Wheel extended (pickup/drop) active"
+    return "" if (owner.engaged and owner.auto_mode and owner.sock) else "Engage robot first"
+
+
 def dock_abort_if_unengaged(owner, res) -> bool:
     if getattr(getattr(owner, "backend", None), "uses_nav2_controller", False):
         res.success, res.message = False, "Dock not supported on ros2_cmd_vel backend"
         return True
-    if owner.engaged and owner.auto_mode and owner.sock:
-        return False
-    res.success, res.message = False, "Engage robot first"
-    return True
+    if (msg := _dock_unengaged_msg(owner)):
+        res.success, res.message = False, msg
+        return True
+    return False
 
 
 def _dock_snap_goal_busy(node) -> bool:
@@ -235,16 +241,30 @@ def prepare_undock_wait(drv) -> None:
         ce.clear()
     drv.dock_result = None
     drv.move_done_ev.clear()
+    for name in ("stalled_ev", "snag_ev", "bumper_ev"):
+        clear_named_ev(drv, name)
+
+
+def _undock_status_err(st: str) -> str:
+    if st == "done":
+        return ""
+    return "Undock move timed out" if st == "timeout" else f"Undock aborted: {st}"
+
+
+def _wait_undock_motion(drv) -> str:
+    if hasattr(drv, "_wait_motion_ev"):
+        return _undock_status_err(drv._wait_motion_ev(drv.move_done_ev, 10.0))
+    if not drv.move_done_ev.wait(timeout=10.0):
+        drv._send_line("#STOP")
+        return "Undock move timed out"
+    return ""
 
 
 def send_and_wait_undock_move(drv) -> str:
     prepare_undock_wait(drv)
     if drv._send_line("#MOVE 340 120") is False:
         return "Undock aborted: robot disconnected"
-    if not drv.move_done_ev.wait(timeout=10.0):
-        drv._send_line("#STOP")
-        return "Undock move timed out"
-    return ""
+    return _wait_undock_motion(drv)
 
 
 def _on_dock_pwr(drv) -> bool:

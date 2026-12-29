@@ -488,7 +488,10 @@ class MissionStripesMixin:
         return ensure_dock_engaged_impl(self, rs, self._finalize_remap_save)
 
     def _maybe_final_dock(self, rs: dict):
-        if not can_final_dock(rs, self.cancel_ev.is_set(), bool(self.mgr.latest_status.get("wheel_drops")), mgr=self.mgr):
+        wheel_drops = bool(self.mgr.latest_status.get("wheel_drops"))
+        if not can_final_dock(rs, self.cancel_ev.is_set(), wheel_drops, mgr=self.mgr):
+            if rs.get("remap_mode") and rs.get("final_state") in ("done", "partial_low_batt"):
+                from web.mission_stripes_helpers import finalize_remap_skipped_dock; finalize_remap_skipped_dock(self, rs, wheel_drops)
             return
         if not self._ensure_dock_engaged(rs):
             return

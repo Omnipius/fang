@@ -382,11 +382,20 @@ class BumperSensorsMixin:
             return "D-corner tight before escape rotation -> pulling forward 90mm first", "#MOVE 90 70"
         return None, None
 
-    def _wait_escape_ev(self, ev, timeout_s: float) -> bool:
+    def _wait_escape_ev(self, ev, timeout_s: float, stop_on_bumper: bool = False) -> bool:
         if hasattr(self, "_wait_motion_ev"):
-            return self._wait_motion_ev(ev, timeout_s) not in ("cancelled", "fault", "snag") and self._escape_ready()
-        ev.wait(timeout=timeout_s)
-        return self._escape_ready()
+            return self._wait_motion_ev(ev, timeout_s, stop_on_bumper=stop_on_bumper) == "done" and self._escape_ready()
+        ok = bool(ev.wait(timeout=timeout_s))
+        if not ok:
+            self._send_line("#STOP_WHEELS")
+        return ok and self._escape_ready()
+
+    def _send_turn_room_cmd(self, cmd: str) -> None:
+        self.move_done_ev.clear()
+        self.stalled_ev.clear()
+        self.snag_ev.clear()
+        if self._send_line(cmd) is not False and self._wait_escape_ev(self.move_done_ev, 4.0):
+            self._wait_fresh_scan(timeout=2.0)
 
     def _make_turn_room(self, sector_min: dict, bumped_front: bool, recent_rear: bool):
         if not self._escape_ready() or not self._front_corner_tight(None):
@@ -395,12 +404,7 @@ class BumperSensorsMixin:
         if cmd is None:
             return
         self.get_logger().info(msg)
-        self.move_done_ev.clear()
-        self.stalled_ev.clear()
-        self.snag_ev.clear()
-        self._send_line(cmd)
-        if self._wait_escape_ev(self.move_done_ev, 4.0):
-            self._wait_fresh_scan(timeout=2.0)
+        self._send_turn_room_cmd(cmd)
 
     @staticmethod
     def _escape_back_blocked(prefer_back: bool, recent_rear: bool, rear_min: float, min_rear: float = 0.30) -> bool:
@@ -417,7 +421,8 @@ class BumperSensorsMixin:
         self.move_done_ev.clear()
         self.stalled_ev.clear()
         self.snag_ev.clear()
-        self._send_line(cmd)
+        if self._send_line(cmd) is False:
+            return
         ok = self._wait_escape_ev(self.move_done_ev, timeout_s)
         self.last_bump_event_mask = 0
         if ok:
@@ -438,8 +443,12 @@ class BumperSensorsMixin:
         if not self._escape_turn_ready():
             return False
         self.rotate_done_ev.clear()
-        self._send_line(f"#ROTATE_REL {rel:.4f}")
-        return self._wait_escape_ev(self.rotate_done_ev, 5.0)
+        self.stalled_ev.clear()
+        self.snag_ev.clear()
+        self.bumper_ev.clear()
+        if self._send_line(f"#ROTATE_REL {rel:.4f}") is False:
+            return False
+        return self._wait_escape_ev(self.rotate_done_ev, 5.0, stop_on_bumper=True)
 
     def _escape_turn_allowed(self, rel: float, sector_min: dict, bumped_front: bool, recent_rear: bool) -> bool:
         if abs(rel) > 0.15 and not self._rotate_for_escape(rel, sector_min, bumped_front, recent_rear):

@@ -4,6 +4,7 @@
 """Guided 4-step robot kinematics calibration, persistence, and #GEOM formatting."""
 
 import json
+import math
 import os
 import socket
 import threading
@@ -15,8 +16,7 @@ from kinematics_calibrator_helpers import (
     apply_env_kinematics_defaults, coerce_kin_field, coerce_value, draft_half_w_mm, drain_socket_once,
     esphome_http_switch, esphome_http_switch_enabled, format_geom2_fields, lds_tuple_valid, mirror_json_atomic,
     parse_kv_entry, read_wall_sensor_sample, recv_chunk_into, require_wheel_positions, resolved_kin_paths,
-    safe_send_close_cmd, sync_derived_turret_dims, try_connect_once, try_load_json_file,
-    wall_lds_mm_window,
+    safe_send_close_cmd, sync_derived_turret_dims, try_connect_once, try_load_json_file, wall_lds_mm_window,
 )
 from spin_solver import (
     _best_fit_transform_2d,
@@ -399,7 +399,8 @@ class KinematicsCalibrator:
 
     def _advance_spin_if_more(self, sock, buf, step: int):
         if step < 12:
-            self._send_cmd(sock, buf, "SetMotor LWheelDist -67 RWheelDist 67 Speed 55")
+            step_mm = max(25, min(140, int(round(float(load_kinematics().get("wheel_base_m", 0.2555)) * math.pi * 1000.0 / 12.0))))
+            self._send_cmd(sock, buf, f"SetMotor LWheelDist -{step_mm} RWheelDist {step_mm} Speed 55")
             if self.cancel_ev.wait(timeout=2.4):
                 raise RuntimeError("Calibration cancelled by user")
 

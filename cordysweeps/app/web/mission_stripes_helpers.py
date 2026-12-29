@@ -163,6 +163,39 @@ def ensure_dock_engaged_impl(runner, rs: dict, remap_save_fn) -> bool:
     return False
 
 
+def _checkpoint_remap_safe(mgr) -> None:
+    if not hasattr(mgr, "checkpoint_mapping"):
+        return
+    try:
+        mgr.checkpoint_mapping(tag="skipped_dock")
+    except Exception:
+        pass
+
+
+def _disengage_remap_safe(mgr) -> None:
+    if not mgr.is_running():
+        return
+    try:
+        mgr.call_driver("POST", "/internal/disengage", timeout=15.0)
+    except Exception:
+        pass
+
+
+def finalize_remap_skipped_dock(runner, rs: dict, wheel_drops: bool) -> None:
+    if wheel_drops:
+        rs["final_state"] = "fault"
+        rs["final_msg"] = f"{rs['final_msg']} — wheel drop prevented docking"
+        _checkpoint_remap_safe(runner.mgr)
+        return
+    if rs.get("remap_auto_save") and rs.get("entered_any_zone") and not runner.cancel_ev.is_set():
+        finalize_remap_undocked_save(runner.mgr, rs, "dock skipped")
+        return
+    _checkpoint_remap_safe(runner.mgr)
+    rs["preserve_remap_stack"] = True
+    _disengage_remap_safe(runner.mgr)
+    rs["final_msg"] = f"{rs['final_msg']} (dock skipped; remap checkpointed)"
+
+
 def try_commit_furniture_impl(mgr) -> bool:
     try:
         mgr.call_driver("POST", "/internal/live_env/commit_furniture", {}, timeout=8.0)

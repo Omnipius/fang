@@ -381,12 +381,16 @@ def append_spin_step(steps: list, i: int, cum_th: float, wb_mm: float, scan_pts:
     steps.append({"step": i, "left_mm": -d_mm, "right_mm": d_mm, "scan": scan_pts})
 
 
+def _store_ready_for_cal() -> tuple:
+    from robot_tuning_env import active_robot_backend_state
+    _bk, err = active_robot_backend_state()
+    return (False, err) if err else (True, "")
+
+
 def driver_ready_for_cal(driver) -> tuple:
     if not (getattr(driver, "engaged", False) and getattr(driver, "auto_mode", False) and getattr(driver, "sock", None)):
         return False, "Engage robot first"
-    if getattr(driver, "wheel_drops", False):
-        return False, "Wheel drop active"
-    return True, ""
+    return (False, "Wheel drop active") if getattr(driver, "wheel_drops", False) else _store_ready_for_cal()
 
 
 def bumper_dict_to_bits(bumpers: dict) -> dict:

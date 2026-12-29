@@ -5088,5 +5088,45 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   sameRes();
   await Promise.all([srOpen, srResync]);
   assert.match(srCtx.getEl('toast_txt').innerText, /Tuning saved\./);
+  // Native openCalib double-call does not throw InvalidStateError
+  const ndCtx = loadAppSandbox(() => Promise.resolve({ ok: true, json: async () => ({ success: true }) }));
+  const ndCal = ndCtx.getEl('calib_modal');
+  ndCal.open = true;
+  ndCal.showModal = () => { throw new Error('InvalidStateError'); };
+  assert.doesNotThrow(() => ndCtx.sandbox.openCalib());
+  // Non-native calib_modal starts hidden on empty display and opens with data-fallback-open
+  const fb3 = loadAppSandbox(() => Promise.resolve({ ok: true, json: async () => ({ success: true }) }));
+  const fbCal = fb3.getEl('calib_modal');
+  fbCal.open = undefined; fbCal.showModal = undefined; fbCal.close = undefined;
+  fbCal.style = { display: '' };
+  assert.equal(fb3.sandbox.calibModalVisible(), false);
+  fb3.sandbox.openCalib();
+  assert.equal(fbCal.style.display, 'block');
+  assert.equal(fb3.sandbox.calibModalVisible(), true);
+  // closeFallbackModalOnEsc leaves ui_dialog in charge when open above fallback calib_modal
+  fb3.getEl('ui_dialog').open = true;
+  assert.equal(fb3.sandbox.closeFallbackModalOnEsc({ key: 'Escape' }), false);
+  assert.equal(fbCal.style.display, 'block');
+  // syncClosedTuningToast passes ok=false when loadRobots fails after manual close
+  const scCtx = loadAppSandbox(() => Promise.resolve({ ok: false, status: 500, json: async () => ({ error: 'boom' }) }));
+  vm.runInContext(`tuningRobotId = ''; tuningModalEpoch = 1;`, scCtx.sandbox);
+  scCtx.getEl('tuning_modal').open = true;
+  const scP = scCtx.sandbox.syncClosedTuningToast('bot_a', 'Tuning saved.');
+  scCtx.getEl('tuning_modal').open = false;
+  await scP;
+  assert.match(scCtx.getEl('toast_txt').innerText, /Could not refresh robot list/);
+  // applyRobotSaveRes refreshes meta on deferred same-robot commit; lastTuningOpenFailEp starts at -1
+  const rmCtx = loadAppSandbox(() => Promise.resolve({ ok: true, json: async () => ({ success: true, active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d3_d7' }], tuning_schema: [] }) }));
+  assert.equal(vm.runInContext('lastTuningOpenFailEp', rmCtx.sandbox), -1);
+  let metaHit = false;
+  rmCtx.sandbox.maybeRefreshActiveMeta = () => { metaHit = true; };
+  vm.runInContext(`robotsData = { active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A', model: 'neato_d3_d7' }], tuning_schema: [] }; activeRobotsLoadSeq = 2;`, rmCtx.sandbox);
+  rmCtx.sandbox.applyRobotSaveRes({ success: true, active_robot: 'bot_a', robots: [{ id: 'bot_a', name: 'A2', model: 'neato_d3_d7' }], tuning_schema: [] }, 'bot_a', 1, true, 0);
+  assert.equal(metaHit, true);
+  // applyOpenedTuning populates empty-state hint when tuning load fails with empty schema
+  const aoCtx = loadAppSandbox(() => Promise.resolve({ ok: true, json: async () => ({ success: true }) }));
+  aoCtx.getEl('tuning_body').children = []; aoCtx.getEl('tuning_body').childNodes = [];
+  aoCtx.sandbox.applyOpenedTuning({ _err: 'corrupt' }, { id: 'bot_a', name: 'Alpha' });
+  assert.ok(aoCtx.getEl('tuning_body').children.length > 0);
   }
 });

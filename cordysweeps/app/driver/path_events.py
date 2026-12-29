@@ -92,16 +92,19 @@ class PathEventsMixin:
         r_min, r_max = float(getattr(self, "lds_min_range_m", 0.16)), float(getattr(self, "lds_max_range_m", 5.05))
         return 1.0 if self._min_lidar_sector(self.last_ranges, 20, 75, r_min, r_max) >= self._min_lidar_sector(self.last_ranges, 285, 340, r_min, r_max) else -1.0
 
+    def _run_sidestep_rot(self, turn_sign: float) -> bool:
+        self.rotate_done_ev.clear(); self.stalled_ev.clear(); self.snag_ev.clear(); self.bumper_ev.clear()
+        self._send_line(f"#ROTATE_REL {0.1047 * turn_sign:.4f}")
+        return self._wait_motion_ev(self.rotate_done_ev, 4.0, stop_on_bumper=True) not in ("cancelled", "fault", "snag")
+
+    def _sidestep_backup_and_rot(self, rear_ok_back: float, turn_sign: float) -> bool:
+        return bool(self._send_back_wait(min(0.035, rear_ok_back), 3.0) and not self._recovery_aborted() and self._run_sidestep_rot(turn_sign))
+
     def _edge_obstacle_sidestep(self, ps: dict, rear_ok_back: float) -> tuple:
         turn_sign = self._sidestep_turn_sign()
         obs_hold, obs_lat = (0.35, 0.045 * turn_sign) if ps["consec_obstacles"] == 1 else (0.55, 0.080 * turn_sign)
-        if not self._send_back_wait(min(0.035, rear_ok_back), 3.0) or self._recovery_aborted():
+        if not self._sidestep_backup_and_rot(rear_ok_back, turn_sign):
             return ([], False)
-        self.rotate_done_ev.clear()
-        self.stalled_ev.clear()
-        self.snag_ev.clear()
-        self._send_line(f"#ROTATE_REL {0.1047 * turn_sign:.4f}")
-        self._wait_motion_ev(self.rotate_done_ev, 4.0)
         self._wait_fresh_scan(timeout=1.5)
         pts2 = self._build_stripe_line_path(ps["ls_xy"], (ps["x"], ps["y"]), hold_offset_m=obs_hold, lateral_shift_m=obs_lat)
         self._edge_hold_next_m = obs_hold
@@ -110,18 +113,23 @@ class PathEventsMixin:
     def _edge_sidestep_ready(self, ps: dict, front_min: float, t_front: float) -> bool:
         return bool(self.motion_profile == "edge" and (not ps["has_yaw"]) and front_min > (t_front + 0.12) and ps["consec_obstacles"] <= 2 and ps["ls_xy"])
 
+    def _bypass_step_ok(self, consec: int, rear_ok_back: float) -> bool:
+        ok = self._send_back_wait(min(0.060, rear_ok_back), 3.0) if consec == 2 else self._escape_open_space(prefer_back=True)
+        return bool(ok) or not self._bypass_halted()
+
+    def _run_bypass_maneuver(self, consec: int, rear_ok_back: float) -> bool:
+        if consec == 1:
+            return bool(self._send_back_wait(min(0.045, rear_ok_back), 3.0)) or not self._bypass_halted()
+        if not self._bypass_step_ok(consec, rear_ok_back):
+            return False
+        self._clear_costmaps()
+        return True
+
     def _obstacle_bypass_path(self, ps: dict, front_min: float, t_front: float, rear_ok_back: float) -> tuple:
         if self._edge_sidestep_ready(ps, front_min, t_front):
             return self._edge_obstacle_sidestep(ps, rear_ok_back)
-        consec = ps["consec_obstacles"]
-        if consec == 1:
-            self._send_back_wait(min(0.045, rear_ok_back), 3.0)
-        elif consec == 2:
-            self._send_back_wait(min(0.060, rear_ok_back), 3.0)
-            self._clear_costmaps()
-        else:
-            self._escape_open_space(prefer_back=True)
-            self._clear_costmaps()
+        if not self._run_bypass_maneuver(ps["consec_obstacles"], rear_ok_back):
+            return ([], False)
         self._wait_fresh_scan(timeout=2.0)
         return self._plan_with_recovery(ps["x"], ps["y"], ps["yaw"], allow_goal_nudge=ps["allow_goal_nudge"]), False
 
@@ -189,12 +197,16 @@ class PathEventsMixin:
         self._reset_after_replan(ps, pts2, pts2_ideal, False, 1.0, 8.5)
         return self._flush_edge_hold_and_send(ps, pts2, abort_check)
 
+    def _bypass_halted(self) -> bool:
+        ab_fn = getattr(self, "_recovery_aborted", None)
+        return bool((callable(ab_fn) and ab_fn()) or getattr(self, "_last_recovery_snag", False))
+
     def _flush_edge_hold_and_send(self, ps: dict, pts2: list, abort_check):
+        if abort_check():
+            return self._ev_abort_status()
         if self.motion_profile == "edge" and getattr(self, "_edge_hold_next_m", 0.0) > 0.0:
             self._send_line(f"#EDGE_HOLD {self._edge_hold_next_m:.2f}")
             self._edge_hold_next_m = 0.0
-        if abort_check():
-            return self._ev_abort_status()
         self._send_path_ps(pts2, ps)
         return None
 

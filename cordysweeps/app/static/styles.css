@@ -129,6 +129,8 @@ button.ok{background:var(--ok);border-color:var(--ok-border);color:#f8fafc}
 button.warn{background:var(--warn);border-color:var(--warn-border);color:#fef3c7}
 button.danger{background:var(--danger);border-color:var(--danger-border);color:#fee2e2}
 button:disabled,button.active:disabled,button.primary:disabled,button.ok:disabled,button.warn:disabled,button.danger:disabled,input:disabled,select:disabled{background:var(--btn-disabled-bg);color:var(--btn-disabled-text);border-color:var(--btn-disabled-border);cursor:not-allowed}
+input[type="checkbox"]:disabled{opacity:0.55}
+.tuning-row:has(input:disabled)>label{color:var(--muted);cursor:not-allowed}
 button.busy:disabled{cursor:wait}
 button.sm{padding:4px 8px;font-size:11px}
 button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible,canvas:focus-visible,.item.selectable:focus-visible,.item.selectable>.row-lbl:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
@@ -205,6 +207,7 @@ details.sec>summary::-webkit-details-marker{display:none}
 input[type=text]{background:var(--panel-alt);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:5px 8px;font-size:12px}
 .sub{font-size:11px;color:var(--muted);margin-top:4px}
 .modal-dlg{background:var(--panel);color:var(--text);border:1px solid var(--accent);border-radius:12px;padding:14px;width:min(640px,94vw);max-height:90vh;overflow:auto;font-size:12px}
+dialog.modal-dlg:not([open]):not([data-fallback-open="1"]){display:none}
 .modal-dlg::backdrop{background:rgba(0,0,0,0.6)}
 .small-dlg{width:min(380px,92vw)}
 .dlg-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px}

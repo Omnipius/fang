@@ -288,6 +288,45 @@ class RobotBackendAndEnvDefaultsTests(unittest.TestCase):
                     cal._apply_and_persist_cal(SimpleNamespace(), {}, {"wheel_base_m": 0.25}, {})
                 mock_restore.assert_called_once()
 
+    def test_remap_skipped_dock_ros2_http_switch_and_spin_scaling(self):
+        import tempfile
+        import threading
+        from unittest.mock import MagicMock
+        from driver.auto_calibrator_helpers import driver_ready_for_cal
+        from kinematics_calibrator import KinematicsCalibrator
+        from web import config as wcfg, mission_stripes_helpers as msh
+        mgr = SimpleNamespace(checkpoint_mapping=MagicMock(), is_running=lambda: True, call_driver=MagicMock(), save_mapping=MagicMock(return_value={"success": True}))
+        runner = SimpleNamespace(mgr=mgr, cancel_ev=threading.Event())
+        rs_wd = {"final_state": "partial_low_batt", "final_msg": "low batt", "remap_mode": True}
+        msh.finalize_remap_skipped_dock(runner, rs_wd, True)
+        self.assertEqual(rs_wd["final_state"], "fault")
+        mgr.checkpoint_mapping.assert_called_once()
+        rs_as = {"final_state": "done", "final_msg": "ok", "remap_mode": True, "remap_auto_save": True, "entered_any_zone": True}
+        msh.finalize_remap_skipped_dock(runner, rs_as, False)
+        mgr.save_mapping.assert_called_once()
+        rs_ck = {"final_state": "partial_low_batt", "final_msg": "low batt", "remap_mode": True, "remap_auto_save": False}
+        msh.finalize_remap_skipped_dock(runner, rs_ck, False)
+        self.assertTrue(rs_ck["preserve_remap_stack"])
+        mgr.call_driver.assert_called_once()
+        ros2_mgr = SimpleNamespace(_robot_target_synced=True, robot_backend="ros2_cmd_vel", robot_host="10.0.0.9", robot_port=9100, bridge_switch_entity="")
+        with patch.dict(os.environ, {"NEATO_ESPHOME_HTTP_SWITCH": "1"}, clear=False), patch("kinematics_calibrator_helpers.esphome_http_switch") as mock_http:
+            self.assertTrue(wcfg._turn_bridge_switch_off(MagicMock(), mgr=ros2_mgr))
+            mock_http.assert_not_called()
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "robots.json"), "w", encoding="utf-8") as f:
+                f.write("{bad")
+            with patch.dict(os.environ, {"NEATO_DATA_DIR": tmp}, clear=False):
+                ok, err = driver_ready_for_cal(SimpleNamespace(engaged=True, auto_mode=True, sock=object(), wheel_drops=False))
+                self.assertFalse(ok)
+                self.assertIn("corrupt", err)
+        cal = KinematicsCalibrator("h", 9100, "", "")
+        cal.cancel_ev.wait = lambda timeout=2.4: False
+        sent = []
+        cal._send_cmd = lambda _s, _b, cmd: sent.append(cmd)
+        with patch("kinematics_calibrator.load_kinematics", return_value={"wheel_base_m": 0.30}):
+            cal._advance_spin_if_more(None, None, 0)
+        self.assertEqual(sent, ["SetMotor LWheelDist -79 RWheelDist 79 Speed 55"])
+
 
 if __name__ == "__main__":
     unittest.main()

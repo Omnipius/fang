@@ -157,7 +157,10 @@ class BumperTapActionsMixin:
         self.stalled_ev.clear()
         self.snag_ev.clear()
         self._send_move_m(back_m, 0.06)
-        return self._wait_motion_ev(self.move_done_ev, 3.5) not in ("cancelled", "fault", "snag") and not self._recovery_aborted()
+        res = self._wait_motion_ev(self.move_done_ev, 3.5)
+        if res == "snag":
+            self._last_recovery_snag = True
+        return res not in ("cancelled", "fault", "snag") and not self._recovery_aborted()
 
     def _back_and_rotate(self, back_m: float, do_backup: bool, dyaw: float, rot_timeout: float = 4.5):
         if self._recovery_aborted():
@@ -167,9 +170,10 @@ class BumperTapActionsMixin:
         self.rotate_done_ev.clear()
         self.stalled_ev.clear()
         self.snag_ev.clear()
-        self._send_line(f"#ROTATE_REL {dyaw:.4f}")
-        self._wait_motion_ev(self.rotate_done_ev, rot_timeout)
         self.bumper_ev.clear()
+        self._send_line(f"#ROTATE_REL {dyaw:.4f}")
+        if self._wait_motion_ev(self.rotate_done_ev, rot_timeout, stop_on_bumper=True) == "snag":
+            self._last_recovery_snag = True
 
     def _check_edge_detour(self, pts2: list, ctx: dict, tag: str):
         if self.motion_profile == "edge" and not self._edge_detour_acceptable(pts2, (self.amcl_pose[0], self.amcl_pose[1]), (ctx["x"], ctx["y"]), ctx["ls_xy"]):
@@ -236,6 +240,8 @@ class BumperTapActionsMixin:
             self.snag_ev.clear()
             self._send_move_m(-dist_m, 0.06)
             res = self._wait_motion_ev(self.move_done_ev, timeout_s)
+            if res == "snag":
+                self._last_recovery_snag = True
             return res not in ("cancelled", "fault", "snag") and not self._recovery_aborted()
         return True
 
@@ -310,8 +316,10 @@ class BumperTapActionsMixin:
         self.rotate_done_ev.clear()
         self.stalled_ev.clear()
         self.snag_ev.clear()
+        self.bumper_ev.clear()
         self._send_line(f"#ROTATE_REL {math.radians(25.0 * turn_sign):.4f}")
-        self._wait_motion_ev(self.rotate_done_ev, 4.5)
+        if self._wait_motion_ev(self.rotate_done_ev, 4.5, stop_on_bumper=True) == "snag":
+            self._last_recovery_snag = True
 
     def _exec_terrain_hazard_action(self, ctx: dict) -> tuple:
         self.get_logger().info(f"[TERRAIN_HAZARD_ESCAPE] Backing off terrain hazard/snag (consec={ctx['consec']}) & marking obstacle")
@@ -343,8 +351,10 @@ class BumperTapActionsMixin:
         self.rotate_done_ev.clear()
         self.stalled_ev.clear()
         self.snag_ev.clear()
+        self.bumper_ev.clear()
         self._send_line(f"#ROTATE_REL {rotate_away_delta(bmask):.4f}")
-        self._wait_motion_ev(self.rotate_done_ev, 4.5)
+        if self._wait_motion_ev(self.rotate_done_ev, 4.5, stop_on_bumper=True) == "snag":
+            self._last_recovery_snag = True
 
     def _exec_confirmed_obs_action(self, ctx: dict) -> tuple:
         bmask, consec = ctx["bmask"], ctx["consec"]
@@ -353,8 +363,7 @@ class BumperTapActionsMixin:
         if conf_detour_needed(ctx, self.motion_profile):
             self.get_logger().info(f"[CONFIRMED_OBSTACLE_DETOUR] Persistent confirmed obstacle (consec={consec}) -> escaping & replanning to ({ctx['x']:.2f},{ctx['y']:.2f})")
             self._escape_open_space(prefer_back=True)
-        else:
-            self._send_back_wait(b_dist)
+        elif self._send_back_wait(b_dist):
             self._rotate_away_front_bump(bmask)
         self._clear_costmaps(keep_bumpers=True)
         return True, False, 0.0, 0.0
@@ -406,11 +415,13 @@ class BumperTapActionsMixin:
         return pts2, False
 
     def _exec_non_grazing_recovery(self, ctx: dict, abort_check) -> tuple:
+        self._last_recovery_snag = False
         force_nav2, ec_handled, ec_hold, ec_lat = self._exec_non_grazing_action(ctx)
         if abort_check():
             halt_bumper_wheels(self, bool(self.wheel_drops))
             return (grazing_abort_status(self.wheel_drops), None, False)
-        stop_wheels_if_sock(self)
+        if not (ctx.get("is_snag") or self._last_recovery_snag):
+            stop_wheels_if_sock(self)
         self._wait_fresh_scan(timeout=3.5)
         self._auto_relocalize_if_drifted(force_global=False, allow_wide=False, allow_full_yaw=False)
         rejoin_pts = self._post_bump_rejoin_pts(ctx, force_nav2, ec_handled, ec_hold, ec_lat)
