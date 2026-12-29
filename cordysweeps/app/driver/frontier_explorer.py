@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from chassis_geom import turret_extent_rear_m
+from driver.dock_controller_helpers import dock_hazard_active
 from driver.frontier_explorer_helpers import (
     driver_on_ext_power,
     driver_slam_raw,
@@ -167,7 +168,7 @@ class FrontierExplorer:
             self.driver.execute_move_primitive(-0.08, 0.08, stop_on_obstacle=False)
 
     def _reconnect_allowed(self) -> bool:
-        if self._stop_ev.is_set() or getattr(self.driver, "wheel_drops", False):
+        if self._stop_ev.is_set() or dock_hazard_active(self.driver):
             return False
         return self._reconnect_count < 6 and hasattr(self.driver, "_reconnect_manual_mapping_once")
 
@@ -177,7 +178,7 @@ class FrontierExplorer:
             tr.mark_wide_search()
 
     def _driver_ready_after_reconnect(self) -> bool:
-        return not self._stop_ev.is_set() and not getattr(self.driver, "wheel_drops", False) and bool(getattr(self.driver, "engaged", False) and getattr(self.driver, "sock", None) is not None)
+        return not self._stop_ev.is_set() and not dock_hazard_active(self.driver) and bool(getattr(self.driver, "engaged", False) and getattr(self.driver, "sock", None) is not None)
 
     def _hot_reconnect_once(self, attempt: int):
         _log(self.driver, f"Hot reconnect attempt {attempt}/3 (total={self._reconnect_count + 1}/6)")
@@ -272,7 +273,7 @@ class FrontierExplorer:
             and not self._stop_ev.is_set()
             and bool(getattr(self.driver, "engaged", False))
             and getattr(self.driver, "sock", None) is not None
-            and not bool(getattr(self.driver, "wheel_drops", False))
+            and not dock_hazard_active(self.driver)
         )
 
     def _teardown_explore_sock(self, drv):
@@ -295,7 +296,7 @@ class FrontierExplorer:
         return math.hypot(rx - self.start_pose[0], ry - self.start_pose[1]) <= 0.45
 
     def _ensure_return_link(self) -> bool:
-        if self._stop_ev.is_set() or getattr(self.driver, "wheel_drops", False):
+        if self._stop_ev.is_set() or dock_hazard_active(self.driver):
             return False
         if getattr(self.driver, "engaged", False) and getattr(self.driver, "sock", None) is not None:
             return True

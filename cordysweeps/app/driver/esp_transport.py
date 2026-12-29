@@ -454,7 +454,7 @@ class EspTransportMixin:
         else: self.side_brush_on = False
 
     def _tier2_restore_blocked(self) -> bool:
-        return (not getattr(self, "_tier2_sensors_verified", True)) or int(getattr(self, "ext_pwr", 0) or 0) == 1 or bool(getattr(self, "wheel_drops", False))
+        from driver.dock_controller_helpers import tier2_restore_blocked; return tier2_restore_blocked(self)
 
     def _restore_tier2_motors(self, saved_vac: bool, saved_brush: bool, saved_side_brush: bool = False):
         if self._tier2_restore_blocked(): self.vacuum_on = self.brush_on = self.side_brush_on = False; return
@@ -470,7 +470,7 @@ class EspTransportMixin:
         self.uart_dead_ev.clear()
         self.stalled_ev.clear()
         self.uart_recoveries += 1
-        self.set_motion_profile(saved_profile)
+        if not getattr(self, "cliff_active", False): self.set_motion_profile(saved_profile)
         self._restore_tier2_motors(saved_vac, saved_brush, saved_side_brush)
         self._wait_fresh_scan(timeout=4.0)
         self.publish_initial_pose(saved_amcl[0], saved_amcl[1], saved_amcl[2])

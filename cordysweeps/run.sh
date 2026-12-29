@@ -162,6 +162,9 @@ if [ -f "${NEATO_DATA_DIR}/options.json" ]; then
     export NEATO_CLIFF_THRESH_MM="$(jq -r '.cliff_sensor_mm // 80.0' "${OPTIONS_FILE}")"
     export NEATO_ROBOT_BACKEND="$(jq -r '.robot_backend // "esp32_bridge"' "${OPTIONS_FILE}")"
     _RB_NORM="$(printf '%s' "${NEATO_ROBOT_BACKEND}" | tr '[:upper:]' '[:lower:]' | xargs)"
+    if [ "${_RB_NORM}" = "ros2_cmd_vel" ]; then
+        export NEATO_BRIDGE_SWITCH=""
+    fi
     if [ -z "${NEATO_BRIDGE_SWITCH}" ] && [ "${_RB_NORM}" != "ros2_cmd_vel" ]; then
         export NEATO_STANDBY_TCP_POLL="${NEATO_STANDBY_TCP_POLL:-1}"
     fi

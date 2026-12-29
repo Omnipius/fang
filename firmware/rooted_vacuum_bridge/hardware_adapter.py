@@ -214,10 +214,10 @@ def _parse_scan_pair(pt):
     return (deg, dist) if (0 <= deg < 360 and dist > 0) else None
 
 
-def _parse_scan_msg(msg: dict) -> list:
+def _parse_scan_msg(msg: dict):
     pts = msg.get("points")
     if not isinstance(pts, list):
-        return []
+        return _INVALID
     out = (_parse_scan_pair(p) for p in pts)
     return [pair for pair in out if pair is not None]
 
@@ -234,17 +234,19 @@ def _merge_msg_keys(dst: dict, msg: dict, defaults: dict) -> None:
             _merge_msg_key(dst, k, msg[k], default)
 
 
+def _update_scan_if_valid(state: dict, msg: dict) -> None:
+    sc = _parse_scan_msg(msg)
+    if sc is not _INVALID:
+        state["scan"] = sc
+
+
 def _apply_hw_msg(state: dict, lock: threading.Lock, msg: dict) -> None:
     mtype = msg.get("type")
     with lock:
-        if mtype == "odom":
-            state["odom"] = _parse_odom_msg(msg, state["odom"])
-        elif mtype == "scan":
-            state["scan"] = _parse_scan_msg(msg)
-        elif mtype == "sensors":
-            _merge_msg_keys(state["sensors"], msg, _default_sensors())
-        elif mtype == "battery":
-            _merge_msg_keys(state["battery"], msg, _default_battery())
+        if mtype == "odom": state["odom"] = _parse_odom_msg(msg, state["odom"])
+        elif mtype == "scan": _update_scan_if_valid(state, msg)
+        elif mtype == "sensors": _merge_msg_keys(state["sensors"], msg, _default_sensors())
+        elif mtype == "battery": _merge_msg_keys(state["battery"], msg, _default_battery())
 
 
 def _split_hw_cmd(hw_cmd) -> list:
@@ -379,17 +381,14 @@ class SysfsLinuxAdapter(VacuumHardwareAdapter):
             if kind in kinds:
                 fn(out, ps_dir)
 
-    def _apply_battery_entry(self, out: dict, ps_dir: str, saw_supply: bool = False) -> None:
-        _apply_battery_ps(out, ps_dir, saw_supply=saw_supply)
-        _apply_voltage_ps(out, ps_dir)
-
     def read_battery(self) -> dict:
         with self._lock:
             out = dict(self._state["battery"])
         entries = [(ps_dir, _ps_type(ps_dir)) for ps_dir in _list_power_supplies(self.sysfs_root)]
         saw_supply, any_online = _mains_supply_online(entries)
         _apply_mains_summary(out, saw_supply, any_online)
-        self._apply_ps_entries(out, entries, ("battery",), lambda o, p: self._apply_battery_entry(o, p, saw_supply))
+        self._apply_ps_entries(out, entries, ("mains", "usb", "dock"), _apply_voltage_ps)
+        self._apply_ps_entries(out, entries, ("battery",), lambda o, p: _apply_battery_ps(o, p, saw_supply))
         return out
 
     def _write_pwm(self, key: str, value: int) -> None:
@@ -422,8 +421,10 @@ class SysfsLinuxAdapter(VacuumHardwareAdapter):
         self._send_hw_cmd({"cmd": "clear_err"})
 
     def close(self) -> None:
-        super().close()
-        _shutdown_subprocess(self._proc)
+        try:
+            super().close()
+        finally:
+            _shutdown_subprocess(self._proc)
 
 
 def _axis_ray_t(pos: float, comp: float, half_w: float) -> float:

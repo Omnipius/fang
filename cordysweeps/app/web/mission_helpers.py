@@ -8,7 +8,7 @@ import time
 from typing import Optional
 
 from web.paths import active_paths as _active_paths
-from web.config import _ha_entity_for, _ha_get_state, _ha_press_button, calibrate_battery_pct
+from web.config import _ha_entity_for, _ha_get_state, _ha_press_button, calibrate_battery_pct, status_hazard_active
 from web.mission_eco import reset_stationary_pause_state, stripe_goal_already_covered, update_eco_motors, update_stationary_pause_eco
 from web.mission_helpers_ops import (
     close_eco_off_timer, engage_step_outcome, fuel_valid_flag, is_cleaning_active_status,
@@ -117,7 +117,7 @@ class MissionHelpersMixin:
             return flag, last_xy, last_ts
         live = self.mgr.get_live_state(force=True)
         s = live["status"]
-        if not s.get("engaged") or s.get("wheel_drops"):
+        if not s.get("engaged") or status_hazard_active(s):
             return "fault", last_xy, last_ts
         pose = self._poll_pre_track(s, vacuum, brush, on_poll)
         last_xy, last_ts = self._update_progress_xy(pose, last_xy, last_ts)
@@ -189,7 +189,7 @@ class MissionHelpersMixin:
         return (float(p[0]), float(p[1])) if isinstance(p, (list, tuple)) and len(p) >= 2 else None
 
     def _disconnect_blocked(self) -> bool:
-        return self.cancel_ev.is_set() or bool(self.mgr.latest_status.get("wheel_drops"))
+        return self.cancel_ev.is_set() or status_hazard_active(self.mgr.latest_status)
 
     def _recover_disconnect(self, context: str, rearm_clean: bool = False, vacuum: bool = True, brush: bool = True, profile: str = None) -> bool:
         """Re-engage and restore motion profile / cleaning motors after a transient TCP disconnect."""

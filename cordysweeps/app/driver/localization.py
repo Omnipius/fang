@@ -6,6 +6,7 @@ from contextlib import nullcontext
 import math
 import time
 
+from driver.dock_controller_helpers import dock_hazard_active
 from driver.geom_utils import wrap_angle
 from driver.loc_guards import (
     confirm_pending_recovery, drift_guard_tier2_metrics_ok, is_local_clutter_only,
@@ -68,7 +69,7 @@ class LocalizationMixin:
         return big_jump and not self._allow_drift_guard_tier2_jump(label, res, smap, ranges, lx_off, ly_off)
 
     def _apply_accepted_stationary_fix(self, label: str, res: dict, smap: dict, ranges: list, scan_odom, scan_seq: int, lx_off: float, ly_off: float):
-        if self.wheel_drops or self.snag_ev.is_set():
+        if dock_hazard_active(self) or self.snag_ev.is_set():
             return {"ok": False, "reason": "wheel_drop_or_snag"}
         tier = int(res.get("tier", 1))
         if self._tier2_jump_rejected(label, res, smap, ranges, lx_off, ly_off):
@@ -151,7 +152,7 @@ class LocalizationMixin:
         return build_chamfer_aux_dict(nav_smap, float(getattr(self, "wall_sensor_mm", -1.0)), self._ir_tilt_dropped(scan_seq), self._active_bumper_mask_for_aux(), getattr(self, "_bumper_local_points", None), d_half_w=chassis_half_w_m(kin), wall_sensor=normalize_wall_sensor(kin), wall_zero_mm=_opt_float(kin, "wall_sensor_zero_mm", 0.0))
 
     def _fix_aborted(self, include_snag: bool = False) -> bool:
-        base = self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops
+        base = self.goal_cancel_ev.is_set() or not self.engaged or dock_hazard_active(self)
         return bool(base or (include_snag and self.snag_ev.is_set()))
 
     def _wait_wheels_settled(self, timeout_s: float = 0.45):

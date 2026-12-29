@@ -20,6 +20,7 @@ from driver.bumper_tap_actions_helpers import (
     single_front_wall_back, single_front_wall_trim, stop_wheels_if_sock,
     wall_prot_hold,
 )
+from driver.dock_controller_helpers import dock_hazard_active
 from driver.geom_utils import wrap_angle
 
 
@@ -150,7 +151,7 @@ class BumperTapActionsMixin:
 
     def _recovery_aborted(self) -> bool:
         ce = getattr(self, "goal_cancel_ev", None)
-        return (not getattr(self, "engaged", True)) or bool(getattr(self, "wheel_drops", False)) or bool(ce is not None and ce.is_set())
+        return (not getattr(self, "engaged", True)) or dock_hazard_active(self) or bool(ce is not None and ce.is_set())
 
     def _wait_raw_backup(self, back_m: float) -> bool:
         self.move_done_ev.clear()
@@ -211,8 +212,9 @@ class BumperTapActionsMixin:
         self.get_logger().info(f"{self._grazing_tag(ctx)} mask={ctx['bmask']} consec={ctx['consec']} front={ctx['front_min']:.2f}m {ctx['lds_summary']} -> {grazing_backup_txt(do_backup, back_m)}trim {math.degrees(dyaw):+.1f}deg")
         self._back_and_rotate(back_m, do_backup, dyaw)
         if abort_check():
-            halt_bumper_wheels(self, bool(self.wheel_drops))
-            return (grazing_abort_status(self.wheel_drops), None, False)
+            haz = dock_hazard_active(self)
+            halt_bumper_wheels(self, haz)
+            return (grazing_abort_status(haz), None, False)
         self._wait_fresh_scan(timeout=1.5)
         if ctx["lidar_overshot"]:
             time.sleep(0.35)
@@ -418,8 +420,9 @@ class BumperTapActionsMixin:
         self._last_recovery_snag = False
         force_nav2, ec_handled, ec_hold, ec_lat = self._exec_non_grazing_action(ctx)
         if abort_check():
-            halt_bumper_wheels(self, bool(self.wheel_drops))
-            return (grazing_abort_status(self.wheel_drops), None, False)
+            haz = dock_hazard_active(self)
+            halt_bumper_wheels(self, haz)
+            return (grazing_abort_status(haz), None, False)
         if not (ctx.get("is_snag") or self._last_recovery_snag):
             stop_wheels_if_sock(self)
         self._wait_fresh_scan(timeout=3.5)

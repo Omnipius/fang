@@ -287,8 +287,8 @@ class Nav2Manager(MappingManagerMixin):
         from web.bridge_op_guards import disengage_result; return disengage_result(sw_ok)
 
     def _is_dock_disconnect(self, dr: dict) -> bool:
-        live = self.get_live_state(force=True).get("status") or {}
-        if live.get("wheel_drops"):
+        from web.config import status_hazard_active; live = self.get_live_state(force=True).get("status") or {}
+        if status_hazard_active(live):
             return False
         return (not live.get("engaged")) or dock_msg_indicates_disconnect(str(dr.get("message") or "").lower())
 

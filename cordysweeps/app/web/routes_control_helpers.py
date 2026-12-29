@@ -9,7 +9,7 @@ from aiohttp import web
 
 from map_furniture_recognition import load_furniture_outlines
 from map_polish import compute_dock_meta
-from web.config import ADDON_VERSION
+from web.config import ADDON_VERSION, status_hazard_active
 from web.mission_runner import mission_is_busy
 
 
@@ -20,7 +20,7 @@ async def run_bg(fn, *args):
 def is_returning_state(mgr, ms: dict) -> bool:
     from web.bridge_op_guards import dock_is_active
     return dock_is_active(mgr) or (ms["state"] == "running" and "returning to dock" in (ms.get("message") or "").lower())
-def is_error_top_state(mgr, s: dict, ms_st: str) -> bool: return bool(mgr.error_state or ms_st in ("fault", "error") or s.get("wheel_drops"))
+def is_error_top_state(mgr, s: dict, ms_st: str) -> bool: return bool(mgr.error_state or ms_st in ("fault", "error") or status_hazard_active(s))
 def derive_top_state(mgr, live: dict, ms: dict, eff_ext_pwr=None, eff_chg=None) -> str:
     s, ms_st = live["status"], ms["state"]
     if is_error_top_state(mgr, s, ms_st): return "error"

@@ -109,7 +109,7 @@ class CordySweepsBridgeServer:
         self._client_sock = None
         self._server_sock = None
         self._tx_buf = b""
-        self.adapter.stop_all()
+        self._stop_all_quiet()
 
     def _stop_all_quiet(self) -> None:
         try:

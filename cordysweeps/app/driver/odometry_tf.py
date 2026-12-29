@@ -305,7 +305,7 @@ class OdometryTfMixin:
             "tilt_pitch_deg": round(float(getattr(self, "tilt_pitch_deg", 0.0)), 2),
             "tilt_roll_deg": round(float(getattr(self, "tilt_roll_deg", 0.0)), 2),
             "tilt_filtered_rays_total": int(getattr(self, "_tilt_filtered_rays_total", 0)),
-            "wheel_drops": self.wheel_drops, "bumpers": self.bumpers,
+            "wheel_drops": self.wheel_drops, "cliff_active": bool(getattr(self, "cliff_active", False)), "bumpers": self.bumpers,
             "esp_mode": self.esp_mode, "esp_wp_idx": self.esp_wp_idx,
             "uart_fault": self.uart_fault_active, "uart_recoveries": self.uart_recoveries,
             "last_event": self.last_event, "last_error": self.last_error,

@@ -6,6 +6,8 @@ import math
 import threading
 import time
 
+from driver.dock_controller_helpers import _dock_hazard_err, dock_hazard_active
+
 
 class MotionPrimitivesMixin:
     def _wait_motion_cond(self, timeout_s: float):
@@ -17,7 +19,7 @@ class MotionPrimitivesMixin:
             time.sleep(min(0.04, max(0.005, float(timeout_s))))
 
     def _post_uart_wait_status(self) -> str:
-        if not self.engaged or self.wheel_drops:
+        if not self.engaged or dock_hazard_active(self):
             return "fault"
         if self.goal_cancel_ev.is_set():
             self._send_line("#STOP_WHEELS")
@@ -28,7 +30,7 @@ class MotionPrimitivesMixin:
         return "fault"
 
     def _uart_abort_check(self):
-        if not self.engaged or self.wheel_drops:
+        if not self.engaged or dock_hazard_active(self):
             return "fault"
         if self.goal_cancel_ev.is_set():
             self._send_line("#STOP_WHEELS")
@@ -71,7 +73,7 @@ class MotionPrimitivesMixin:
         return self._check_obstacle_interrupt(stop_on_obstacle, stop_on_bumper)
 
     def _check_abort_flags(self):
-        if not self.engaged or self.wheel_drops or getattr(self, "sock", object()) is None:
+        if not self.engaged or dock_hazard_active(self) or getattr(self, "sock", object()) is None:
             return "fault"
         if self.goal_cancel_ev.is_set():
             self._send_line("#STOP_WHEELS")
@@ -162,7 +164,7 @@ class MotionPrimitivesMixin:
         return None
 
     def _ir_falloff_poll(self, max_ws_mm: float):
-        if not self.engaged or self.wheel_drops:
+        if not self.engaged or dock_hazard_active(self):
             return "fault"
         if self.goal_cancel_ev.is_set():
             self._send_line("#STOP_WHEELS")
@@ -235,12 +237,10 @@ class MotionPrimitivesMixin:
     def _motion_abort_reason(self) -> str:
         if getattr(getattr(self, "backend", None), "uses_nav2_controller", False):
             return "Motion primitives not supported on ros2_cmd_vel backend"
-        if self.wheel_drops:
-            return "Wheel drop active"
-        return "" if self._ready_for_motion() else "Engage robot first"
+        return _dock_hazard_err(self) or ("" if self._ready_for_motion() else "Engage robot first")
 
     def _ready_for_motion(self) -> bool:
-        return bool(self.engaged and self.auto_mode and self.sock and not self.wheel_drops)
+        return bool(self.engaged and self.auto_mode and self.sock and not dock_hazard_active(self))
 
     def _corner_creep_dims(self) -> tuple:
         from chassis_geom import chassis_corner_radius_m, chassis_front_x_m, turret_extent_front_m

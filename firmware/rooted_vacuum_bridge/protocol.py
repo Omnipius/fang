@@ -278,9 +278,6 @@ class BridgeProtocolSession:
         return ["#ACK CLEAR_ERR"]
 
     def _cmd_uart_recover(self) -> list:
-        self._cliff_hold = False
-        self._wheel_drop_hold = False
-        self.adapter.clear_error()
         return ["#ACK UART_RECOVER"]
 
     def _cmd_profile(self, arg: str) -> list:

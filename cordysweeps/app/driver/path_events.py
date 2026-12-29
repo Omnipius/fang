@@ -8,6 +8,7 @@ import time
 
 from action_msgs.msg import GoalStatus
 
+from driver.dock_controller_helpers import dock_hazard_active
 from driver.geom_utils import wrap_angle
 from driver.loc_guards import live_env_close_hits_trusted, live_env_scan_trusted
 from driver.localization_helpers import live_env_mode_for
@@ -29,13 +30,26 @@ class PathEventsMixin:
             self.get_logger().info(f"[EDGE_DETOUR_WIDE] {tag} ({x:.2f},{y:.2f}); keeping original wp")
         return True
 
+    def _path_send_blocked(self) -> bool:
+        ce = getattr(self, "goal_cancel_ev", None)
+        return bool((ce is not None and ce.is_set()) or not getattr(self, "engaged", True) or dock_hazard_active(self))
+
     def _send_path_ps(self, pts2: list, ps: dict):
+        if self._path_send_blocked():
+            return
         if hasattr(self, "_send_goal_path"):
             self._send_goal_path(pts2, ps["yaw"], ps["has_yaw"], bool(ps.get("mid_goal")))
         elif ps.get("mid_goal"):
             self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"], mid_goal=True)
         else:
             self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"])
+
+    def _send_or_abort_replan(self, ps: dict, pts2: list, is_ideal: bool, last_was_rejoin: bool, guard_edge_s: float, guard_other_s: float, abort_check=None):
+        if self._path_send_blocked() or (abort_check is not None and abort_check()):
+            return self._ev_abort_status()
+        self._reset_after_replan(ps, pts2, is_ideal, last_was_rejoin, guard_edge_s, guard_other_s)
+        self._send_path_ps(pts2, ps)
+        return None
 
     def _ev_abort_status(self):
         if self.wheel_drops or getattr(self, "cliff_active", False):
@@ -73,9 +87,7 @@ class PathEventsMixin:
         if not pts2:
             self.last_error = "No path after UART recovery"
             return GoalStatus.STATUS_ABORTED
-        self._reset_after_replan(ps, pts2, False, False, 1.0, 8.5)
-        self._send_path_ps(pts2, ps)
-        return None
+        return self._send_or_abort_replan(ps, pts2, False, False, 1.0, 8.5)
 
     def _suppress_rejoin_if_needed(self, ps: dict):
         if ps["last_path_was_rejoin"]:
@@ -258,9 +270,7 @@ class PathEventsMixin:
         if not pts2:
             self.last_error = "Unable to recover from stall"
             return GoalStatus.STATUS_ABORTED
-        self._reset_after_replan(ps, pts2, False, ps["last_path_was_rejoin"], 1.0, 8.5)
-        self._send_path_ps(pts2, ps)
-        return None
+        return self._send_or_abort_replan(ps, pts2, False, ps["last_path_was_rejoin"], 1.0, 8.5, abort_check)
 
     def _drift_pause_plan_pts(self, ps: dict):
         pts2 = self._build_stripe_line_path(ps["ls_xy"], (ps["x"], ps["y"])) if ps["ls_xy"] else []
@@ -291,9 +301,7 @@ class PathEventsMixin:
         pts2, pts2_ideal, err_msg = self._drift_pause_plan_pts(ps)
         if err_msg is not None:
             return self._abort_drift_pause(err_msg)
-        self._reset_after_replan(ps, pts2, pts2_ideal, False, 1.0, 8.5)
-        self._send_path_ps(pts2, ps)
-        return None
+        return self._send_or_abort_replan(ps, pts2, pts2_ideal, False, 1.0, 8.5, abort_check)
 
     def _chamfer_snapshot_metrics(self) -> tuple:
         snap = getattr(self, "_last_chamfer_snapshot", None)

@@ -473,7 +473,8 @@ class BumperSensorsMixin:
         return bool(ce is not None and ce.is_set())
 
     def _escape_ready(self) -> bool:
-        return bool(self.engaged and self.auto_mode and self.sock and not self.wheel_drops and not self._goal_cancelled())
+        from driver.dock_controller_helpers import dock_hazard_active
+        return bool(self.engaged and self.auto_mode and self.sock and not dock_hazard_active(self) and not self._goal_cancelled())
 
     def _escape_open_space(self, prefer_back: bool = True) -> bool:
         """Scan 8 LIDAR sectors and drive toward the clearest direction."""

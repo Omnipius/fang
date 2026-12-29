@@ -231,9 +231,10 @@ class RootedVacuumBridgeTests(unittest.TestCase):
                 (os.path.join(td, "power_supply", "BAT0", "type"), "Battery"),
                 (os.path.join(td, "power_supply", "BAT0", "capacity"), "100"),
                 (os.path.join(td, "power_supply", "BAT0", "status"), "Full"),
-                (os.path.join(td, "power_supply", "BAT0", "voltage_now"), "16700000"),
+                (os.path.join(td, "power_supply", "BAT0", "voltage_now"), "4200000"),
                 (os.path.join(td, "power_supply", "USB0", "type"), "Mains"),
                 (os.path.join(td, "power_supply", "USB0", "online"), "1"),
+                (os.path.join(td, "power_supply", "USB0", "voltage_now"), "16700000"),
                 (os.path.join(td, "power_supply", "USB1", "type"), "USB"),
                 (os.path.join(td, "power_supply", "USB1", "online"), "0"),
                 (os.path.join(td, "lfront"), "1"),
@@ -420,3 +421,24 @@ class RootedVacuumBridgeTests(unittest.TestCase):
         ad.stop_all = lambda: (_ for _ in ()).throw(OSError("sysfs gone"))
         srv._poll_client_io = lambda *_a: (_ for _ in ()).throw(RuntimeError("io err"))
         self.assertEqual(srv._serve_iteration("x", {"tick": time.monotonic(), "telem": 0.0, "scan": 0.0}), "")
+        srv.stop()
+
+    def test_uart_recover_preserves_holds_malformed_scan_and_close_reaps(self):
+        ad = LoopbackSimAdapter(ext_pwr=0, fuel_pct=85.0)
+        sess = BridgeProtocolSession(ad)
+        ad.sensors["cliff"] = True
+        sess.tick_motion(0.05)
+        self.assertTrue(sess._cliff_hold)
+        self.assertEqual(sess.handle_line("#UART_RECOVER"), ["#ACK UART_RECOVER"])
+        self.assertTrue(sess._cliff_hold and ad.sensors["cliff"])
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = SysfsLinuxAdapter(sysfs_root=td)
+            sysfs._handle_hw_line('{"type":"scan","points":[[0,1000]]}')
+            sysfs._handle_hw_line('{"type":"scan","points":"bad"}')
+            self.assertEqual(sysfs.read_scan(), [(0, 1000)])
+            reaped = []
+            sysfs.stop_all = lambda: (_ for _ in ()).throw(OSError("gone"))
+            with patch("firmware.rooted_vacuum_bridge.hardware_adapter._shutdown_subprocess", side_effect=lambda p: reaped.append(True)):
+                with self.assertRaises(OSError):
+                    sysfs.close()
+            self.assertEqual(reaped, [True])

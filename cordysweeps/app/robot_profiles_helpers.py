@@ -331,18 +331,17 @@ def prepare_kin_shape_transition(out: dict, prev_shape: str, updates: dict, base
 def _mgr_synced_target(mgr):
     if mgr is None or not getattr(mgr, "_robot_target_synced", False):
         return None
-    return (
-        getattr(mgr, "robot_host", None),
-        getattr(mgr, "robot_port", None),
-        getattr(mgr, "bridge_switch_entity", None),
-    )
+    sw = "" if getattr(mgr, "robot_backend", "") == "ros2_cmd_vel" else getattr(mgr, "bridge_switch_entity", None)
+    return (getattr(mgr, "robot_host", None), getattr(mgr, "robot_port", None), sw)
 
 
 def _profile_target(data_dir: str = None) -> tuple:
     try:
         from robot_profiles import get_active_robot
+        from robot_tuning_env import normalize_robot_backend
         r = get_active_robot(data_dir)
-        return r.get("host"), safe_robot_port(r.get("port"), 9100), str(r.get("bridge_switch_entity") or "")
+        sw = "" if normalize_robot_backend(r.get("robot_backend"), r.get("model", "")) == "ros2_cmd_vel" else str(r.get("bridge_switch_entity") or "")
+        return r.get("host"), safe_robot_port(r.get("port"), 9100), sw
     except Exception:
         return (None, None, None)
 

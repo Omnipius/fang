@@ -153,10 +153,11 @@ class MappingControllerMixin:
 
     def _last_error_blocks_reconnect(self) -> bool:
         err = (getattr(self, "last_error", "") or "").lower()
-        return ("watchdog" in err) or err.startswith("wheel extended")
+        return any(tok in err for tok in ("watchdog", "wheel extended", "cliff"))
 
     def _reconnect_safe_to_engage(self) -> bool:
-        if self.rx_stop_ev.is_set() or getattr(self, "wheel_drops", False):
+        from driver.dock_controller_helpers import dock_hazard_active
+        if self.rx_stop_ev.is_set() or dock_hazard_active(self):
             return False
         return (not self._explorer_stopped()) and (not self._last_error_blocks_reconnect())
 

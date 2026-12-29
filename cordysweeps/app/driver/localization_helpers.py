@@ -6,6 +6,7 @@ import math
 import threading
 
 from chassis_geom import turret_extent_rear_m  # noqa: F401
+from driver.dock_controller_helpers import clear_named_ev, dock_hazard_active
 
 _TILT_LOCK_INIT = threading.Lock()
 
@@ -428,7 +429,7 @@ def trip_terrain_hazard(node, now_c: float, reason: str, log_prefix: str = "Odom
 
 def _direct_tilt_active(node) -> bool:
     ev = getattr(node, "goal_cancel_ev", None)
-    return bool(getattr(node, "engaged", False) and getattr(node, "auto_mode", False) and not getattr(node, "wheel_drops", False) and not (ev is not None and ev.is_set()))
+    return bool(getattr(node, "engaged", False) and getattr(node, "auto_mode", False) and not dock_hazard_active(node) and not (ev is not None and ev.is_set()))
 
 
 def _check_direct_tilt_locked(node, now_c: float) -> bool:
@@ -465,11 +466,10 @@ def check_direct_tilt_hazard(node, now_c: float) -> bool:
 
 def spin_alive(drv) -> bool:
     ce = getattr(drv, "goal_cancel_ev", None)
-    return can_spin_relocalize(drv.engaged, drv.auto_mode, drv.sock, drv.wheel_drops) and not (ce is not None and ce.is_set())
+    return can_spin_relocalize(drv.engaged, drv.auto_mode, drv.sock, dock_hazard_active(drv)) and not (ce is not None and ce.is_set())
 
 
 def clear_spin_ev(drv, ev) -> None:
-    from driver.dock_controller_helpers import clear_named_ev
     ev.clear(); [clear_named_ev(drv, n) for n in ("stalled_ev", "snag_ev", "bumper_ev", "obstacle_ev")]
 
 

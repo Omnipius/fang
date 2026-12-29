@@ -282,6 +282,10 @@ def load_map_meta(yaml_path: str = None, pgm_path: str = None) -> dict:
     return meta
 
 
+def status_hazard_active(s: dict) -> bool:
+    return bool(s and (s.get("wheel_drops") or s.get("cliff_active")))
+
+
 def _default_status() -> dict:
     return {
         "engaged": False, "auto_mode": False, "busy": None, "nav_state": "standby",
@@ -289,5 +293,5 @@ def _default_status() -> dict:
         "fuel_pct": 0.0, "raw_fuel_pct": 0.0, "fuel_valid": False,
         "ext_pwr": 0, "charging_active": False, "vext_v": 0.0, "valid_rays": 0, "lds_hz": 0.0,
         "lds_source": "unknown", "vacuum_on": False, "brush_on": False,
-        "wheel_drops": False, "bumpers": {}, "last_event": "", "last_error": "",
+        "wheel_drops": False, "cliff_active": False, "bumpers": {}, "last_event": "", "last_error": "",
     }

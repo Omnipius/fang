@@ -388,9 +388,10 @@ def _store_ready_for_cal() -> tuple:
 
 
 def driver_ready_for_cal(driver) -> tuple:
+    from driver.dock_controller_helpers import _dock_hazard_err
     if not (getattr(driver, "engaged", False) and getattr(driver, "auto_mode", False) and getattr(driver, "sock", None)):
         return False, "Engage robot first"
-    return (False, "Wheel drop active") if getattr(driver, "wheel_drops", False) else _store_ready_for_cal()
+    return (False, err) if (err := _dock_hazard_err(driver)) else _store_ready_for_cal()
 
 
 def bumper_dict_to_bits(bumpers: dict) -> dict:

@@ -593,7 +593,8 @@ function activeModalFallbackBtn() {
   return calibModalVisible() ? document.getElementById('btn_calib_close') : null;
 }
 function fallbackFocusEl() {
-  return activeModalFallbackBtn() || document.getElementById('m_select');
+  const modalBtn = activeModalFallbackBtn();
+  return isFocusableEl(modalBtn) ? modalBtn : document.getElementById('m_select');
 }
 function isFocusableEl(el) {
   return !!el && el.isConnected !== false && !isElHidden(el) && !el.disabled;
@@ -779,7 +780,8 @@ function isCalibHardBlocked(engaged) {
 }
 function keepCalibPreservedStatus(engaged) {
   if (!calibPreserveStatus) return false;
-  if (!isCalibHardBlocked(engaged) || calibPreserveWasBlocked) return true;
+  if (!isCalibHardBlocked(engaged)) { calibPreserveWasBlocked = false; return true; }
+  if (calibPreserveWasBlocked) return true;
   calibPreserveStatus = false;
   return false;
 }
@@ -826,7 +828,7 @@ function calibBusyOrLoading() {
 }
 function relocateFocusFromCalibCancel(cBtn, calibOn) {
   if (calibOn || !cBtn || document.activeElement !== cBtn) return;
-  const target = [document.getElementById('btn_calib_close'), activeModalFallbackBtn(), fallbackFocusEl()]
+  const target = [document.getElementById('btn_calib_close'), document.getElementById('cal_model_select'), activeModalFallbackBtn(), fallbackFocusEl()]
     .find((el) => isFocusableEl(el));
   target?.focus?.();
 }
@@ -3911,6 +3913,7 @@ async function runCalibModalOp(btnId, fn) {
   const hadFocus = !!btn && document.activeElement === btn;
   const startEpoch = calibModalEpoch;
   calibPreserveStatus = false;
+  calibPreserveWasBlocked = false;
   calibActionsInFlight++;
   syncButtonStates();
   try {
@@ -3951,14 +3954,15 @@ function finalizeCalibSaveView(res, okMsg, reloadRobots, robotsOk, editSnap) {
 function syncActiveRobotBackendNow() {
   const active = currentRobotObj();
   if (!active) return;
+  const prevBk = st.robot_backend;
   const nextBk = defaultRobotBackend(active.robot_backend, active.model);
-  if (st.robot_backend === nextBk) return;
+  if (prevBk === nextBk) return;
   st.robot_backend = nextBk;
   st.ros2_dock_service = false;
   st.ros2_undock_service = false;
   renderStatus();
   syncButtonStates();
-  void poll();
+  if (prevBk) void poll();
 }
 async function applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots, editSnap = null) {
   if (reloadRobots) clearTuningCommitForRobot(currentRobotObj()?.id || '');
@@ -4099,7 +4103,7 @@ function applyRobotsPayload(data, mySeq = robotsLoadSeq) {
   if (!data || !Array.isArray(data.robots)) { recordRobotsLoadErr('Robot list error: invalid response'); return false; }
   if (data.robots.length > 0) lastTuningOpenFailEp = -1;
   robotsCommittedSeq = Math.max(robotsCommittedSeq, mySeq);
-  robotsLoaded = true; robotsData = data; clearRobotsLoadErr(); renderRobotControls();
+  robotsLoaded = true; robotsData = data; clearRobotsLoadErr(); renderRobotControls(); syncActiveRobotBackendNow();
   return true;
 }
 function handleRobotsLoadErr(e) {
@@ -4915,6 +4919,7 @@ function syncAutoCalFromCalibRes(c) {
 }
 function syncCalibPreserveStatus(c, opts) {
   calibPreserveStatus = !(c.error || calibPreserveErr) && !!opts.preserveStatus;
+  if (!calibPreserveStatus) calibPreserveWasBlocked = false;
 }
 function renderCalibData(c, opts = {}) {
   const d = c.draft || {};

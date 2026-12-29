@@ -226,7 +226,7 @@ def _dock_snap_mode_ok(node, mode: int) -> bool:
 
 
 def _dock_snap_safe(node, vx_s: float) -> bool:
-    return bool(getattr(node, "engaged", False)) and not getattr(node, "wheel_drops", False) and not getattr(node, "_engage_handshake_active", False) and abs(float(vx_s)) < 0.01
+    return bool(getattr(node, "engaged", False)) and not dock_hazard_active(node) and not getattr(node, "_engage_handshake_active", False) and abs(float(vx_s)) < 0.01
 
 
 def maybe_snap_docked_pose_on_ext_pwr(node, streak: int, mode: int = 0, vx_s: float = 0.0) -> None:
@@ -256,6 +256,14 @@ def apply_telem_power_and_drops(node, wd: bool, ep: int, mode: int = 0, vx_s: fl
 
 def dock_hazard_active(owner) -> bool:
     return bool(getattr(owner, "wheel_drops", False) or getattr(owner, "cliff_active", False))
+
+
+def _tier2_power_active(drv) -> bool:
+    return int(getattr(drv, "ext_pwr", 0) or 0) != 0 or float(getattr(drv, "vext_v", 0.0) or 0.0) >= 10.0
+
+
+def tier2_restore_blocked(drv) -> bool:
+    return (not getattr(drv, "_tier2_sensors_verified", True)) or dock_hazard_active(drv) or _tier2_power_active(drv)
 
 
 def _dock_hazard_abort_code(owner) -> str:

@@ -8,6 +8,7 @@ import math
 
 import numpy as np
 
+from driver.dock_controller_helpers import dock_hazard_active
 from grid_ops import disk_dilation
 
 
@@ -305,7 +306,7 @@ def plan_frontier_path(
 
 
 def explore_attempt_aborted(stop_ev, drv, attempt: int) -> bool:
-    if stop_ev.is_set() or getattr(drv, "wheel_drops", False):
+    if stop_ev.is_set() or dock_hazard_active(drv):
         return True
     return attempt > 1 and stop_ev.wait(2.0)
 
@@ -315,7 +316,7 @@ def move_step_succeeded(mv) -> bool:
 
 
 def driver_has_fault(drv) -> bool:
-    return bool(getattr(drv, "wheel_drops", False) or getattr(drv, "last_error", ""))
+    return bool(dock_hazard_active(drv) or getattr(drv, "last_error", ""))
 
 
 def driver_sensor_flags(drv, track_telem: bool) -> tuple:

@@ -247,7 +247,7 @@ class AutoCalibrator:
     def _aborted(self, driver) -> bool:
         cancel_ev = getattr(driver, "goal_cancel_ev", None)
         cancelled = bool(cancel_ev is not None and cancel_ev.is_set())
-        return self._stop_ev.is_set() or cancelled or not getattr(driver, "engaged", False) or bool(getattr(driver, "wheel_drops", False))
+        from driver.dock_controller_helpers import dock_hazard_active; return self._stop_ev.is_set() or cancelled or not getattr(driver, "engaged", False) or dock_hazard_active(driver)
 
     def _collect_imu_sample(self, driver, samples: list) -> bool:
         if self._aborted(driver):

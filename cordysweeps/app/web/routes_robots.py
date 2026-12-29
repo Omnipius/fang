@@ -96,8 +96,9 @@ def _prev_mgr_target(mgr) -> tuple:
     return (ROBOT_HOST, ROBOT_PORT, BRIDGE_SWITCH, normalize_robot_backend(None))
 def _target_changed(mgr, host, port, sw, backend) -> bool: return _prev_mgr_target(mgr) != (host, port, sw, backend)
 def _resolved_robot_target(mgr, robot: dict) -> tuple:
-    from robot_tuning_env import normalize_robot_backend
-    return (robot.get("host", getattr(mgr, "robot_host", "")), safe_robot_port(robot.get("port"), safe_robot_port(getattr(mgr, "robot_port", 9100))), str(robot.get("bridge_switch_entity") or "").strip(), normalize_robot_backend(robot.get("robot_backend"), robot.get("model", "")))
+    from robot_tuning_env import normalize_robot_backend; bk = normalize_robot_backend(robot.get("robot_backend"), robot.get("model", ""))
+    sw = "" if bk == "ros2_cmd_vel" else str(robot.get("bridge_switch_entity") or "").strip()
+    return (robot.get("host", getattr(mgr, "robot_host", "")), safe_robot_port(robot.get("port"), safe_robot_port(getattr(mgr, "robot_port", 9100))), sw, bk)
 def _robot_id_or_default(robot: dict) -> str:
     return str(robot.get("id") or "default")
 def _sync_active_mgr_fields(mgr, calibrator, robot: dict, clear_draft: bool = False) -> None:

@@ -290,7 +290,8 @@ class StripePathMixin:
         self.get_logger().info(f"Sent #PATH ({len(pts)} pts, ok={ok}, yaw={has_yaw}:{final_yaw:.2f}, mid={mid_goal}): {cmd[:140]}")
 
     def _plan_aborted(self) -> bool:
-        return bool(self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops)
+        from driver.dock_controller_helpers import dock_hazard_active
+        return bool(self.goal_cancel_ev.is_set() or not self.engaged or dock_hazard_active(self))
 
     def _try_nudge_goal(self, rx: float, ry: float, x: float, y: float, yaw: float) -> list:
         cands = sorted([(x + 0.20, y), (x - 0.20, y), (x, y + 0.20), (x, y - 0.20)], key=lambda c: math.hypot(c[0] - rx, c[1] - ry))

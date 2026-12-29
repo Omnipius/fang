@@ -6,13 +6,14 @@ import math
 import time
 
 from chassis_geom import chassis_front_x_m, chassis_half_w_m, turret_extent_rear_m
+from driver.dock_controller_helpers import _dock_hazard_err, dock_hazard_active
 from driver.geom_utils import wrap_angle
 
 
 class CornerRotateMixin:
     def _abort_status(self):
-        # Check disconnect/wheel-drop BEFORE goal_cancel_ev because TCP timeout sets both.
-        if not self.engaged or self.wheel_drops:
+        # Check disconnect/hazard BEFORE goal_cancel_ev because TCP timeout sets both.
+        if not self.engaged or dock_hazard_active(self):
             return {"success": False, "status": "fault"}
         if self.goal_cancel_ev.is_set():
             return {"success": False, "status": "cancelled"}
@@ -219,9 +220,7 @@ class CornerRotateMixin:
     def _rotate_ready_err(self) -> str:
         if getattr(getattr(self, "backend", None), "uses_nav2_controller", False):
             return "Rotate primitive not supported on ros2_cmd_vel backend"
-        if self.wheel_drops:
-            return "Wheel drop active"
-        return "" if self._is_engaged_transport() else "Engage robot first"
+        return _dock_hazard_err(self) or ("" if self._is_engaged_transport() else "Engage robot first")
 
     def execute_rotate_primitive(self, target_yaw: float, wait_scan: bool = True) -> dict:
         """Stop, scan & fix pose -> rotate to target_yaw -> stop, scan & fix pose -> fine heading trim."""
