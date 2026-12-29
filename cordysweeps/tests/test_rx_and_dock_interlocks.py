@@ -99,11 +99,55 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         motion = (root / "35_motion_control.h").read_text(encoding="utf-8")
         self.assertIn('if (is_docked_power()) { emit_frame("#E BLOCKED docked\\x1A"); return; }', proto)
         self.assertIn("if ((v != 0.0f || w != 0.0f) && is_docked_power())", proto)
-        self.assertIn("if (dist_mm <= 0.0f && is_docked_power())", proto)
         self.assertGreaterEqual(proto.count('if (is_docked_power()) { emit_frame("#E BLOCKED docked\\x1A"); return; }'), 3)
         self.assertIn("if (!dock_forward_undock && (ctrl_mode != MODE_IDLE || wheels_moving))", sensors)
+        self.assertIn("inline bool is_bounded_undock_move()", sensors)
         self.assertIn('emit_frame("#E BLOCKED docked\\x1A");', sensors)
         self.assertIn("if (is_docked_power() && !dock_drive_allowed)", motion)
+        self.assertIn("(!auto_power_polled && !is_bounded_undock_move())", motion)
+        self.assertIn("if ((dist_mm <= 0.0f || dist_mm > 605.0f) && is_docked_power())", proto)
+        self.assertIn("if (v == 0.0f && w == 0.0f && is_docked_power())", proto)
+
+    def test_undock_move_allowed_and_creep_reverse_oversized_uart_blocked_on_dock_power(self):
+        from driver.dock_controller_helpers import send_and_wait_undock_move
+        from driver.motion_primitives import MotionPrimitivesMixin
+        mp = MotionPrimitivesMixin.__new__(MotionPrimitivesMixin)
+        mp.engaged, mp.auto_mode, mp.wheel_drops, mp.cliff_active = True, True, False, False
+        mp.ext_pwr, mp.vext_v, mp.sock = 1, 19.0, object()
+        mp._send_line = MagicMock(return_value=True)
+        mp.goal_cancel_ev, mp.stalled_ev, mp.snag_ev, mp.move_done_ev = (threading.Event() for _ in range(4))
+        mp.obstacle_ev, mp.bumper_ev, mp.uart_fault_ev, mp.uart_recovered_ev = (threading.Event() for _ in range(4))
+        sent = []
+        mp._send_line = lambda line: (sent.append(line), mp.move_done_ev.set() if line == "#MOVE 340 120" else None, True)[2]
+        mp._wait_motion_cond = lambda _t: None
+        self.assertEqual(send_and_wait_undock_move(mp), "")
+        self.assertEqual(sent, ["#MOVE 340 120"])
+        sent.clear()
+        self.assertFalse(mp.execute_corner_creep()["success"])
+        self.assertFalse(mp.execute_move_primitive(-0.15)["success"])
+        self.assertFalse(mp.execute_move_primitive(1.0)["success"])
+        self.assertEqual(sent, [])
+        mp.uart_fault_ev.set()
+        self.assertEqual(mp._wait_uart_during_motion(allow_dock_power=False), "fault")
+        mp.ext_pwr, mp.vext_v, mp.sock = 0, 0.0, None
+        self.assertEqual(mp._wait_uart_during_motion(allow_dock_power=False), "fault")
+
+    def test_rooted_bridge_zero_vel_docked_and_hazard_beats_docked_event(self):
+        import sys
+        root = pathlib.Path(__file__).resolve().parents[2]
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        from firmware.rooted_vacuum_bridge import BridgeProtocolSession, LoopbackSimAdapter
+        ad = LoopbackSimAdapter(ext_pwr=1, fuel_pct=90.0)
+        sess = BridgeProtocolSession(ad)
+        self.assertEqual(sess.handle_line("#VEL 0 0"), [])
+        self.assertEqual(sess.handle_line("#VEL 0.1 0"), ["#E BLOCKED docked"])
+        ad.ext_pwr = 0; ad.vext_v = 0.0
+        sess.handle_line("#DOCK_BACK 300 25 20")
+        ad.ext_pwr = 1; ad.sensors["wheel_drops"] = True
+        ev = sess.tick_motion(0.05)
+        self.assertIn("#E WHEEL_DROP", ev)
+        self.assertNotIn("#E DOCKED", ev)
 
     def test_motion_primitives_abort_on_dock_power_and_on_dock_ev_latches_ext_pwr(self):
         from driver.frame_events import FrameEventsMixin
@@ -111,6 +155,7 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         mp = MotionPrimitivesMixin.__new__(MotionPrimitivesMixin)
         mp.engaged, mp.wheel_drops, mp.cliff_active = True, False, False
         mp.ext_pwr, mp.vext_v, mp.sock = 1, 19.0, object()
+        mp._send_line = MagicMock(return_value=True)
         mp.goal_cancel_ev, mp.stalled_ev, mp.snag_ev, mp.move_done_ev = (threading.Event() for _ in range(4))
         mp.wall_sensor_mm = 20.0
         self.assertEqual(mp._check_abort_flags(allow_dock_power=False), "fault")

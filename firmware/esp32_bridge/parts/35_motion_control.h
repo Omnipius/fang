@@ -16,7 +16,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
   bool soft_stop = false;
   bool immediate_stop = false;
 
-  if (!auto_digital_polled || (!auto_power_polled && ctrl_mode != MODE_MOVE)) {
+  if (!auto_digital_polled || (!auto_power_polled && !is_bounded_undock_move())) {
     if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) stop_wheels_only(uart);
     return;
   }
@@ -30,7 +30,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
     stop_wheels_only(uart);
     return;
   }
-  bool dock_drive_allowed = (ctrl_mode == MODE_DOCK_BACK) || (ctrl_mode == MODE_MOVE && move_dir > 0.0f);
+  bool dock_drive_allowed = (ctrl_mode == MODE_DOCK_BACK) || is_bounded_undock_move();
   if (is_docked_power() && !dock_drive_allowed) {
     if (ctrl_mode != MODE_IDLE) {
       ctrl_mode = MODE_IDLE;

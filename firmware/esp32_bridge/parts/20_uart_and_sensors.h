@@ -34,6 +34,10 @@ inline bool is_docked_power() {
   return ext_pwr == 1 || vext_v >= 10.0f;
 }
 
+inline bool is_bounded_undock_move() {
+  return ctrl_mode == MODE_MOVE && move_dir > 0.0f && move_target_m > 0.0f && move_target_m <= 0.605f;
+}
+
 inline void apply_vext_hysteresis(float vext, int raw_ext = -1) {
   vext_v = vext;
   if (vext >= 10.0f) ext_pwr = 1;
@@ -636,7 +640,7 @@ inline void handle_dock_power_check(esphome::uart::UARTComponent *uart) {
 inline void maybe_stop_clean_motors_on_pwr() {
   if (ctrl_mode == MODE_DOCK_BACK) return;
   if (!(ext_pwr == 1 || vext_v >= 10.0f)) return;
-  bool dock_forward_undock = (ctrl_mode == MODE_MOVE && move_dir > 0.0f);
+  bool dock_forward_undock = is_bounded_undock_move();
   if (!dock_forward_undock && (ctrl_mode != MODE_IDLE || wheels_moving)) {
     ctrl_mode = MODE_IDLE;
     path_len = 0;

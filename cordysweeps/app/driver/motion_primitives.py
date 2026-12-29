@@ -8,6 +8,8 @@ import time
 
 from driver.dock_controller_helpers import _dock_hazard_err, dock_hazard_active
 
+MAX_DOCKED_UNDOCK_M = 0.60
+
 
 class MotionPrimitivesMixin:
     def _wait_motion_cond(self, timeout_s: float):
@@ -18,8 +20,14 @@ class MotionPrimitivesMixin:
         else:
             time.sleep(min(0.04, max(0.005, float(timeout_s))))
 
-    def _post_uart_wait_status(self) -> str:
-        if not self.engaged or dock_hazard_active(self):
+    def _stop_wheels_on_dock_fault(self, allow_dock_power: bool) -> None:
+        from driver.dock_controller_helpers import _tier2_power_active
+        if (not allow_dock_power) and _tier2_power_active(self) and getattr(self, "sock", None) is not None:
+            self._send_line("#STOP_WHEELS")
+
+    def _post_uart_wait_status(self, allow_dock_power: bool = False) -> str:
+        if self._motion_fault_active(allow_dock_power):
+            self._stop_wheels_on_dock_fault(allow_dock_power)
             return "fault"
         if self.goal_cancel_ev.is_set():
             self._send_line("#STOP_WHEELS")
@@ -29,25 +37,26 @@ class MotionPrimitivesMixin:
             return "uart_recovered"
         return "fault"
 
-    def _uart_abort_check(self):
-        if not self.engaged or dock_hazard_active(self):
+    def _uart_abort_check(self, allow_dock_power: bool = False):
+        if self._motion_fault_active(allow_dock_power):
+            self._stop_wheels_on_dock_fault(allow_dock_power)
             return "fault"
         if self.goal_cancel_ev.is_set():
             self._send_line("#STOP_WHEELS")
             return "cancelled"
         return None
 
-    def _uart_poll_step(self):
-        st = self._uart_abort_check()
+    def _uart_poll_step(self, allow_dock_power: bool = False):
+        st = self._uart_abort_check(allow_dock_power)
         if st is not None:
             return st
         return "recovered" if self.uart_recovered_ev.wait(timeout=0.10) else None
 
-    def _wait_uart_during_motion(self) -> str:
+    def _wait_uart_during_motion(self, allow_dock_power: bool = False) -> str:
         rec_deadline, st = time.monotonic() + 5.5, None
         while st is None and time.monotonic() < rec_deadline:
-            st = self._uart_poll_step()
-        return self._post_uart_wait_status()
+            st = self._uart_poll_step(allow_dock_power)
+        return self._post_uart_wait_status(allow_dock_power)
 
     def _obstacle_or_bumper_set(self) -> bool:
         return self.obstacle_ev.is_set() or self.bumper_ev.is_set()
@@ -79,6 +88,7 @@ class MotionPrimitivesMixin:
 
     def _check_abort_flags(self, allow_dock_power: bool = False):
         if self._motion_fault_active(allow_dock_power):
+            self._stop_wheels_on_dock_fault(allow_dock_power)
             return "fault"
         if self.goal_cancel_ev.is_set():
             self._send_line("#STOP_WHEELS")
@@ -89,7 +99,7 @@ class MotionPrimitivesMixin:
         if (ab := self._check_abort_flags(allow_dock_power)) is not None:
             return ab
         if self.uart_fault_ev.is_set():
-            return self._wait_uart_during_motion()
+            return self._wait_uart_during_motion(allow_dock_power)
         return self._check_motion_interrupt(stop_on_obstacle, stop_on_bumper)
 
     def _finish_motion_wait(self, ev: threading.Event, stop_on_obstacle: bool, stop_on_bumper: bool, allow_dock_power: bool = False) -> str:
@@ -170,6 +180,7 @@ class MotionPrimitivesMixin:
 
     def _ir_falloff_poll(self, max_ws_mm: float):
         if self._motion_fault_active(allow_dock_power=False):
+            self._stop_wheels_on_dock_fault(False)
             return "fault"
         if self.goal_cancel_ev.is_set():
             self._send_line("#STOP_WHEELS")
@@ -208,7 +219,7 @@ class MotionPrimitivesMixin:
         self.bumper_ev.clear()
         self._send_move_m(d_m, spd, allow_rear_touch=allow_rear_touch)
         tout = max(3.5, abs(d_m) / spd + 2.5)
-        st_m = self._wait_motion_ev(self.move_done_ev, tout, stop_on_obstacle=bool(stop_on_obstacle), allow_dock_power=(d_m > 0.0))
+        st_m = self._wait_motion_ev(self.move_done_ev, tout, stop_on_obstacle=bool(stop_on_obstacle), allow_dock_power=(0.0 < d_m <= MAX_DOCKED_UNDOCK_M))
         return {"success": st_m not in ("cancelled", "fault", "snag"), "status": st_m}
 
     def execute_move_primitive(
@@ -217,7 +228,8 @@ class MotionPrimitivesMixin:
         allow_rear_touch: bool = False,
     ) -> dict:
         """Execute an explicit linear move (m) with optional right-IR corner-falloff stop."""
-        if (reason := self._motion_abort_reason()):
+        allow_dock = 0.0 < float(dist_m) <= MAX_DOCKED_UNDOCK_M
+        if (reason := self._motion_abort_reason(allow_dock_power=allow_dock)):
             return {"success": False, "status": "fault", "message": reason}
         self.goal_cancel_ev.clear()
         self._in_corner_maneuver = True
@@ -239,10 +251,14 @@ class MotionPrimitivesMixin:
         raw_back = (corner_r + 0.008) - (d_front_x + front_gap)
         return 0.0 if raw_back <= 0.0 else max(0.035, min(0.088, raw_back))
 
-    def _motion_abort_reason(self) -> str:
+    def _dock_power_motion_err(self, allow_dock_power: bool) -> str:
+        from driver.dock_controller_helpers import _tier2_power_active
+        return "Robot is docked on external power \u2014 undock first" if ((not allow_dock_power) and _tier2_power_active(self)) else ""
+
+    def _motion_abort_reason(self, allow_dock_power: bool = False) -> str:
         if getattr(getattr(self, "backend", None), "uses_nav2_controller", False):
             return "Motion primitives not supported on ros2_cmd_vel backend"
-        return _dock_hazard_err(self) or ("" if self._ready_for_motion() else "Engage robot first")
+        return self._dock_power_motion_err(allow_dock_power) or _dock_hazard_err(self) or ("" if self._ready_for_motion() else "Engage robot first")
 
     def _ready_for_motion(self) -> bool:
         return bool(self.engaged and self.auto_mode and self.sock and not dock_hazard_active(self))

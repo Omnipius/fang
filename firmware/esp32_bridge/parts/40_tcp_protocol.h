@@ -358,6 +358,12 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
         std::isfinite(v) && std::isfinite(w)) {
       if ((v != 0.0f || w != 0.0f) && reject_if_analog_refresh_pending()) return;
       if ((v != 0.0f || w != 0.0f) && is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
+      if (v == 0.0f && w == 0.0f && is_docked_power()) {
+        vel_target_v = 0.0f; vel_target_w = 0.0f;
+        ctrl_mode = MODE_IDLE; path_len = 0; path_idx = 0;
+        pending_stop_wheels = true; clear_aux_wheel_cmds();
+        return;
+      }
       if (v >= 0.0f) last_reverse_ms = 0;
       vel_target_v = v;
       vel_target_w = w;
@@ -382,7 +388,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     int touch = 0;
     if (sscanf(line.c_str() + 6, "%f %f %d", &dist_mm, &spd_mms, &touch) >= 1 &&
         std::isfinite(dist_mm) && std::isfinite(spd_mms)) {
-      if (dist_mm <= 0.0f && is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
+      if ((dist_mm <= 0.0f || dist_mm > 605.0f) && is_docked_power()) { emit_frame("#E BLOCKED docked\x1A"); return; }
       uint32_t now = esphome::millis();
       if (dist_mm >= 0.0f) last_reverse_ms = 0;
       move_start_ox = odom_x;

@@ -106,6 +106,7 @@ class InterlockAndUndockSafetyTests(unittest.TestCase):
         drv.ext_pwr, drv.vext_v = 0, 0.0
         drv._check_motion_interrupt = lambda *_a: None
         drv._motion_fault_active = lambda *_a: MotionPrimitivesMixin._motion_fault_active(drv, *_a)
+        drv._stop_wheels_on_dock_fault = lambda *_a: MotionPrimitivesMixin._stop_wheels_on_dock_fault(drv, *_a)
         drv._check_abort_flags = lambda *_a: MotionPrimitivesMixin._check_abort_flags(drv, *_a)
         drv.goal_cancel_ev.set()
         drv.move_done_ev.set()

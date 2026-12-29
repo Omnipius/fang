@@ -424,7 +424,7 @@ def _undock_status_err(st: str) -> str:
 
 def _wait_undock_motion(drv) -> str:
     if hasattr(drv, "_wait_motion_ev"):
-        return _undock_status_err(drv._wait_motion_ev(drv.move_done_ev, 10.0))
+        return _undock_status_err(drv._wait_motion_ev(drv.move_done_ev, 10.0, allow_dock_power=True))
     if not drv.move_done_ev.wait(timeout=10.0):
         drv._send_line("#STOP")
         return "Undock move timed out"

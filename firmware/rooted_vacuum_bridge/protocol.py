@@ -182,11 +182,14 @@ class BridgeProtocolSession:
     def _motion_blocked_by_dock(self) -> bool:
         return (self._wheels_active or self._motion is not None) and not self._is_undock_move()
 
+    def _dock_stop_event(self, was_dock_back: bool) -> str:
+        if was_dock_back and not self._hazard_active(): return "#E DOCKED"
+        return "#E BLOCKED docked" if self._motion_blocked_by_dock() else ""
+
     def _sync_dock_power_interlock(self, events: list, was_dock_back: bool = False) -> None:
         if self._in_dock_back_mode() or not self._docked_power_active(): return
         self._stop_docked_motors(events)
-        if was_dock_back: events.extend(self._finish_motion("#E DOCKED"))
-        elif self._motion_blocked_by_dock(): events.extend(self._finish_motion("#E BLOCKED docked"))
+        if (ev := self._dock_stop_event(was_dock_back)): events.extend(self._finish_motion(ev))
     def _sync_hazards(self) -> list:
         sensors, events, was_dock = self.adapter.read_sensors(), [], self._in_dock_back_mode()
         self._sync_bumper_hazard(sensors, events)
@@ -354,23 +357,18 @@ class BridgeProtocolSession:
             return ["#E CAP_DISABLED side_brush"]
         return self._cmd_motor("side_brush", max(0, min(100, safe_int(arg))), self.adapter.set_side_brush)
 
+    def _apply_vel_cmd(self, lin: float, ang: float) -> list:
+        nonzero = (lin != 0.0 or ang != 0.0)
+        if self._docked_power_active():
+            return self._finish_motion("#E BLOCKED docked") if nonzero else (self._halt_wheels_only(), [])[1]
+        self._motion, self._path_wps, self.mode, self._wheels_active = None, [], 0, nonzero
+        self.adapter.set_wheel_velocity(lin, ang); return []
+
     def _cmd_vel(self, arg: str) -> list:
         parts = arg.split()
-        if len(parts) < 2:
-            return ["#E BAD_VEL"]
-        haz = self._hazard_active()
-        if haz:
-            return [haz]
-        if self._docked_power_active():
-            return self._finish_motion("#E BLOCKED docked")
-        lin = clamp(safe_float(parts[0]), -self.max_lin, self.max_lin)
-        ang = clamp(safe_float(parts[1]), -self.max_ang, self.max_ang)
-        self._motion = None
-        self._path_wps = []
-        self.mode = 0
-        self._wheels_active = (abs(lin) > 0.0 or abs(ang) > 0.0)
-        self.adapter.set_wheel_velocity(lin, ang)
-        return []
+        if len(parts) < 2: return ["#E BAD_VEL"]
+        if (haz := self._hazard_active()): return [haz]
+        return self._apply_vel_cmd(clamp(safe_float(parts[0]), -self.max_lin, self.max_lin), clamp(safe_float(parts[1]), -self.max_ang, self.max_ang))
 
     def _move_cmd_blocked(self, kind: str, dist: float) -> list:
         if (haz := self._hazard_active()): return [haz]

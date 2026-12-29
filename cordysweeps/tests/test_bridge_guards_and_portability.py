@@ -368,7 +368,7 @@ class BridgeGuardsAndPortabilityTests(unittest.TestCase):
         self.assertIn("bool turret_bump = (bmask & 48) != 0;\n          bool no_retract = rear_tight || turret_bump || !fwd_motion;", fw20)
         self.assertEqual(fw20.count("if (no_retract) {"), 2)
         with open(os.path.join(fw_p, "35_motion_control.h"), encoding="utf-8") as f:
-            self.assertIn("if (!auto_digital_polled || (!auto_power_polled && ctrl_mode != MODE_MOVE)) {", f.read())
+            self.assertIn("if (!auto_digital_polled || (!auto_power_polled && !is_bounded_undock_move())) {", f.read())
         self.assertIn("if (auto_digital_polled && auto_power_polled &&", fw50)
         self.assertIn("if (aux_free_slots() >= 1) {", fw50)
         self.assertEqual(fw50.count("if (aux_free_slots() >= 2) {"), 2)

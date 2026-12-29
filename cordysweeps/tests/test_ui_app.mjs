@@ -5570,6 +5570,23 @@ test('Failed map image load retries after throttle window and clears on recovery
   assert.equal(footVal, vm.runInContext('MAP_LOAD_ERR_MSG', ctx.sandbox));
   createdImgs.at(-1).onload();
   assert.equal(vm.runInContext('mapLoadFailed', ctx.sandbox), false);
+  // Stalled map load in mapping mode and during live_env_version bump surfaces MAP_LOAD_ERR_MSG and aborts superseded image
+  vm.runInContext(`st.stack_mode = 'mapping'; mapLoadFailed = false; mapLoadInFlight = true; mapLoadStartedAt = ${nowTs}; lastMapRefresh = 0;`, ctx.sandbox);
+  const stalledMappingPrev = createdImgs.at(-1);
+  vm.runInContext(`activeMapImgReq = null;`, ctx.sandbox);
+  ctx.sandbox.refreshMapImg('api/map.png?t=' + nowTs, nowTs);
+  const hungImg = createdImgs.at(-1);
+  assert.notEqual(hungImg, stalledMappingPrev);
+  footVal = 'Initial';
+  await ctx.sandbox.syncMapFromPoll(9, nowTs + 16000);
+  assert.equal(vm.runInContext('mapLoadFailed', ctx.sandbox), true);
+  assert.equal(footVal, vm.runInContext('MAP_LOAD_ERR_MSG', ctx.sandbox));
+  assert.equal(hungImg.src, '');
+  assert.equal(hungImg.onload, null);
+  // handleDirtyFloorListErr clears floorsLoaded so retry poll retries loadFloors()
+  vm.runInContext(`floorsLoaded = true;`, ctx.sandbox);
+  ctx.sandbox.handleDirtyFloorListErr('500');
+  assert.equal(vm.runInContext('floorsLoaded', ctx.sandbox), false);
   // setMode('nav') writes #foot exactly once with unified hint
   footWrites = 0; footVal = 'Initial';
   ctx.sandbox.setMode('nav');
