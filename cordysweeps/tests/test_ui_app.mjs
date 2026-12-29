@@ -5696,6 +5696,7 @@ test('robot-switch asset recovery, mapping refresh ordering, cleaned abort, and 
   assert.equal(ctx.sandbox.handleStopDockError({ docking: false, dock_error: 'dock err' }, true), true);
   assert.equal(foot.innerText, 'Keep active hint');
   // saveMap preserves Map metadata refresh failed: when api/meta fails even if dock_calibration is returned
+  vm.runInContext(`floorReloadDirty = false;`, ctx.sandbox);
   metaFail = true;
   await ctx.sandbox.saveMap();
   assert.match(foot.innerText, /^Map metadata refresh failed:/);
@@ -5714,5 +5715,28 @@ test('robot-switch asset recovery, mapping refresh ordering, cleaned abort, and 
   await pPlan;
   assert.equal(applied, false);
   assert.equal(foot.innerText, 'Active mission hint');
+  // refreshExitedMappingMap returns false while mapLoadInFlight defers post-exit fetch
+  vm.runInContext(`mapLoadInFlight = true; mapLoadStartedAt = Date.now(); lastMapRefresh = 0; lastStackMode = 'mapping'; lastLiveEnvVer = 1; st = { stack_mode: 'standby', status: { live_env_version: 2 } };`, ctx.sandbox);
+  assert.equal(await ctx.sandbox.refreshExitedMappingMap(Date.now(), vm.runInContext('pollEpoch', ctx.sandbox)), false);
+  // saveMap does not abort a new-floor image when pollEpoch advances during loadMetaSafe
+  const nfImg = { src: 'api/map.png?newfloor=1', onload: () => {}, onerror: () => {} };
+  vm.runInContext(`activeMapImgReq = null;`, ctx.sandbox);
+  ctx.sandbox.loadMeta = async () => { vm.runInContext(`pollEpoch++;`, ctx.sandbox); ctx.sandbox.activeMapImgReq = nfImg; return false; };
+  await ctx.sandbox.saveMap();
+  assert.equal(nfImg.src, 'api/map.png?newfloor=1');
+  ctx.sandbox.loadMeta = origLoadMeta;
+  // handlePlanAbort skips overwriting #foot when planOverlaySeq advanced via clearPlanOverlays
+  foot.innerText = 'Zone refresh failed: 500';
+  vm.runInContext(`planBusyKind = ''; planOverlaySeq = 10;`, ctx.sandbox);
+  ctx.sandbox.handlePlanAbort({ timedOut: false }, 9, vm.runInContext('pollEpoch', ctx.sandbox));
+  assert.equal(foot.innerText, 'Zone refresh failed: 500');
+  // surfacePlanApiFeedback suppresses failure toast on stale:true and preserves error details
+  assert.equal(ctx.sandbox.surfacePlanApiFeedback('api/preview_coverage', { success: false, stale: true, message: 'Stale' }), false);
+  assert.equal(ctx.sandbox.surfacePlanApiFeedback('api/preview_coverage', { success: false, error: 'Planner crashed' }), true);
+  assert.equal(foot.innerText, 'Planner crashed');
+  // restoreDrawSavedFoot preserves server message after switching back to select mode
+  const epNow = vm.runInContext('pollEpoch', ctx.sandbox), drNow = vm.runInContext('drawEpoch', ctx.sandbox);
+  ctx.sandbox.restoreDrawSavedFoot(epNow, drNow, false, 'Keep-out saved (mask updated)');
+  assert.equal(foot.innerText, 'Keep-out saved (mask updated)');
   assert.ok(metaCalls >= 0);
 });

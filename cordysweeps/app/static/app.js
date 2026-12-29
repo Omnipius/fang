@@ -1727,11 +1727,11 @@ async function refreshExitedMappingMap(now, expectedEp) {
   if (epochStale(expectedEp)) return false;
   await refreshZones();
   if (epochStale(expectedEp)) return false;
-  if (lastMapRefresh <= now && !isMapLoadBusy(now)) {
-    const ts = Math.max(now, Date.now());
-    lastMapRefresh = ts;
-    refreshMapImg(buildMapUrl('t=' + ts));
-  }
+  if (lastMapRefresh > now) return true;
+  if (isMapLoadBusy(now)) return false;
+  const ts = Math.max(now, Date.now());
+  lastMapRefresh = ts;
+  refreshMapImg(buildMapUrl('t=' + ts));
   return true;
 }
 function shouldRefreshMappingMap(now) {
@@ -1903,13 +1903,19 @@ function startupDataReady() {
 function shouldAdvanceLiveEnvVer(mapDispatched) {
   return mapDispatched || !mapLayers.live_obs || lastLiveEnvVer < 0;
 }
+function shouldAdvanceStackMode(mapDispatched) {
+  return !exitedMappingStack() || mapDispatched;
+}
+function commitSyncedMapState(envVer, mapDispatched) {
+  if (shouldAdvanceLiveEnvVer(mapDispatched)) lastLiveEnvVer = envVer;
+  if (shouldAdvanceStackMode(mapDispatched)) lastStackMode = st.stack_mode || 'standby';
+}
 async function finishSyncedState(expectedEp, dEp = cleanDispatchEpoch) {
   const m = st.mission || {}, s = st.status || {};
   const envVer = Number(s.live_env_version || 0);
   const mapDispatched = await syncMapFromPoll(envVer, Date.now(), expectedEp);
   if (expectedEp !== pollEpoch) return;
-  if (shouldAdvanceLiveEnvVer(mapDispatched)) lastLiveEnvVer = envVer;
-  lastStackMode = st.stack_mode || 'standby';
+  commitSyncedMapState(envVer, mapDispatched);
   applyPolledUiState(m, s, dEp);
 }
 function clearStartupErrIfReady() {
@@ -2006,17 +2012,21 @@ async function refreshZonesSafe() {
   try { return await refreshZones(); }
   catch (e) { const msg = `Zone refresh failed: ${e.message || e}`; setFoot(msg); showToast(msg); return false; }
 }
+async function finishSavedMap(r, myEp) {
+  warnKeepoutSync(r);
+  const metaOk = await loadMetaSafe();
+  if (myEp !== pollEpoch) return;
+  refreshMapImgAt(buildMapUrl('t=' + Date.now()));
+  if (metaOk && r.dock_calibration) {
+    setFoot(`${r.message} | Dock cal: wall=${r.dock_calibration.dock_wall_target_m}m rear=${r.dock_calibration.dock_rear_angle_deg}deg`);
+  }
+}
 async function saveMap() {
   closeMenus();
+  const myEp = pollEpoch;
   await withBusy('btn_save_map', async () => {
     const r = await callApi('api/mapping/save', {});
-    if (!r || r.success === false) return;
-    warnKeepoutSync(r);
-    const metaOk = await loadMetaSafe();
-    refreshMapImgAt(buildMapUrl('t=' + Date.now()));
-    if (metaOk && r.dock_calibration) {
-      setFoot(`${r.message} | Dock cal: wall=${r.dock_calibration.dock_wall_target_m}m rear=${r.dock_calibration.dock_rear_angle_deg}deg`);
-    }
+    if (r && r.success !== false && myEp === pollEpoch) await finishSavedMap(r, myEp);
   });
 }
 async function pauseOrResumeClean() {
@@ -2351,11 +2361,16 @@ function restoreSaveBtnFocusIfLost(fromDrawbar) {
     document.getElementById('draw_save_btn')?.focus?.();
   }
 }
+function restoreDrawSavedFoot(myEp, myDrawEp, fromDrawbar, msg) {
+  if (myEp !== pollEpoch || drawEpoch !== myDrawEp) return;
+  setMode('select', fromDrawbar);
+  if (msg) setFoot(msg);
+}
 async function saveDrawnDivider(myDrawEp, fromDrawbar) {
   const myEp = pollEpoch;
   const r = await callApi('api/zones/dividers', { points: polyPts });
   if (!r || r.success === false) return false;
-  if (myEp === pollEpoch && drawEpoch === myDrawEp) setMode('select', fromDrawbar);
+  restoreDrawSavedFoot(myEp, myDrawEp, fromDrawbar, r.message);
   await finishZoneMutation(myEp);
   return true;
 }
@@ -2384,7 +2399,7 @@ async function saveDrawnZone(myDrawEp, fromDrawbar) {
   const r = await callApi(url, payload);
   if (!r || r.success === false) return false;
   warnKeepoutSync(r);
-  if (myEp === pollEpoch && drawEpoch === myDrawEp) setMode('select', fromDrawbar);
+  restoreDrawSavedFoot(myEp, myDrawEp, fromDrawbar, r.message);
   await finishZoneMutation(myEp);
   return true;
 }
@@ -2574,15 +2589,20 @@ function showPlanTimeout(mySeq, myEp) {
 function handlePlanAbort(req, mySeq, myEp) {
   if (myEp === pollEpoch && !planBusyKind) setPlanStatsLive('polite');
   if (req?.timedOut) { showPlanTimeout(mySeq, myEp); return; }
-  const canShowCancel = myEp === pollEpoch && !planBusyKind && !isRobotBusyForPlan() && !activeMissionStatsShown;
+  const canShowCancel = myEp === pollEpoch && mySeq === planOverlaySeq && !planBusyKind && !isRobotBusyForPlan() && !activeMissionStatsShown;
   if (!canShowCancel) return;
   clearPreviewStats();
   setFoot('Path planning cancelled.');
 }
 function surfacePlanApiFeedback(url, res) {
-  if (!res) return;
-  if (res.success === false) { const m = formatFailMsg(url, res); setFoot(m); showToast(m); return; }
+  if (!res || res.stale === true) return false;
+  if (res.success === false) {
+    const m = formatFailMsg(url, res);
+    clearPreviewStats(); setPlanStatsLive('polite'); setFoot(m); showToast(m);
+    return true;
+  }
   if (res.message) setFoot(res.message);
+  return false;
 }
 async function execPlanRequest(url, req, applyFn) {
   const mySeq = ++planOverlaySeq, myEp = pollEpoch;
@@ -2590,8 +2610,7 @@ async function execPlanRequest(url, req, applyFn) {
   const res = await callApi(url, { zone_ids: Array.from(selectedRooms) }, 'POST', reqOpts);
   if (res?.aborted) { handlePlanAbort(req, mySeq, myEp); return; }
   if (activePlanReq !== req || isPlanOverlayStale(mySeq, myEp)) return;
-  surfacePlanApiFeedback(url, res);
-  applyFn(res);
+  if (!surfacePlanApiFeedback(url, res)) applyFn(res);
 }
 async function runPlanAction(btnId, kind, waitLabel, startMsg, url, applyFn) {
   if (busyIds.has(btnId) || planBusyKind) return;

@@ -373,7 +373,7 @@ class BridgeProtocolSession:
     def _dock_or_bumper_blk(self, kind: str, dist: float) -> list:
         if self._docked_power_active() and not _is_bounded_undock_move(kind, dist):
             return self._finish_motion("#E DOCKED" if kind == "dock_back" else "#E BLOCKED docked")
-        return self._bumper_blk() if kind in ("move", "dock_back") else []
+        return self._bumper_blk()
     def _move_cmd_blocked(self, kind: str, dist: float) -> list:
         haz = self._hazard_active()
         return [haz] if haz else self._dock_or_bumper_blk(kind, dist)

@@ -400,6 +400,9 @@ class RxAndDockInterlocksTests(unittest.TestCase):
         self.assertEqual(sess.handle_line("#VEL 0.2 0"), ["#E BUMPER 2"])
         self.assertEqual(sess.handle_line("#MOVE 200 100"), ["#E BUMPER 2"])
         self.assertEqual(sess.handle_line("#PATH 0 0 0.5,0.0"), ["#E BUMPER 2"])
+        self.assertEqual(sess.handle_line("#ROTATE 1.0 0.5"), ["#E BUMPER 2"])
+        self.assertEqual(sess.handle_line("#ROTATE_REL 0.5 0.5"), ["#E BUMPER 2"])
+        self.assertIsNone(sess._motion)
         ad.sensors["bmask"] = 0; sess._prev_bmask = 0
         sess.handle_line("#MOVE 200 100")
         ad.step = lambda _dt: setattr(ad, "_healthy", False)
