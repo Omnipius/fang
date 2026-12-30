@@ -17,7 +17,7 @@
         <label class="menu-field">Active Robot
           <select id="robot_select" aria-label="Active robot"></select>
         </label>
-        <div class="toolbar compact">
+        <div class="toolbar compact menu-actions">
           <button id="btn_robot_add" class="sm" type="button">+ Add</button>
           <button id="btn_robot_edit" class="sm" type="button">Edit</button>
           <button id="btn_robot_del" class="danger sm" type="button">Delete</button>
@@ -36,7 +36,7 @@
         <label class="menu-field">Floor
           <select id="floor_select" aria-label="Active floor"></select>
         </label>
-        <div class="toolbar compact">
+        <div class="toolbar compact menu-actions">
           <button id="btn_floor_add" class="sm" type="button">+ Add</button>
           <button id="btn_floor_rename" class="sm" type="button">Rename</button>
           <button id="btn_floor_del" class="danger sm" type="button">Delete</button>
@@ -62,7 +62,7 @@
           <summary><span>Diagnostics</span><span id="diag_ver" class="badge badge-xs">v--</span></summary>
           <div class="diag-badges" id="diag_badges"></div>
           <div class="sub" id="motion_txt"></div>
-          <div class="toolbar compact">
+          <div class="toolbar compact menu-actions">
             <button id="btn_engage" class="sm" type="button" title="Wake Nav2 and connect to the robot in Test Mode for live scan diagnostics">Connect Bridge</button>
             <button id="btn_undock" class="sm" type="button" title="Drive straight off the charging dock">Undock</button>
             <button id="btn_disengage" class="sm" type="button" title="Release Test Mode and return Nav2 to low-CPU standby">Sleep Bridge</button>
@@ -107,7 +107,7 @@
       <span class="spacer"></span>
 
       <div class="zoom-group" role="group" aria-label="Map orientation and zoom">
-        <button id="btn_rotate_view" class="sm" type="button" aria-label="Rotate map view 90 degrees" aria-pressed="false" title="Rotate map view 90°">&#8635; Rotate</button>
+        <button id="btn_rotate_view" class="sm icon-btn" type="button" aria-label="Rotate map view 90 degrees" aria-pressed="false" title="Rotate map view 90°"><svg class="icon-svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg></button>
         <button id="btn_zoom_out" class="sm" type="button" aria-label="Zoom out" title="Zoom Out">-</button>
         <span id="zoom_lbl" class="zoom-lbl">100%</span>
         <button id="btn_zoom_in" class="sm" type="button" aria-label="Zoom in" title="Zoom In">+</button>
@@ -206,7 +206,7 @@
         <label class="inline-opt"><input type="checkbox" id="rooms_select_all"><span>Select All</span></label>
       </div>
       <div class="list" id="rooms_list"></div>
-      <div class="toolbar compact">
+      <div class="toolbar compact clean-actions">
         <button id="btn_preview" type="button">Preview Path</button>
         <button id="btn_sim" type="button">Simulate</button>
         <button id="btn_clean_sel" class="ok" type="button">Clean Selected</button>

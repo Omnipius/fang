@@ -2236,6 +2236,17 @@ function tracePathPts(pts, mapFn, closed) {
   if (closed) ctx.closePath();
 }
 
+function canvasDisplayScale() {
+  const r = cv?.getBoundingClientRect?.();
+  const dispW = Number(r?.width) || 0;
+  const mapW = Number(cv?.width) || 0;
+  if (dispW <= 0 || mapW <= 0) return 1;
+  return dispW / mapW;
+}
+function canvasLabelPx(basePx, minPx, maxPx) {
+  const scale = Math.max(0.32, Math.min(1.0, canvasDisplayScale()));
+  return Math.round(Math.max(minPx, Math.min(maxPx, basePx / scale)));
+}
 function drawUprightText(x, y, fn) {
   ctx.save();
   ctx.translate(x, y);
@@ -2264,7 +2275,7 @@ function drawDockMarker(dock) {
   const [lx, ly] = pt(dep + 0.04, hw + 0.14);
   drawUprightText(lx, ly, () => {
     ctx.fillStyle = '#fde047'; ctx.strokeStyle = '#0f172a'; ctx.lineWidth = 2.5;
-    ctx.font = `bold ${Math.max(10, Math.round(S * 4.5))}px sans-serif`;
+    ctx.font = `bold ${Math.max(canvasLabelPx(10, 10, 20), Math.round(S * 4.5))}px sans-serif`;
     ctx.textBaseline = 'middle';
     ctx.strokeText('DOCK', 0, 0); ctx.fillText('DOCK', 0, 0);
   });
@@ -2931,14 +2942,38 @@ function makeRoomRow(z, color) {
   d.appendChild(lbl); d.appendChild(btn);
   return d;
 }
+function makeSvgEl(tag) {
+  return typeof document.createElementNS === 'function'
+    ? document.createElementNS('http://www.w3.org/2000/svg', tag)
+    : document.createElement(tag);
+}
+function makeTrashIcon() {
+  const svg = makeSvgEl('svg');
+  svg.setAttribute('class', 'icon-svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '16');
+  svg.setAttribute('height', '16');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = makeSvgEl('path');
+  path.setAttribute('d', 'M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m3 0-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6m5 5v6m4-6v6');
+  svg.appendChild(path);
+  return svg;
+}
 function makeDividerRow(dv, idx) {
   const d = document.createElement('div');
   bindSelectableRow(d, 'divider', dv.id);
   const sp = document.createElement('span');
   bindSelectableLabel(sp, 'divider', dv.id, dividerLabel(dv, idx));
-  const btn = document.createElement('button'); btn.className = 'danger sm'; btn.textContent = '\u00d7';
+  const btn = document.createElement('button'); btn.className = 'danger sm icon-btn';
+  btn.title = 'Delete divider';
   btn.setAttribute('aria-label', `Delete divider ${sp.textContent}`);
   btn.setAttribute('data-focus-key', `divider:${dv.id}:del`);
+  btn.appendChild(makeTrashIcon());
   btn.onclick = () => delDivider(dv.id);
   d.appendChild(sp); d.appendChild(btn);
   return d;
@@ -3018,9 +3053,11 @@ function makeToggleZoneRow(item, fallbackName, kind, onToggle, onDel) {
   tbtn.setAttribute('aria-label', `${on ? 'Disable' : 'Enable'} ${label} (${on ? 'ON' : 'OFF'})`);
   tbtn.setAttribute('data-focus-key', `${kind}:${item.id}:toggle`);
   tbtn.onclick = () => onToggle(item.id);
-  const dbtn = document.createElement('button'); dbtn.className = 'danger sm'; dbtn.textContent = '\u00d7';
+  const dbtn = document.createElement('button'); dbtn.className = 'danger sm icon-btn';
+  dbtn.title = `Delete ${label}`;
   dbtn.setAttribute('aria-label', `Delete ${label}`);
   dbtn.setAttribute('data-focus-key', `${kind}:${item.id}:del`);
+  dbtn.appendChild(makeTrashIcon());
   dbtn.onclick = () => onDel(item.id);
   d.appendChild(nm); d.appendChild(rbtn); d.appendChild(tbtn); d.appendChild(dbtn);
   return d;
@@ -3436,8 +3473,9 @@ function drawOneRoomZone(z, col) {
   const [lx, ly] = roomLabelXY({ ...z, polygon: pts });
   const [tx, ty] = worldToCanvas(lx, ly);
   drawUprightText(tx, ty, () => {
-    ctx.font = 'bold 12px Inter,sans-serif'; ctx.textAlign = 'center';
-    ctx.strokeStyle = 'rgba(7,13,24,0.85)'; ctx.lineWidth = 3; ctx.strokeText(label, 0, 0);
+    const px = canvasLabelPx(12, 12, 26);
+    ctx.font = `bold ${px}px Inter,sans-serif`; ctx.textAlign = 'center';
+    ctx.strokeStyle = 'rgba(7,13,24,0.85)'; ctx.lineWidth = Math.max(3, Math.round(px * 0.22)); ctx.strokeText(label, 0, 0);
     ctx.fillStyle = '#e2e8f0'; ctx.fillText(label, 0, 0);
   });
 }
@@ -3477,8 +3515,9 @@ function drawPolyLabel(poly, label, color) {
   const cy = pts.reduce((a, p) => a + p[1], 0) / pts.length;
   const [tx, ty] = worldToCanvas(cx, cy);
   drawUprightText(tx, ty, () => {
-    ctx.font = 'bold 10px Inter,sans-serif'; ctx.textAlign = 'center';
-    ctx.strokeStyle = 'rgba(7,13,24,0.85)'; ctx.lineWidth = 2.5; ctx.strokeText(label, 0, 0);
+    const px = canvasLabelPx(10, 10, 20);
+    ctx.font = `bold ${px}px Inter,sans-serif`; ctx.textAlign = 'center';
+    ctx.strokeStyle = 'rgba(7,13,24,0.85)'; ctx.lineWidth = Math.max(2.5, Math.round(px * 0.22)); ctx.strokeText(label, 0, 0);
     ctx.fillStyle = color; ctx.fillText(label, 0, 0);
   });
 }

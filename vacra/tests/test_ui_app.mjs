@@ -111,6 +111,7 @@ function loadAppSandbox(fetchHandler = null) {
       hidden: false,
       getElementById: getEl,
       createElement: (tag) => makeElement(tag),
+      createElementNS: (_ns, tag) => makeElement(tag),
       createTextNode: (t) => ({ nodeType: 3, textContent: t }),
       addEventListener: (name, fn) => { docListeners.set(name, fn); },
       _emit: (name, ev = {}) => { const fn = docListeners.get(name); if (fn) return fn(ev); },
@@ -260,7 +261,12 @@ test('index.html has zero inline event handlers and matches layer checkboxes & s
   assert.match(menuSettings, /id="theme_select"/);
   assert.match(menuSettings, /id="sec_diag"/);
   assert.ok(html.indexOf('id="foot"') < html.indexOf('id="map_wrap"'), '#foot instruction hint must appear above #map_wrap');
-  assert.match(html, /id="btn_rotate_view"[^>]*>[^<]*Rotate</);
+  const rotBtnMatch = html.match(/<button id="btn_rotate_view"[^>]*>([\s\S]*?)<\/button>/);
+  assert.ok(rotBtnMatch, 'Rotate button missing');
+  assert.match(rotBtnMatch[0], /aria-label="Rotate map view 90 degrees"/);
+  assert.match(rotBtnMatch[0], /class="sm icon-btn"/);
+  assert.match(rotBtnMatch[1], /<svg class="icon-svg"[^>]*aria-hidden="true"/);
+  assert.doesNotMatch(rotBtnMatch[1], /Rotate/);
   assert.doesNotMatch(html, /id="ko_sync"/);
   assert.doesNotMatch(html, /Vac ON/);
   assert.match(html, /<details class="sec-mini" id="sec_clean_opts">/);
@@ -5463,9 +5469,40 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   apCtx.sandbox.finishAutoCalStatus({ active: false });
   assert.equal(vm.runInContext('activeCalibFlag', apCtx.sandbox), false);
   assert.equal(apCtx.getEl('cal_auto_msg').innerText, '');
-  // Divider and zone delete buttons use multiplication sign (WCAG 2.5.3)
-  assert.equal(tzRowOn.children[3].textContent, '\u00d7');
-  assert.equal(fdCtx.sandbox.makeDividerRow({ id: 'd1', name: 'Hall', points: [[0, 0], [1, 0]] }, 0).children[1].textContent, '\u00d7');
+  // Divider and zone delete buttons use inline SVG trash icons with preserved aria-labels
+  const zoneDelBtn = tzRowOn.children[3];
+  const divDelBtn = fdCtx.sandbox.makeDividerRow({ id: 'd1', name: 'Hall', points: [[0, 0], [1, 0]] }, 0).children[1];
+  for (const b of [zoneDelBtn, divDelBtn]) {
+    assert.equal(b.className, 'danger sm icon-btn');
+    assert.equal(b.textContent, '');
+    assert.equal(b.innerHTML, '');
+    assert.equal(b.children.length, 1);
+    assert.equal(b.children[0].tagName, 'SVG');
+    assert.equal(b.children[0].getAttribute('aria-hidden'), 'true');
+    assert.equal(b.children[0].children[0].tagName, 'PATH');
+  }
+  assert.match(zoneDelBtn.getAttribute('aria-label'), /^Delete /);
+  assert.match(divDelBtn.getAttribute('aria-label'), /^Delete divider /);
+  // makeSvgEl falls back to createElement when createElementNS is unavailable
+  const origCreateNS = fdCtx.sandbox.document.createElementNS;
+  delete fdCtx.sandbox.document.createElementNS;
+  const fallbackIcon = fdCtx.sandbox.makeTrashIcon();
+  fdCtx.sandbox.document.createElementNS = origCreateNS;
+  assert.equal(fallbackIcon.tagName, 'SVG');
+  assert.equal(fallbackIcon.children[0].tagName, 'PATH');
+  // canvasLabelPx scales labels up on narrow mobile viewports and defaults safely when unmeasured
+  const cvEl = fdCtx.getEl('cv');
+  cvEl.width = 1000;
+  cvEl.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1000, height: 1000 });
+  assert.equal(fdCtx.sandbox.canvasLabelPx(12, 12, 26), 12);
+  cvEl.getBoundingClientRect = () => ({ left: 0, top: 0, width: 350, height: 350 });
+  assert.equal(fdCtx.sandbox.canvasLabelPx(12, 12, 26), 26);
+  cvEl.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 });
+  assert.equal(fdCtx.sandbox.canvasLabelPx(12, 12, 26), 12);
+  // Mobile layout grid and icon-button CSS rules exist
+  for (const pat of [/\.icon-btn\{/, /\.top-menus\{display:grid/, /\.map-toolbar \.btn-group\{display:grid/, /\.map-toolbar #btn_rotate_view\{margin-right:auto\}/, /\.safety-bar\{display:grid/, /\.clean-actions\{display:grid/, /\.item\{flex-wrap:nowrap/]) {
+    assert.match(stylesCss, pat);
+  }
   }
 });
 
