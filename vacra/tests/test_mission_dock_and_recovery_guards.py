@@ -3,6 +3,7 @@
 """Unit tests for final dock cancellation, floor error resets, recovery guards, and stale state snapshots."""
 
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock
@@ -435,7 +436,7 @@ class MissionDockAndRecoveryGuardsTests(unittest.TestCase):
             def __exit__(self, *_a): lock_state["held"] = False
         seen_held = []
         mgr_idle = SimpleNamespace(
-            latest_status={"engaged": False}, nav_state="idle", last_activity_ts=0.0,
+            latest_status={"engaged": False}, nav_state="idle", last_activity_ts=time.monotonic() - 200.0,
             get_live_state=lambda force=True: (seen_held.append(lock_state["held"]), {"status": {"engaged": False}, "stale": False})[1],
             stop_stack=MagicMock(), get_logger=lambda: MagicMock(),
         )
