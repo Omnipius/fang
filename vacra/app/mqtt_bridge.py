@@ -227,6 +227,10 @@ class MqttBridge:
             return cls._parse_clean_zones_dict(parsed)
         raise ValueError("clean_zones payload must be a JSON object, list, or zone string")
 
+    def _log_dispatch_failure(self, action: str, res):
+        if isinstance(res, dict) and res.get("success") is False:
+            self._log("warning", f"MQTT {action} rejected: {res.get('message') or 'unknown error'}")
+
     def _handle_clean_zones(self, payload: str):
         try:
             zone_ids, vacuum, brush, dock_after = self._parse_clean_zones_payload(payload)
@@ -234,11 +238,11 @@ class MqttBridge:
             self._log("warning", f"Ignoring invalid clean_zones payload: {exc}")
             return
         if self.on_clean_zones is not None:
-            self.on_clean_zones(zone_ids, vacuum, brush, dock_after)
+            self._log_dispatch_failure(f"clean_zones {zone_ids}", self.on_clean_zones(zone_ids, vacuum, brush, dock_after))
         elif not zone_ids:
-            self.on_clean_all()
+            self._log_dispatch_failure("clean_all", self.on_clean_all())
         elif len(zone_ids) == 1:
-            self.on_clean_zone(zone_ids[0])
+            self._log_dispatch_failure(f"clean/{zone_ids[0]}", self.on_clean_zone(zone_ids[0]))
         else:
             self._log("warning", f"on_clean_zones not configured; ignoring multi-zone request {zone_ids}")
 
@@ -311,7 +315,8 @@ class MqttBridge:
 
     def _dispatch_prefix_cmd(self, topic: str, payload: str):
         if topic.startswith(f"{self.prefix}/cmd/clean/"):
-            self.on_clean_zone(topic.split(f"{self.prefix}/cmd/clean/", 1)[1])
+            zid = topic.split(f"{self.prefix}/cmd/clean/", 1)[1]
+            self._log_dispatch_failure(f"clean/{zid}", self.on_clean_zone(zid))
         elif topic.startswith(f"{self.prefix}/cmd/keepout/"):
             self._handle_keepout(topic.split(f"{self.prefix}/cmd/keepout/", 1)[1], payload)
         elif topic.startswith(f"{self.prefix}/cmd/brush_off/"):
@@ -319,7 +324,7 @@ class MqttBridge:
 
     def _dispatch_command(self, topic: str, payload: str):
         exact = {
-            f"{self.prefix}/cmd/clean_all": lambda: self.on_clean_all(),
+            f"{self.prefix}/cmd/clean_all": lambda: self._log_dispatch_failure("clean_all", self.on_clean_all()),
             f"{self.prefix}/cmd/clean_zones": lambda: self._handle_clean_zones(payload),
             f"{self.prefix}/cmd/vacuum": lambda: self._handle_vacuum_cmd(payload),
             f"{self.prefix}/cmd/fan_speed": lambda: self._handle_fan_speed(payload),

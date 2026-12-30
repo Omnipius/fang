@@ -182,11 +182,9 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         return [z for z in raw if isinstance(z, dict)] if isinstance(raw, list) else []
 
     def _select_zones(self, zone_ids):
+        from zones_meta_helpers import select_cleaning_zones
         all_zones = self._valid_cleaning_zones()
-        if zone_ids is None:
-            return all_zones, list(all_zones)
-        wanted = set(zone_ids)
-        return all_zones, [z for z in all_zones if isinstance(z.get("id"), str) and z.get("id") in wanted]
+        return all_zones, select_cleaning_zones(all_zones, zone_ids)
 
     @staticmethod
     def _is_furniture_seg(seg) -> bool:

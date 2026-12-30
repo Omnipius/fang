@@ -206,5 +206,34 @@ class TestBackendLifecycleAndMqtt(unittest.TestCase):
             pause_cb.assert_called_once()
             bo_cb.assert_called_once_with("b1", False)
 
+    def test_select_cleaning_zones_resolves_ids_names_and_slugs(self):
+        from zones_meta_helpers import select_cleaning_zones
+        zones = [
+            {"id": "room_1", "name": "Entryway"},
+            {"id": "room_2", "name": "Hallway"},
+            {"id": "room_2_2", "name": "Dining Room"},
+            {"id": "entryway", "name": "Custom"},
+        ]
+        def _ids(items):
+            return [z["id"] for z in items]
+        self.assertEqual(_ids(select_cleaning_zones(zones, ["entryway"])), ["entryway"])
+        self.assertEqual(_ids(select_cleaning_zones(zones[:3], ["entryway", "hallway"])), ["room_1", "room_2"])
+        self.assertEqual(_ids(select_cleaning_zones(zones[:3], ["Dining Room"])), ["room_2_2"])
+        self.assertEqual(_ids(select_cleaning_zones(zones[:3], ["dining_room", "room_1"])), ["room_1", "room_2_2"])
+        self.assertEqual(_ids(select_cleaning_zones(zones[:3], None)), ["room_1", "room_2", "room_2_2"])
+        self.assertEqual(select_cleaning_zones(zones[:3], ["missing"]), [])
+
+    def test_mqtt_clean_zones_logs_rejected_dispatch(self):
+        log = MagicMock()
+        rej = {"success": False, "message": "No valid cleaning zones"}
+        with patch.object(mb.MqttBridge, "_run", lambda self: None):
+            b = mb.MqttBridge(
+                MagicMock(), MagicMock(), MagicMock(), MagicMock(), MagicMock(), MagicMock(),
+                get_state_fn=lambda: {}, on_clean_zones=lambda *_a: rej, logger=log, discovery_store_path="",
+            )
+        b._handle_clean_zones('{"zone_ids": ["unknown_room"]}')
+        log.warning.assert_called_once()
+        self.assertIn("No valid cleaning zones", log.warning.call_args[0][0])
+
 if __name__ == "__main__":
     unittest.main()

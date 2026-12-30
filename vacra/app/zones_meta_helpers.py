@@ -157,3 +157,41 @@ def normalize_room_color(color):
     if not _HEX_COLOR_RE.match(clean):
         raise ValueError("Room color must be a #RRGGBB hex color")
     return clean.lower()
+
+
+_ROOM_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _slug_room_token(val) -> str:
+    return _ROOM_SLUG_RE.sub("_", str(val or "").strip().lower()).strip("_")
+
+
+def _zone_matches_tokens(z: dict, exact_ids: set, fallback_slugs: set) -> bool:
+    zid = z.get("id")
+    if isinstance(zid, str) and zid in exact_ids:
+        return True
+    return bool(fallback_slugs and _slug_room_token(z.get("name")) in fallback_slugs)
+
+
+def _valid_zone_dicts(all_zones: list) -> list:
+    return [z for z in (all_zones or []) if isinstance(z, dict)]
+
+
+def _existing_zone_ids(valid: list) -> set:
+    return {z["id"] for z in valid if isinstance(z.get("id"), str)}
+
+
+def _split_zone_tokens(zone_ids, existing_ids: set) -> tuple:
+    exact_ids = {tok for tok in zone_ids if tok in existing_ids}
+    fallback_slugs = {_slug_room_token(tok) for tok in zone_ids if tok not in existing_ids}
+    fallback_slugs.discard("")
+    return exact_ids, fallback_slugs
+
+
+def select_cleaning_zones(all_zones: list, zone_ids) -> list:
+    """Select cleaning zones by exact ID first, falling back to room name or slug."""
+    valid = _valid_zone_dicts(all_zones)
+    if zone_ids is None:
+        return list(valid)
+    exact_ids, fallback_slugs = _split_zone_tokens(zone_ids, _existing_zone_ids(valid))
+    return [z for z in valid if _zone_matches_tokens(z, exact_ids, fallback_slugs)]
