@@ -162,7 +162,7 @@ class LiveEnvScanMixin:
 
     def _reconcile_sig_unchanged(self, now_m: float) -> bool:
         sig = env_reconcile_sig(getattr(self, "_env_log_odds", None))
-        if sig == getattr(self, "_env_last_reconcile_sig", None) and (now_m - float(getattr(self, "_env_last_reconcile_ts", 0.0))) < 3.5:
+        if sig == getattr(self, "_env_last_reconcile_sig", None) and (now_m - float(getattr(self, "_env_last_reconcile_ts", 0.0))) < 2.0:
             return True
         self._env_last_reconcile_ts, self._env_last_reconcile_sig = now_m, sig
         return False
@@ -170,7 +170,7 @@ class LiveEnvScanMixin:
     def _reconcile_throttle_skip(self, now_m: float, force_save: bool) -> bool:
         if force_save:
             return False
-        return True if (now_m - float(getattr(self, "_env_last_save_ts", 0.0))) < 3.5 else self._reconcile_sig_unchanged(now_m)
+        return True if (now_m - float(getattr(self, "_env_last_save_ts", 0.0))) < 2.0 else self._reconcile_sig_unchanged(now_m)
 
     def _save_live_env_masks(self, smap, new_added, new_cleared, now_m, force_save, last_sync) -> bool:
         prev_add, prev_clr = self._env_added_mask, getattr(self, "_env_cleared_mask", None)
@@ -183,7 +183,7 @@ class LiveEnvScanMixin:
             return False
         self._live_env_added_cells, self._live_env_cleared_cells = int(np.sum(new_added)), int(np.sum(new_cleared))
         self._live_env_version, self._env_last_save_ts = int(getattr(self, "_live_env_version", 0)) + 1, now_m
-        if force_save or (now_m - last_sync) >= 3.5:
+        if force_save or (now_m - last_sync) >= 2.0:
             self._env_last_nav2_sync_ts = now_m
             self._sync_nav2_live_map_async(self._env_yaml_path())
         self.get_logger().info(f"[LIVE_ENV] Updated live furniture map v{self._live_env_version}: +{self._live_env_added_cells} occ / -{self._live_env_cleared_cells} cleared cells")
@@ -192,7 +192,7 @@ class LiveEnvScanMixin:
     def _try_persist_diff(self, smap: dict, free: np.ndarray, force_save: bool, now_m: float, last_sync: float) -> bool:
         new_added, new_cleared = self._compute_live_env_masks(free)
         diff_n = int(np.sum(new_added != self._env_added_mask) + np.sum(new_cleared != self._env_cleared_mask))
-        min_diff = 1 if force_save else area_cells_for_m2(0.015, float(smap.get("res", 0.05)), min_cells=6)
+        min_diff = 1 if force_save else area_cells_for_m2(0.004, float(smap.get("res", 0.05)), min_cells=5)
         return self._save_live_env_masks(smap, new_added, new_cleared, now_m, force_save, last_sync) if diff_n >= min_diff else False
 
     def _maybe_persist_live_env(self, smap: dict, free: np.ndarray, force_save: bool) -> bool:

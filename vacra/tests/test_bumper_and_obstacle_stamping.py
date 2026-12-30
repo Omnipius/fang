@@ -263,6 +263,26 @@ class BumperAndObstacleStampingTests(unittest.TestCase):
         drv._extract_chamfer_pts = lambda *a, **kw: None
         self.assertFalse(drv._try_wall_bumper_pose_nudge({"h": 10, "w": 10}, (1.0, 0.0), 0.05))
 
+    def test_protruding_wall_obstacle_confirms_faster_than_flat_wall(self):
+        from driver.bumper_recovery_helpers import tap_force_count
+
+        drv = make_behavior_driver()
+        drv.motion_profile = "edge"
+        protruding = {
+            "bmask": 4, "is_snag": False, "front_min": 0.25, "t_front": 0.24,
+            "consec": 1, "on_mapped_wall": True, "lidar_overshot": False,
+            "bl": {"has_wall": False, "protrusion": True},
+        }
+        flat_wall = {
+            "bmask": 4, "is_snag": False, "front_min": 0.25, "t_front": 0.24,
+            "consec": 1, "on_mapped_wall": True, "lidar_overshot": False,
+            "bl": {"has_wall": True, "protrusion": False},
+        }
+        self.assertTrue(tap_force_count(protruding))
+        self.assertEqual(drv._tap_recurring_threshold(protruding), 2)
+        self.assertFalse(tap_force_count(flat_wall))
+        self.assertEqual(drv._tap_recurring_threshold(flat_wall), 5)
+
 
 if __name__ == "__main__":
     unittest.main()

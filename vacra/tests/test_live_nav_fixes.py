@@ -152,12 +152,12 @@ class TestFixBCloseRangeLiveEnv(unittest.TestCase):
         drv._update_live_env_from_scan(drv.smap, ranges, 1.0, 1.0, 0.0, close_hits_only=True)
         self.assertGreaterEqual(float(drv._env_log_odds[hit_r, 20]), 2.2)
 
-    def test_reconcile_throttle_is_3_5s(self):
+    def test_reconcile_throttle_is_2_0s(self):
         drv = _DummyDriver()
         now = time.monotonic()
-        drv._env_last_save_ts = now - 2.0
+        drv._env_last_save_ts = now - 1.5
         self.assertTrue(drv._reconcile_throttle_skip(now, False))
-        drv._env_last_save_ts = now - 4.0
+        drv._env_last_save_ts = now - 2.5
         self.assertFalse(drv._reconcile_throttle_skip(now, False))
 
 

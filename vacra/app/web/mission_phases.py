@@ -322,7 +322,8 @@ class MissionPhasesMixin:
         end_segment_record(self.mgr, room_metrics)
 
     def _edge_replan_eligible(self, wp: dict, cur_env: int, planned_env: int, rem_len: int, prev_wp: dict = None) -> bool:
-        return edge_replan_base_ok(wp, cur_env, planned_env, rem_len) and prev_wp_allows_replan(prev_wp)
+        if not edge_replan_base_ok(wp, cur_env, planned_env, rem_len): return False
+        return prev_wp_allows_replan(prev_wp) or self._waypoint_blocked_by_live_env(wp, clearance_m=scaled_wp_clr(self, -0.028, 0.06, 0.14))
 
     def _check_zone_opened(self, guard: ReplanGuard, cur_env: int, pose_xy: tuple, ring: list, ei: int, zone_poly, tracker) -> bool:
         ap = _ap(); return self._edge_waypoints_opened_by_live_env(ring[ei : ei + 16]) or guard.eval_zone_opened(
@@ -334,13 +335,10 @@ class MissionPhasesMixin:
         txy = (float(blk_wp["x"]), float(blk_wp["y"]))
         return (True, txy) if guard.can_replan_blocked(cur_env, pose_xy, txy) else (None, None)
 
-    def _eval_edge_replan_trigger(self, guard: ReplanGuard, cur_env: int, pose_xy: tuple, ring: list, ei: int, zone_poly, tracker):
-        clr = self._scaled_wp_clearance(None, -0.068, 0.05) if hasattr(self, "_scaled_wp_clearance") else 0.10
-        blk_wp = self._first_blocked_wp(ring[ei : ei + 8], clearance_m=clr)
-        if blk_wp is not None:
-            return self._blocked_replan_trigger(guard, cur_env, pose_xy, blk_wp)
-        if not guard.can_replan_proactive(cur_env, pose_xy):
-            return None, None
+    def _eval_edge_replan_trigger(self, guard: ReplanGuard, cur_env: int, pose_xy: tuple, ring: list, ei: int, zone_poly, tracker, prev_wp: dict = None):
+        blk_wp = self._first_blocked_wp(ring[ei : ei + 8], clearance_m=scaled_wp_clr(self, -0.028, 0.06, 0.14))
+        if blk_wp is not None: return self._blocked_replan_trigger(guard, cur_env, pose_xy, blk_wp)
+        if not (prev_wp_allows_replan(prev_wp) and guard.can_replan_proactive(cur_env, pose_xy)): return None, None
         return (False, (float(ring[ei]["x"]), float(ring[ei]["y"]))) if self._check_zone_opened(guard, cur_env, pose_xy, ring, ei, zone_poly, tracker) else (None, None)
 
     def _try_local_edge_and_record(self, rs, ring, ei, z_idx, zone_poly, pose_xy, max_len, guard, cur_env, target_xy):
@@ -361,8 +359,8 @@ class MissionPhasesMixin:
         return (patched, None) if patched is not None else self._full_edge_replan_step(rs, ectx, ring, ei, zid, z_idx, pose_xy, cur_env, max_len, sig, guard, blocked, target_xy)
 
     def _do_edge_replan_step(self, rs, ectx, ring, ei, zid, z_idx, zone_poly, c_pose, cur_env, sig, guard):
-        pose_xy = (float(c_pose[0]), float(c_pose[1]))
-        blocked, target_xy = self._eval_edge_replan_trigger(guard, cur_env, pose_xy, ring, ei, zone_poly, rs.get("tracker"))
+        pose_xy, prev_wp = (float(c_pose[0]), float(c_pose[1])), (ring[ei - 1] if ei > 0 else None)
+        blocked, target_xy = self._eval_edge_replan_trigger(guard, cur_env, pose_xy, ring, ei, zone_poly, rs.get("tracker"), prev_wp=prev_wp)
         return (ring, None) if blocked is None else self._dispatch_edge_replan(rs, ectx, ring, ei, zid, z_idx, zone_poly, pose_xy, cur_env, sig, guard, blocked, target_xy)
 
     def _maybe_replan_edge_step(self, rs: dict, ectx: dict, ring: list, ei: int, cur: dict, zid: str, z_idx: int, zone_poly, c_pose):

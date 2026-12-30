@@ -394,6 +394,27 @@ class EdgeDetourAndRejoinTests(unittest.TestCase):
         self.assertEqual(vacra_driver.VacRaDriver._plan_with_recovery(drv, 1.0, 2.0, 0.0, allow_goal_nudge=True), [])
         self.assertEqual(called, [])
 
+    def test_blocked_edge_replan_triggers_at_14cm_and_after_rotate(self):
+        from unittest.mock import MagicMock
+        from web.mission_phases import MissionPhasesMixin
+
+        runner = MissionPhasesMixin()
+        seen_clrs = []
+        wp = {"action": "drive", "phase": "edge", "x": 1.0, "y": 2.0}
+        prev_rot = {"action": "rotate", "phase": "edge", "x": 1.0, "y": 1.5}
+        runner._waypoint_blocked_by_live_env = lambda _w, clearance_m=None: (seen_clrs.append(clearance_m), True)[1]
+        runner._first_blocked_wp = lambda wps, clearance_m=None: (seen_clrs.append(clearance_m), wps[0])[1]
+        self.assertTrue(runner._edge_replan_eligible(wp, cur_env=3, planned_env=1, rem_len=5, prev_wp=prev_rot))
+        guard = MagicMock()
+        guard.can_replan_blocked.return_value = True
+        guard.can_replan_proactive.return_value = True
+        self.assertEqual(runner._eval_edge_replan_trigger(guard, 3, (0.5, 2.0), [prev_rot, wp], 1, [], None, prev_wp=prev_rot), (True, (1.0, 2.0)))
+        self.assertAlmostEqual(seen_clrs[0], 0.14, places=3)
+        self.assertAlmostEqual(seen_clrs[1], 0.14, places=3)
+        # Proactive opened-floor replan stays blocked right after a rotate waypoint.
+        runner._first_blocked_wp = lambda _wps, clearance_m=None: None
+        self.assertEqual(runner._eval_edge_replan_trigger(guard, 3, (0.5, 2.0), [prev_rot, wp], 1, [], None, prev_wp=prev_rot), (None, None))
+
 
 if __name__ == "__main__":
     unittest.main()

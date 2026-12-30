@@ -200,9 +200,9 @@ class BumperRecoveryMixin:
     def _is_flat_edge_wall_tap(self, ctx: dict) -> bool:
         bl = ctx["bl"]
         return (not ctx["lidar_overshot"]) and self.motion_profile == "edge" and bl["has_wall"] and (not bl["protrusion"]) and (ctx["bmask"] & 6) != 6
-
     def _tap_recurring_threshold(self, ctx: dict) -> int:
-        if ctx["on_mapped_wall"]: return 5
+        from driver.bumper_recovery_helpers import is_flat_mapped_wall
+        if is_flat_mapped_wall(ctx): return 5
         if self._is_flat_edge_wall_tap(ctx): return 4
         return 2 if (ctx["lidar_overshot"] or (ctx["bmask"] & 6)) else 3
 

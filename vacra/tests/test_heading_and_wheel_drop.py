@@ -268,6 +268,65 @@ class HeadingAndWheelDropTests(unittest.TestCase):
         self.assertTrue(sent2[0].startswith("#DOCK_BACK "))
         self.assertEqual(sent2[1], "#STOP_WHEELS")
 
+    def test_transient_wheel_drop_event_and_recovery_contracts(self):
+        import types
+        from driver.wheel_drop_guard import try_recover_transient_wheel_drop
+        from web_test_stubs import read_fw_header
+
+        # Firmware contracts: distinguish transient vs confirmed block and avoid jolt-stop on single-wheel poll #1.
+        fw40 = read_fw_header("40_tcp_protocol.h")
+        fw20 = read_fw_header("20_uart_and_sensors.h")
+        self.assertIn('emit_frame(wheel_drops ? "#E BLOCKED wheel_drop\\x1A" : "#E BLOCKED wheel_drop_transient\\x1A");', fw40)
+        self.assertIn("(!single_drop || wheel_drop_streak >= 2)", fw20)
+
+        # Transient event does not latch wheel_drops, dock_result, or goal_cancel_ev.
+        drv = make_stub_driver()
+        drv.wheel_drops = False
+        drv.dock_result = None
+        drv.engaged = True
+        drv.cliff_active = False
+        drv.motion_tracker = types.SimpleNamespace(record_event=lambda *a, **k: None)
+        drv._goal_dock_power_blocked = lambda: False
+        drv._dispatch_event_frame("BLOCKED wheel_drop_transient")
+        self.assertFalse(drv.wheel_drops)
+        self.assertIsNone(drv.dock_result)
+        self.assertFalse(drv.goal_cancel_ev.is_set())
+
+        # Unconfirmed BLOCKED wheel_drop recovers when fresh telemetry confirms drop=False.
+        drv.last_event = "BLOCKED wheel_drop"
+        drv._blocked_wheel_drop_ts = 1.0
+        drv._transient_wheel_drop_ts = 0.0
+        drv._confirmed_wheel_drop_ev = False
+        drv._blocked_wd_cancel_seq = int(getattr(drv, "_stop_cancel_seq", 0))
+        drv._last_telem_ts = 2.0
+        drv.wheel_drops = False
+        drv.dock_result = "WHEEL_DROP"
+        drv.last_error = "Motion blocked (wheel_drop)"
+        drv.goal_cancel_ev.set()
+        resent = []
+        drv._send_path_ps = lambda pts, ps: (resent.append(pts), True)[1]
+        ps = {"pts": [(0.0, 0.0), (1.0, 0.0)]}
+        self.assertTrue(try_recover_transient_wheel_drop(drv, ps))
+        self.assertEqual(len(resent), 1)
+        self.assertFalse(drv.goal_cancel_ev.is_set())
+        self.assertIsNone(drv.dock_result)
+        self.assertEqual(drv.last_error, "")
+
+        # Fails closed when confirmed WHEEL_DROP event was emitted, drop remains True, or cancel seq diverged.
+        drv._transient_wheel_drop_ts = 3.0
+        drv._last_telem_ts = 4.0
+        drv._confirmed_wheel_drop_ev = True
+        self.assertFalse(try_recover_transient_wheel_drop(drv, ps))
+        drv._confirmed_wheel_drop_ev = False
+        drv.wheel_drops = True
+        self.assertFalse(try_recover_transient_wheel_drop(drv, ps))
+        drv.wheel_drops = False
+        drv._transient_wheel_drop_ts = 0.0
+        drv.last_event = "BLOCKED wheel_drop"
+        drv._blocked_wheel_drop_ts = 3.0
+        drv._blocked_wd_cancel_seq = int(getattr(drv, "_stop_cancel_seq", 0)) - 1
+        self.assertFalse(try_recover_transient_wheel_drop(drv, ps))
+
 
 if __name__ == "__main__":
     unittest.main()

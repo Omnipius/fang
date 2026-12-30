@@ -19,7 +19,11 @@ def prune_tap_log(entries, now_tap: float, horizon_s: float = 180.0) -> list:
 
 
 def tap_force_count(ctx: dict) -> bool:
-    return ctx["front_min"] > (ctx["t_front"] + 0.07) or ctx["consec"] >= 3
+    return ctx["front_min"] > (ctx["t_front"] + 0.07) or ctx["consec"] >= 2 or bool((ctx.get("bl") or {}).get("protrusion"))
+
+
+def is_flat_mapped_wall(ctx: dict) -> bool:
+    return bool(ctx["on_mapped_wall"] and not (ctx.get("bl") or {}).get("protrusion"))
 
 
 def lock_ctx(obj, name: str):

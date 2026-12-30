@@ -14,11 +14,11 @@ from rclpy.action import CancelResponse, GoalResponse
 from std_msgs.msg import String
 
 from driver.follow_path_helpers import (
-    apply_follow_path_goal, apply_follow_path_result,
-    build_follow_path_msg, bump_stop_cancel_seq, cancel_follow_path_handle,
-    maneuver_busy_name, seq_cancelled,
+    apply_follow_path_goal, apply_follow_path_result, build_follow_path_msg,
+    bump_stop_cancel_seq, cancel_follow_path_handle, maneuver_busy_name, seq_cancelled,
 )
 from driver.geom_utils import quat_to_yaw, wrap_angle
+from driver.wheel_drop_guard import resolve_path_wait_tick, transient_wd_pending
 
 
 class PathFollowerMixin:
@@ -223,11 +223,9 @@ class PathFollowerMixin:
 
     def _early_arrive_eligible(self, ps: dict) -> bool:
         return self.motion_profile in ("clean", "edge") and not ps["has_yaw"]
-
     @staticmethod
     def _early_dist_match(min_d: float, dist_goal: float, mid_goal: bool) -> bool:
-        if mid_goal and dist_goal <= 0.11:
-            return True
+        if mid_goal and dist_goal <= 0.11: return True
         return min_d <= (0.20 if mid_goal else 0.11) and dist_goal >= (min_d + 0.045)
 
     def _goal_overshot_or_close(self, ps: dict, dist_goal: float) -> bool:
@@ -282,7 +280,7 @@ class PathFollowerMixin:
         return bool(self.reached_ev.is_set() or self.goal_cancel_ev.is_set() or not self.engaged or self._goal_hazard_blocked())
 
     def _path_event_ready(self) -> bool:
-        return bool(self.bumper_ev.is_set() or self.obstacle_ev.is_set() or self.snag_ev.is_set() or self.stalled_ev.is_set() or self.uart_fault_ev.is_set())
+        return any((self.bumper_ev.is_set(), self.obstacle_ev.is_set(), self.snag_ev.is_set(), self.stalled_ev.is_set(), self.uart_fault_ev.is_set(), transient_wd_pending(self)))
 
     def _path_wake_ready(self) -> bool:
         return self._path_abort_ready() or self._path_event_ready()
@@ -314,7 +312,7 @@ class PathFollowerMixin:
             return done
         self._wait_path_wake(cond)
         done = self._poll_wait_exit(abort_check)
-        return done if done is not None else self._step_path_loop(ps, abort_check)[0]
+        return resolve_path_wait_tick(self, ps, done, GoalStatus.STATUS_SUCCEEDED, abort_check)
 
     def _run_path_wait_loop(self, ps: dict, abort_check) -> int:
         cond = getattr(self, "_motion_cond", None)

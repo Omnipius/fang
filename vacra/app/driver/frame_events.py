@@ -158,6 +158,7 @@ class FrameEventsMixin:
         self._notify_motion()
 
     def _on_wheel_drop_ev(self):
+        self._confirmed_wheel_drop_ev = True
         self.vacuum_on = False
         self.brush_on = False
         self.side_brush_on = False
@@ -345,21 +346,36 @@ class FrameEventsMixin:
         if callable(log_fn):
             log_fn().warning(f"[{ev}] Bridge reported {ev}")
 
+    def _handle_transient_wheel_drop_ev(self):
+        self._transient_wheel_drop_ts = time.monotonic()
+        log_fn = getattr(self, "get_logger", None)
+        if callable(log_fn):
+            log_fn().warning("[WHEEL_DROP_TRANSIENT] Bridge blocked command on transient wheel drop")
+        notify = getattr(self, "_notify_motion", None)
+        if callable(notify):
+            notify()
+
     def _apply_blocked_reason(self, reason: str):
         if reason == "docked":
             self.ext_pwr = 1
         elif reason == "wheel_drop":
             self.wheel_drops = True
             self.dock_result = "WHEEL_DROP"
+            self._blocked_wheel_drop_ts = time.monotonic()
 
     def _handle_blocked_ev(self, ev: str) -> bool:
         if not ev.startswith("BLOCKED "):
             return False
         reason = ev[8:].strip() or "interlock"
+        if reason == "wheel_drop_transient":
+            FrameEventsMixin._handle_transient_wheel_drop_ev(self)
+            return True
         self.vacuum_on = self.brush_on = self.side_brush_on = False
         FrameEventsMixin._apply_blocked_reason(self, reason)
         self.last_error = f"Motion blocked ({reason})"
         self._wake_motion_interlock()
+        if reason == "wheel_drop":
+            self._blocked_wd_cancel_seq = int(getattr(self, "_stop_cancel_seq", 0))
         return True
 
     def _handle_cliff_meta_ev(self, ev: str):

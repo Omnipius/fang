@@ -364,11 +364,13 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
     bool any_vac = (desired_vac_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_VAC) != 0);
     bool any_brush = (desired_brush_rpm > 0) || ((raw_clean_motor_mask & RAW_CLEAN_BRUSH) != 0);
     bool any_side = (desired_side_brush_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_SIDE) != 0);
-    if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) {
+    bool single_drop = both_drops_seen && (left_drop != right_drop);
+    if ((!single_drop || wheel_drop_streak >= 2) && (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f)) {
       stop_wheels_only(uart);
     }
-    clear_activating_aux();
-    bool single_drop = both_drops_seen && (left_drop != right_drop);
+    if (!single_drop || wheel_drop_streak >= 2) {
+      clear_activating_aux();
+    }
     if (!single_drop) {
       disable_clean_motors_with_interlock(any_vac, any_brush, any_side);
     }

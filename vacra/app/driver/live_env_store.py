@@ -168,7 +168,7 @@ class LiveEnvStoreMixin:
 
     def _merge_added_solid(self, smap: dict, added_m: np.ndarray, keep_m: np.ndarray, h: int, w: int) -> np.ndarray:
         res = float(smap.get("res", 0.05))
-        min_c, rad = area_cells_for_m2(0.015, res, min_cells=6), cells_for_m(0.10, res, min_cells=2)
+        min_c, rad = area_cells_for_m2(0.004, res, min_cells=5), cells_for_m(0.10, res, min_cells=2)
         shifted_occ = getattr(self, "_env_shifted_occ", None)
         has_shift = shifted_occ is not None and shifted_occ.shape == (h, w)
         filt_in = added_m & smap["free"] & (~keep_m) & ((~shifted_occ) if has_shift else True)

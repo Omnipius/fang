@@ -12,7 +12,7 @@ inline bool reject_if_uart_fault() {
 
 inline bool reject_if_wheel_drop() {
   if (!wheel_drops && !raw_wheel_drop) return false;
-  emit_frame("#E BLOCKED wheel_drop\x1A");
+  emit_frame(wheel_drops ? "#E BLOCKED wheel_drop\x1A" : "#E BLOCKED wheel_drop_transient\x1A");
   return true;
 }
 
