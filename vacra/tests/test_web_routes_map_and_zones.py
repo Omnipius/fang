@@ -79,6 +79,9 @@ class _FakeRouter:
     def add_post(self, path, handler):
         self.routes[("POST", path)] = handler
 
+    def add_patch(self, path, handler):
+        self.routes[("PATCH", path)] = handler
+
     def add_delete(self, path, handler):
         self.routes[("DELETE", path)] = handler
 
@@ -214,6 +217,7 @@ class RoutesZonesTests(unittest.TestCase):
         zm.upsert_cleaning_zone.return_value = {"id": "c1"}
         zm.delete_cleaning_zone.return_value = True
         zm.add_divider.return_value = {"divider": {"id": "d1"}, "cleaning_zones": []}
+        zm.update_divider.return_value = {"divider": {"id": "d1", "points": [[0, 0], [1, 2]]}, "cleaning_zones": []}
         zm.delete_divider.return_value = (True, [])
         zm.rename_room.return_value = {"id": "lr", "name": "Living"}
         zm.clear_dividers.return_value = []
@@ -239,6 +243,14 @@ class RoutesZonesTests(unittest.TestCase):
         self.assertEqual(asyncio.run(rt[("POST", "/api/zones/cleaning")](_FakeReq(body={"name": "C"}))).status, 200)
         self.assertEqual(asyncio.run(rt[("DELETE", "/api/zones/cleaning/{id}")](_FakeReq(match_info={"id": "c1"}))).status, 200)
         self.assertEqual(asyncio.run(rt[("POST", "/api/zones/dividers")](_FakeReq(body={"points": [[0, 0], [1, 1]]}))).status, 200)
+        self.assertEqual(asyncio.run(rt[("PATCH", "/api/zones/dividers/{id}")](_FakeReq(match_info={"id": "d1"}, body={"points": [[0, 0], [1, 2]]}))).status, 200)
+        mgr.zones_mgr.update_divider.assert_called_once_with("d1", [[0, 0], [1, 2]], mgr.meta, rz.active_paths()["map_pgm"])
+        self.assertEqual(asyncio.run(rt[("PATCH", "/api/zones/dividers/{id}")](_FakeReq(match_info={"id": "d1"}, body=[1]))).status, 400)
+        mgr.zones_mgr.update_divider.side_effect = ValueError("bad points")
+        self.assertEqual(asyncio.run(rt[("PATCH", "/api/zones/dividers/{id}")](_FakeReq(match_info={"id": "d1"}, body={"points": [[0, 0]]}))).status, 400)
+        mgr.zones_mgr.update_divider.side_effect = KeyError("missing")
+        self.assertEqual(asyncio.run(rt[("PATCH", "/api/zones/dividers/{id}")](_FakeReq(match_info={"id": "x"}, body={"points": [[0, 0], [1, 2]]}))).status, 404)
+        mgr.zones_mgr.update_divider.side_effect = None
         self.assertEqual(asyncio.run(rt[("DELETE", "/api/zones/dividers/{id}")](_FakeReq(match_info={"id": "d1"}))).status, 200)
         self.assertEqual(asyncio.run(rt[("POST", "/api/zones/rooms/{id}/rename")](_FakeReq(match_info={"id": "lr"}, body={"name": "Living"}))).status, 200)
         self.assertEqual(asyncio.run(rt[("POST", "/api/zones/reset_rooms")](_FakeReq())).status, 200)

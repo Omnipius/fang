@@ -209,6 +209,7 @@ class WebRoutesAndMissionTests(unittest.TestCase):
         router = types.SimpleNamespace(
             add_get=lambda p, h: routes.append(("GET", p, h)),
             add_post=lambda p, h: routes.append(("POST", p, h)),
+            add_patch=lambda p, h: routes.append(("PATCH", p, h)),
             add_delete=lambda p, h: routes.append(("DELETE", p, h)),
             add_static=lambda p, d: routes.append(("STATIC", p, d)),
         )

@@ -13,7 +13,10 @@ import threading
 import numpy as np
 from PIL import Image, ImageDraw
 
-from zones_meta_helpers import keepout_meta_params, keepout_origin, normalize_room_color, poly_centroid, valid_centroid_pt, zone_is_enabled
+from zones_meta_helpers import (
+    draw_keepout_poly, keepout_enabled_poly, keepout_meta_params, keepout_origin,
+    keepout_px_pt, keepout_px_pts, normalize_room_color, poly_centroid, valid_centroid_pt, zone_is_enabled,
+)
 from room_partition import ROOM_PALETTE, merge_cleaning_zone_fields, migrate_legacy_dividers, partition_rooms_data, snap_divider_endpoints_to_walls
 from web.paths import active_paths
 
@@ -350,6 +353,20 @@ class ZonesManager:
             zones = self._recompute_and_save_locked(prev, meta, mp)
             return {"divider": copy.deepcopy(created), "cleaning_zones": zones}
 
+    def update_divider(self, div_id: str, points: list, meta: dict, map_pgm: str = None) -> dict:
+        pts, mp = self._clean_divider_points(points), self._default_map_pgm(map_pgm)
+        with self.lock:
+            prev = copy.deepcopy(self.data)
+            divs = self._ensure_list_field("room_dividers")
+            idx = self._find_idx_by_id(divs, div_id)
+            if idx < 0:
+                raise KeyError(f"Divider '{div_id}' not found")
+            others = [d for i, d in enumerate(divs) if i != idx]
+            updated = {"id": div_id, "points": snap_divider_endpoints_to_walls(pts, others, meta, mp)}
+            divs[idx] = updated
+            zones = self._recompute_and_save_locked(prev, meta, mp)
+            return {"divider": copy.deepcopy(updated), "cleaning_zones": zones}
+
     def delete_divider(self, div_id: str, meta: dict, map_pgm: str = None) -> tuple:
         mp = self._default_map_pgm(map_pgm)
         with self.lock:
@@ -423,44 +440,10 @@ class ZonesManager:
         with self.lock:
             return self._rename_room_locked(room_id, clean_name, clean_color)
 
-    @staticmethod
-    def _keepout_px_pt(v, h: int, res: float, ox: float, oy: float):
-        pt = valid_centroid_pt(v)
-        if pt is None:
-            return None
-        try:
-            px = int(round((pt[0] - ox) / res))
-            py = h - 1 - int(round((pt[1] - oy) / res))
-        except (ValueError, TypeError, OverflowError):
-            return None
-        return (px, py) if (abs(px) <= 10_000_000 and abs(py) <= 10_000_000) else None
-
-    @classmethod
-    def _keepout_px_pts(cls, polygon: list, h: int, res: float, ox: float, oy: float):
-        pts = [cls._keepout_px_pt(v, h, res, ox, oy) for v in polygon]
-        if any(p is None for p in pts) or len(pts) < 3:
-            return []
-        return pts
-
-    @classmethod
-    def _keepout_enabled_poly(cls, z):
-        if not zone_is_enabled(z):
-            return None
-        poly = z.get("polygon")
-        return poly if isinstance(poly, list) else None
-
-    @classmethod
-    def _draw_keepout_poly(cls, draw, z: dict, h: int, res: float, ox: float, oy: float) -> int:
-        poly = cls._keepout_enabled_poly(z) if res > 0.0 else None
-        if not poly:
-            return 0
-        pts = cls._keepout_px_pts(poly, h, res, ox, oy)
-        if not pts:
-            import logging
-            logging.getLogger("zones_manager").warning("Skipping keep-out zone %r: malformed or insufficient polygon vertices", z.get("id"))
-            return 0
-        draw.polygon(pts, fill=0, outline=0)
-        return 1
+    _keepout_px_pt = staticmethod(keepout_px_pt)
+    _keepout_px_pts = staticmethod(keepout_px_pts)
+    _keepout_enabled_poly = staticmethod(keepout_enabled_poly)
+    _draw_keepout_poly = staticmethod(draw_keepout_poly)
 
     @staticmethod
     def _resolve_keepout_paths(pgm_path: str = None, yaml_path: str = None) -> tuple:

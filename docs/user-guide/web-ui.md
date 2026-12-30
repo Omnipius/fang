@@ -65,6 +65,7 @@ Expand **`Sensor Diagnostics`** inside the legend to inspect low-level mapping l
   - **`Options → Quiet Test (Vacuum & Brush OFF)`** runs a silent dry run for testing maps and routes.
 - **Room Dividers, Keep-Out Zones & Brush-Off Zones:**
   - Clicking a row highlights the matching divider or polygon on the map (and vice versa).
+  - Click **`Edit`** on any room divider to drag points, click a segment or **`+`** handle to add points, click past either end to extend the polyline, or select a point and press **`Remove Point`** / **`Delete`** / right-click to remove it (minimum 2 points), then **`Save Changes`** without deleting the divider.
   - Keep-Out and Brush-Off rows include **`Rename`**, **`ON`/`OFF`** toggle, and a **trash-can delete icon**.
 
 ---

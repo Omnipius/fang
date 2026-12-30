@@ -5471,7 +5471,7 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   assert.equal(apCtx.getEl('cal_auto_msg').innerText, '');
   // Divider and zone delete buttons use inline SVG trash icons with preserved aria-labels
   const zoneDelBtn = tzRowOn.children[3];
-  const divDelBtn = fdCtx.sandbox.makeDividerRow({ id: 'd1', name: 'Hall', points: [[0, 0], [1, 0]] }, 0).children[1];
+  const divDelBtn = fdCtx.sandbox.makeDividerRow({ id: 'd1', name: 'Hall', points: [[0, 0], [1, 0]] }, 0).children[2];
   for (const b of [zoneDelBtn, divDelBtn]) {
     assert.equal(b.className, 'danger sm icon-btn');
     assert.equal(b.textContent, '');
@@ -6162,4 +6162,130 @@ test('cross-tab resync preserves switch toast and in-tab floor switch clears dir
   await ctx.sandbox.applyActivatedFloor('f2', { active_floor: 'f2' });
   assert.equal(vm.runInContext('floorsLoaded', ctx.sandbox), false);
   assert.equal(vm.runInContext('floorsCrudRefreshDirty', ctx.sandbox), false);
+});
+
+test('edit room divider UI: move, add via midpoint/segment/end, remove min-2, save PATCH, cancel, 404, and prune', async () => {
+  const patches = [];
+  let patchMode = 'ok';
+  let zonesResp = {
+    cleaning_zones: [{ id: 'r1', name: 'A', polygon: [[0, 0], [4, 0], [4, 4], [0, 4]] }],
+    room_dividers: [{ id: 'd1', points: [[1, 1], [3, 1]] }],
+    keepout_zones: [],
+    brush_off_zones: [],
+  };
+  const ctx = loadAppSandbox(async (url, opt) => {
+    if (url.startsWith('api/zones/dividers/') && opt?.method === 'PATCH') {
+      patches.push({ url, body: JSON.parse(opt.body) });
+      if (patchMode === 'fail') return { ok: true, status: 200, json: async () => ({ success: false, message: 'Bad divider' }) };
+      if (patchMode === '404') return { ok: false, status: 404, json: async () => ({ success: false, message: 'Not found' }) };
+      return { ok: true, status: 200, json: async () => ({ success: true, divider: { id: 'd1', points: JSON.parse(opt.body).points } }) };
+    }
+    if (url === 'api/zones') return { ok: true, status: 200, json: async () => zonesResp };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl } = ctx;
+  const cv = getEl('cv');
+  const win = sandbox.window;
+  cv.width = 400; cv.height = 400;
+  cv.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 400 });
+  vm.runInContext(`meta = { width: 400, height: 400, resolution: 0.01, origin: [0, 0, 0] }; S = 1; zones = ${JSON.stringify(zonesResp)}; renderLists();`, sandbox);
+
+  // Row includes Edit button with semantic focus key
+  const row0 = getEl('div_list').children[0];
+  const editBtn = row0.children.find(c => c.getAttribute?.('data-focus-key') === 'divider:d1:edit');
+  assert.ok(editBtn);
+  assert.equal(editBtn.textContent, 'Edit');
+
+  // Entering edit_divider copies points, toggles drawbar buttons, and highlights divider
+  editBtn.onclick();
+  assert.equal(vm.runInContext('mode', sandbox), 'edit_divider');
+  assert.equal(vm.runInContext('editDividerId', sandbox), 'd1');
+  assert.deepEqual(Array.from(vm.runInContext('polyPts', sandbox), p => Array.from(p)), [[1, 1], [3, 1]]);
+  assert.equal(getEl('draw_save_btn').innerText, 'Save Changes');
+  assert.equal(getEl('draw_undo_btn').style.display, 'none');
+  assert.equal(getEl('draw_remove_pt_btn').style.display, '');
+  assert.equal(getEl('draw_remove_pt_btn').disabled, true);
+  assert.equal(vm.runInContext('canHoverDraft()', sandbox), false);
+
+  // Drawing hides original divider and renders edit draft handles
+  vm.runInContext('draw();', sandbox);
+  let touchPrevented = false;
+  cv._emit('touchstart', { touches: [{ clientX: 200, clientY: 299 }], preventDefault() { touchPrevented = true; } });
+  assert.equal(touchPrevented, true, 'touchstart prevents default on midpoint handle');
+  let emptyPrevented = false;
+  cv._emit('touchstart', { touches: [{ clientX: 20, clientY: 20 }], preventDefault() { emptyPrevented = true; } });
+  assert.equal(emptyPrevented, false, 'touchstart allows scrolling on empty map');
+
+  // Move vertex via pointer drag (world (1,1) -> canvas (100,299))
+  cv._emit('pointerdown', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 100, clientY: 299 });
+  assert.equal(vm.runInContext('selectedVertexIdx', sandbox), 0);
+  cv._emit('pointermove', { pointerId: 1, pointerType: 'mouse', clientX: 100, clientY: 199 });
+  win._emit('pointerup', { pointerId: 1 });
+  assert.equal(vm.runInContext('polyPts[0][1]', sandbox), 2);
+  // Cannot remove when only 2 points exist
+  assert.equal(getEl('draw_remove_pt_btn').disabled, true);
+  sandbox.removeDraftPoint(0);
+  assert.equal(vm.runInContext('polyPts.length', sandbox), 2);
+
+  // Drag midpoint handle inserts and moves a 3rd point: segment (1,2)-(3,1) midpoint is (2,1.5) -> canvas (200,249)
+  cv._emit('pointerdown', { pointerId: 2, pointerType: 'mouse', button: 0, clientX: 200, clientY: 249 });
+  assert.equal(vm.runInContext('polyPts.length', sandbox), 3);
+  cv._emit('pointermove', { pointerId: 2, pointerType: 'mouse', clientX: 200, clientY: 199 });
+  win._emit('pointerup', { pointerId: 2 });
+  assert.deepEqual(Array.from(vm.runInContext('polyPts[1]', sandbox)), [2, 2]);
+  assert.equal(getEl('draw_remove_pt_btn').disabled, false);
+
+  // Clicking on segment adds another point; clicking past start prepends; clicking past end appends
+  vm.runInContext('suppressClickOnce = false; suppressClickUntil = 0;', sandbox);
+  await cv._emit('click', { clientX: 150, clientY: 199 });
+  assert.equal(vm.runInContext('polyPts.length', sandbox), 4);
+  await cv._emit('click', { clientX: 20, clientY: 199 });
+  assert.equal(vm.runInContext('polyPts[0][0]', sandbox), 0.2);
+  await cv._emit('click', { clientX: 380, clientY: 299 });
+  assert.equal(vm.runInContext('polyPts[polyPts.length - 1][0]', sandbox), 3.8);
+
+  // Ctrl+Z does NOT pop points in edit_divider mode; Delete removes selected point
+  const countBeforeKeys = vm.runInContext('polyPts.length', sandbox);
+  vm.runInContext(`handleKeydown({ key: 'z', ctrlKey: true, target: { tagName: 'BODY' }, preventDefault() {} });`, sandbox);
+  assert.equal(vm.runInContext('polyPts.length', sandbox), countBeforeKeys);
+  vm.runInContext(`handleKeydown({ key: 'Delete', target: { tagName: 'BODY' }, preventDefault() {} });`, sandbox);
+  assert.equal(vm.runInContext('polyPts.length', sandbox), countBeforeKeys - 1);
+
+  // Right-click (contextmenu) on vertex removes it
+  const prevLen = vm.runInContext('polyPts.length', sandbox);
+  let ctxPrevented = false;
+  cv._emit('contextmenu', { clientX: 20, clientY: 199, preventDefault() { ctxPrevented = true; } });
+  assert.equal(ctxPrevented, true);
+  assert.equal(vm.runInContext('polyPts.length', sandbox), prevLen - 1);
+
+  // Failure preserves edit_divider mode and points
+  patchMode = 'fail';
+  await sandbox.finishPoly();
+  assert.equal(vm.runInContext('mode', sandbox), 'edit_divider');
+  assert.equal(patches.length, 1);
+
+  // Success sends PATCH and returns to select
+  patchMode = 'ok';
+  await sandbox.finishPoly();
+  assert.equal(patches[1].url, 'api/zones/dividers/d1');
+  assert.equal(vm.runInContext('mode', sandbox), 'select');
+
+  // Escape/Cancel discards edits without PATCH
+  sandbox.startEditDivider('d1');
+  sandbox.handleEditDividerClick(3.9, 1.0);
+  sandbox.setMode('select');
+  assert.equal(patches.length, 2);
+
+  // 404 on PATCH exits edit_divider and refreshes zones
+  patchMode = '404';
+  sandbox.startEditDivider('d1');
+  await sandbox.finishPoly();
+  assert.equal(vm.runInContext('mode', sandbox), 'select');
+
+  // Concurrent deletion during refreshZones prunes edit_divider cleanly
+  sandbox.startEditDivider('d1');
+  zonesResp = { cleaning_zones: [], room_dividers: [], keepout_zones: [], brush_off_zones: [] };
+  await sandbox.refreshZones();
+  assert.equal(vm.runInContext('mode', sandbox), 'select');
+  assert.equal(vm.runInContext('editDividerId', sandbox), null);
 });

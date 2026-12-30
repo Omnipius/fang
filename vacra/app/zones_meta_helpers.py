@@ -195,3 +195,46 @@ def select_cleaning_zones(all_zones: list, zone_ids) -> list:
         return list(valid)
     exact_ids, fallback_slugs = _split_zone_tokens(zone_ids, _existing_zone_ids(valid))
     return [z for z in valid if _zone_matches_tokens(z, exact_ids, fallback_slugs)]
+
+
+def keepout_px_pt(v, h: int, res: float, ox: float, oy: float):
+    """Convert a world [x, y] vertex to bounded keep-out mask pixel coordinates."""
+    pt = valid_centroid_pt(v)
+    if pt is None:
+        return None
+    try:
+        px = int(round((pt[0] - ox) / res))
+        py = h - 1 - int(round((pt[1] - oy) / res))
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return (px, py) if (abs(px) <= 10_000_000 and abs(py) <= 10_000_000) else None
+
+
+def keepout_px_pts(polygon: list, h: int, res: float, ox: float, oy: float):
+    """Convert a keep-out polygon into pixel coordinates, returning [] if invalid."""
+    pts = [keepout_px_pt(v, h, res, ox, oy) for v in polygon]
+    if any(p is None for p in pts) or len(pts) < 3:
+        return []
+    return pts
+
+
+def keepout_enabled_poly(z):
+    """Return the polygon list for an enabled keep-out dict, else None."""
+    if not zone_is_enabled(z):
+        return None
+    poly = z.get("polygon")
+    return poly if isinstance(poly, list) else None
+
+
+def draw_keepout_poly(draw, z: dict, h: int, res: float, ox: float, oy: float) -> int:
+    """Rasterize one enabled keep-out polygon onto draw, returning 1 if drawn."""
+    poly = keepout_enabled_poly(z) if res > 0.0 else None
+    if not poly:
+        return 0
+    pts = keepout_px_pts(poly, h, res, ox, oy)
+    if not pts:
+        import logging
+        logging.getLogger("zones_manager").warning("Skipping keep-out zone %r: malformed or insufficient polygon vertices", z.get("id"))
+        return 0
+    draw.polygon(pts, fill=0, outline=0)
+    return 1

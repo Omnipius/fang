@@ -7,7 +7,7 @@ let lastCleanedVer = -1, lastLiveEnvVer = -1, manualPreview = false, pollInFligh
 let pollTimer = null, accumulatedPath = [], simPath = null, calibTimer = null;
 let animPose = null, animFrom = null, targetPose = null, animStartTs = 0, animRafId = 0;
 let mapLoadSeq = 0, mapLoadFailed = false, mapLoadInFlight = false, mapLoadStartedAt = 0, activeMapImgReq = null, activeCleanedImgReq = null, cleanedLoadSeq = 0, metaLoadSeq = 0, zonesLoadSeq = 0, floorsLoadSeq = 0, calibLoadSeq = 0, drawEpoch = 0, busyIds = new Set(), activeCalibFlag = false;
-let dragVertexIdx = -1, panState = null, pinchStartDist = 0, pinchStartZoom = 1, pinchAnchor = null, touchPinching = false, suppressClickOnce = false, suppressClickUntil = 0;
+let dragVertexIdx = -1, editDividerId = null, selectedVertexIdx = -1, panState = null, pinchStartDist = 0, pinchStartZoom = 1, pinchAnchor = null, touchPinching = false, suppressClickOnce = false, suppressClickUntil = 0;
 let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '', lastPreviewGen = -1, overlayZonesVer = -1;
 let viewRotated = false, activeDialogPromise = null, toastTimer = null, lastSrKey = '';
 let hasCalibDraft = false, highlightedItem = null, showOutlines = true, showLiveScan = true, lastPointerType = 'mouse';
@@ -1081,10 +1081,24 @@ function syncButtonStates() {
   syncDrawButtons();
   syncTuningIfOpen();
 }
+function removePtDisabledReason() {
+  if (mode !== 'edit_divider') return '';
+  if (polyPts.length <= 2) return 'A divider needs at least 2 points';
+  if (selectedVertexIdx < 0 || selectedVertexIdx >= polyPts.length) return 'Select a point to remove';
+  return '';
+}
+function syncRemovePointButton() {
+  const btn = document.getElementById('draw_remove_pt_btn');
+  if (!btn) return;
+  const reason = removePtDisabledReason();
+  btn.disabled = mode !== 'edit_divider' || Boolean(reason);
+  btn.title = reason || 'Remove selected point (Delete)';
+}
 function syncDrawButtons() {
-  const minPts = mode === 'draw_divider' ? 2 : 3;
+  const minPts = isDividerDrawMode(mode) ? 2 : 3;
   setBtnDisabled('draw_save_btn', polyPts.length < minPts || floorSwitchInFlight || deleteOpInFlight || floorReloadDirty);
   setBtnDisabled('draw_undo_btn', polyPts.length === 0);
+  syncRemovePointButton();
 }
 
 function isHexColor(v) {
@@ -1657,6 +1671,12 @@ function pruneHighlight() {
   if (!highlightedItem) return;
   if (!highlightCollection(highlightedItem.kind).some(item => item && item.id === highlightedItem.id)) highlightedItem = null;
 }
+function pruneEditDivider() {
+  if (mode !== 'edit_divider') return;
+  if (cleanZoneItems(zones.room_dividers).some(d => d.id === editDividerId)) return;
+  setMode('select');
+  setFoot('Edited divider no longer exists.');
+}
 function syncZonesVerFromFetch(nextZones) {
   if (nextZones.zones_version == null || !Number.isFinite(Number(nextZones.zones_version))) return;
   const zv = Number(nextZones.zones_version);
@@ -1674,6 +1694,7 @@ async function refreshZones() {
   if (!floorReloadDirty) restoreFootAfterRecovery((t) => t.startsWith('Zone refresh failed:'));
   pruneSelectedRooms(new Set(zones.cleaning_zones.map(z => z.id)));
   pruneHighlight();
+  pruneEditDivider();
   renderLists();
   renderOnboarding();
   syncButtonStates();
@@ -2156,25 +2177,39 @@ function clearModeButtons() {
 }
 function modeHintText(m) {
   if (m === 'nav') return NAV_MODE_HINT;
+  if (m === 'edit_divider') return 'Drag points to move, click segment or + to add, select point + Remove/Right-click to delete (Save Changes / Enter)';
   if (m === 'draw_divider') return 'Click 2+ points wall-to-wall to split a room (Save Divider / Enter)';
   if (m === 'draw_bo') return 'Click brush-off corners (vacuum & nav stay ON, 3+ points; drag vertices to adjust)';
   return 'Click corners on map (3+ points; drag vertices to adjust)';
 }
+function isDividerDrawMode(m) {
+  return m === 'draw_divider' || m === 'edit_divider';
+}
 function isDrawMode(m) {
-  return m === 'draw_ko' || m === 'draw_bo' || m === 'draw_divider';
+  return m === 'draw_ko' || m === 'draw_bo' || isDividerDrawMode(m);
 }
 function syncDrawNameInput(m, isDiv) {
   document.getElementById('draw_name').style.display = isDiv ? 'none' : '';
   if (!isDiv) document.getElementById('draw_name').value = m === 'draw_bo' ? 'Brush-Off' : 'Keep-Out';
 }
+function setElDisplay(id, show) {
+  const el = document.getElementById(id);
+  if (el?.style) el.style.display = show ? '' : 'none';
+}
+function drawSaveBtnLabel(isEdit, isDiv) {
+  if (isEdit) return 'Save Changes';
+  return isDiv ? 'Save Divider' : 'Save Zone';
+}
 function updateDrawbarUI(m) {
-  const isDraw = isDrawMode(m), isDiv = m === 'draw_divider', hint = modeHintText(m);
+  const isDraw = isDrawMode(m), isDiv = isDividerDrawMode(m), isEdit = m === 'edit_divider', hint = modeHintText(m);
   document.getElementById('drawbar').classList.toggle('show', isDraw);
   document.getElementById('draw_hint').innerText = hint;
   syncDrawNameInput(m, isDiv);
+  setElDisplay('draw_undo_btn', !isEdit);
+  setElDisplay('draw_remove_pt_btn', isEdit);
   const saveBtn = document.getElementById('draw_save_btn');
   saveBtn.style.display = '';
-  saveBtn.innerText = isDiv ? 'Save Divider' : 'Save Zone';
+  saveBtn.innerText = drawSaveBtnLabel(isEdit, isDiv);
   syncDrawButtons();
   if (isDraw) setFoot(hint);
 }
@@ -2182,30 +2217,53 @@ function canRestoreDrawbarFocus() {
   const ae = document.activeElement;
   return !ae || ae === document.body || !!document.getElementById('drawbar')?.contains?.(ae);
 }
-function restoreDrawbarFocus(m, prevMode, fromDrawbar) {
-  if (m === 'select' && fromDrawbar && canRestoreDrawbarFocus()) {
-    document.getElementById(MODE_BTN_IDS[prevMode] || 'm_select')?.focus?.();
+function restoreDrawbarFocus(m, prevMode, fromDrawbar, prevEditId = null) {
+  if (m !== 'select' || !fromDrawbar || !canRestoreDrawbarFocus()) return;
+  if (prevMode === 'edit_divider' && prevEditId) {
+    (findByFocusKey(`divider:${prevEditId}:edit`) || document.getElementById('m_select'))?.focus?.();
+    return;
   }
+  document.getElementById(MODE_BTN_IDS[prevMode] || 'm_select')?.focus?.();
 }
 function applyModeHint(m) {
   const hints = { select: DEFAULT_FOOT_HINT, set_pose: SET_POSE_HINT, nav: NAV_MODE_HINT };
   if (hints[m]) { setFoot(hints[m]); return; }
   if (isDrawMode(m)) cv?.focus?.();
 }
-function setMode(m, forceFocusReturn = false) {
-  const prevMode = mode;
-  const fromDrawbar = forceFocusReturn || !!document.getElementById('drawbar')?.contains?.(document.activeElement);
-  drawEpoch++;
+function resetDraftState(m) {
   mode = m; polyPts = []; hoverWorld = null; dragVertexIdx = -1; dragPointerId = null; poseDraft = null;
+  editDividerId = null; selectedVertexIdx = -1;
   suppressClickOnce = false; suppressClickUntil = 0;
   if (cv?.style) cv.style.touchAction = m === 'set_pose' ? 'none' : '';
+}
+function activateModeButton(m) {
   clearModeButtons();
   const btn = document.getElementById(MODE_BTN_IDS[m]);
-  if (btn) { btn.classList.add('active'); btn.setAttribute?.('aria-pressed', 'true'); }
+  if (!btn) return;
+  btn.classList.add('active');
+  btn.setAttribute?.('aria-pressed', 'true');
+}
+function setMode(m, forceFocusReturn = false) {
+  const prevMode = mode, prevEditId = editDividerId;
+  const fromDrawbar = forceFocusReturn || !!document.getElementById('drawbar')?.contains?.(document.activeElement);
+  drawEpoch++;
+  resetDraftState(m);
+  activateModeButton(m);
   updateDrawbarUI(m);
   applyModeHint(m);
-  restoreDrawbarFocus(m, prevMode, fromDrawbar);
+  if (prevMode === 'edit_divider' && m !== 'edit_divider') renderLists();
+  restoreDrawbarFocus(m, prevMode, fromDrawbar, prevEditId);
   draw();
+}
+function startEditDivider(id) {
+  const dv = cleanZoneItems(zones.room_dividers).find(d => d.id === id);
+  const pts = finitePts(dv?.points);
+  if (!dv || pts.length < 2) { setFoot('Divider not found.'); return; }
+  setMode('edit_divider');
+  editDividerId = dv.id; selectedVertexIdx = -1;
+  polyPts = pts.map(p => [Number(p[0].toFixed(3)), Number(p[1].toFixed(3))]);
+  highlightedItem = { kind: 'divider', id: dv.id };
+  syncDrawButtons(); renderLists(); draw();
 }
 function undoDraftPoint() {
   const undoFocused = document.activeElement === document.getElementById('draw_undo_btn');
@@ -2343,7 +2401,7 @@ function cssToMapRatio() {
   return (denom > 0 && mapW > 0) ? (mapW / denom) : 1;
 }
 function findDraftVertexAt(wx, wy, maxCssPx = 12) {
-  if ((mode !== 'draw_ko' && mode !== 'draw_bo' && mode !== 'draw_divider') || !polyPts.length) return -1;
+  if (!isDrawMode(mode) || !polyPts.length) return -1;
   const maxPx = maxCssPx * cssToMapRatio();
   const [cx, cy] = worldToCanvas(wx, wy);
   for (let i = 0; i < polyPts.length; i++) {
@@ -2351,6 +2409,32 @@ function findDraftVertexAt(wx, wy, maxCssPx = 12) {
     if (Math.hypot(vx - cx, vy - cy) <= maxPx) return i;
   }
   return -1;
+}
+function findDraftMidpointAt(wx, wy, maxCssPx = 12) {
+  if (mode !== 'edit_divider' || polyPts.length < 2) return -1;
+  const [cx, cy] = worldToCanvas(wx, wy);
+  let bestIdx = -1, bestD = maxCssPx * cssToMapRatio();
+  for (let i = 0; i < polyPts.length - 1; i++) {
+    const [mx, my] = worldToCanvas(0.5 * (polyPts[i][0] + polyPts[i + 1][0]), 0.5 * (polyPts[i][1] + polyPts[i + 1][1]));
+    const d = Math.hypot(mx - cx, my - cy);
+    if (d <= bestD) { bestD = d; bestIdx = i; }
+  }
+  return bestIdx;
+}
+function findDraftSegmentAt(wx, wy, maxCssPx = 14) {
+  if (mode !== 'edit_divider' || polyPts.length < 2) return -1;
+  const [cx, cy] = worldToCanvas(wx, wy);
+  let bestIdx = -1, bestD = maxCssPx * cssToMapRatio();
+  for (let i = 0; i < polyPts.length - 1; i++) {
+    const [ax, ay] = worldToCanvas(polyPts[i][0], polyPts[i][1]);
+    const [bx, by] = worldToCanvas(polyPts[i + 1][0], polyPts[i + 1][1]);
+    const d = pointToSegDistPx(cx, cy, ax, ay, bx, by);
+    if (d <= bestD) { bestD = d; bestIdx = i; }
+  }
+  return bestIdx;
+}
+function hasInteractiveDraftHandleAt(wx, wy, maxCssPx = 20) {
+  return findDraftVertexAt(wx, wy, maxCssPx) >= 0 || findDraftMidpointAt(wx, wy, maxCssPx) >= 0;
 }
 function pointToSegDistPx(px, py, ax, ay, bx, by) {
   const dx = bx - ax, dy = by - ay;
@@ -2385,6 +2469,40 @@ function handleDividerClick(wx, wy) {
   drawEpoch++;
   polyPts.push([Number(wx.toFixed(3)), Number(wy.toFixed(3))]);
   syncDrawButtons();
+  draw();
+}
+function insertEditPointAt(idx, wx, wy) {
+  polyPts.splice(idx, 0, [Number(wx.toFixed(3)), Number(wy.toFixed(3))]);
+  selectedVertexIdx = idx;
+  drawEpoch++;
+  syncDrawButtons();
+  draw();
+}
+function endpointInsertIndex(pts, wx, wy) {
+  if (pts.length < 2) return pts.length;
+  const d0 = Math.hypot(wx - pts[0][0], wy - pts[0][1]);
+  const d1 = Math.hypot(wx - pts[pts.length - 1][0], wy - pts[pts.length - 1][1]);
+  return d0 < d1 ? 0 : pts.length;
+}
+function handleEditDividerClick(wx, wy) {
+  const vTol = lastPointerType === 'touch' ? 20 : 12;
+  const segTol = lastPointerType === 'touch' ? 22 : 14;
+  const vIdx = findDraftVertexAt(wx, wy, vTol);
+  if (vIdx >= 0) { selectedVertexIdx = vIdx; syncDrawButtons(); draw(); return; }
+  const segIdx = findDraftSegmentAt(wx, wy, segTol);
+  insertEditPointAt(segIdx >= 0 ? segIdx + 1 : endpointInsertIndex(polyPts, wx, wy), wx, wy);
+}
+function restoreFocusAfterRemovePt() {
+  (document.getElementById('draw_save_btn') || document.getElementById('draw_cancel_btn'))?.focus?.();
+}
+function removeDraftPoint(idx = selectedVertexIdx) {
+  if (mode !== 'edit_divider' || idx < 0 || idx >= polyPts.length) return;
+  if (polyPts.length <= 2) { setFoot('A divider needs at least 2 points.'); return; }
+  const rmFocused = document.activeElement === document.getElementById('draw_remove_pt_btn');
+  dragVertexIdx = -1; dragPointerId = null;
+  polyPts.splice(idx, 1); selectedVertexIdx = -1; drawEpoch++;
+  syncDrawButtons();
+  if (rmFocused) restoreFocusAfterRemovePt();
   draw();
 }
 function clearStalePlanOnRoomChange() {
@@ -2514,7 +2632,27 @@ async function saveDrawnZone(myDrawEp, fromDrawbar) {
   await finishZoneMutation(myEp, keepoutSyncWarnMsg(r));
   return true;
 }
+async function saveEditedDivider(myDrawEp, fromDrawbar) {
+  const myEp = pollEpoch, did = editDividerId;
+  const r = await callApi(`api/zones/dividers/${encodeURIComponent(did)}`, { points: polyPts }, 'PATCH', { epoch: myEp });
+  if (!r || r.success === false) {
+    if (r?.status === 404 && myEp === pollEpoch) { setMode('select', fromDrawbar); clearPlanOverlays(); await refreshZonesSafe(myEp); }
+    return false;
+  }
+  restoreDrawSavedFoot(myEp, myDrawEp, fromDrawbar, r.message);
+  await finishZoneMutation(myEp);
+  return true;
+}
+async function finishEditDivider() {
+  if (!guardDrawFloorReady() || !editDividerId) return;
+  if (polyPts.length < 2) { await uiAlert('Need at least 2 points to save a divider.'); return; }
+  const myDrawEp = drawEpoch, fromDrawbar = isFocusInDrawbar();
+  let ok = false;
+  await withZoneOp(`zone:divider:${editDividerId}`, () => withBusy('draw_save_btn', async () => { ok = await saveEditedDivider(myDrawEp, fromDrawbar); }));
+  if (!ok) restoreSaveBtnFocusIfLost(fromDrawbar);
+}
 async function finishPoly() {
+  if (mode === 'edit_divider') { await finishEditDivider(); return; }
   if (mode === 'draw_divider') { await finishDivider(); return; }
   if (!guardDrawFloorReady()) return;
   if (polyPts.length < 3) { await uiAlert('Need at least 3 points to save a zone.'); return; }
@@ -2969,13 +3107,20 @@ function makeDividerRow(dv, idx) {
   bindSelectableRow(d, 'divider', dv.id);
   const sp = document.createElement('span');
   bindSelectableLabel(sp, 'divider', dv.id, dividerLabel(dv, idx));
+  const ebtn = document.createElement('button');
+  ebtn.className = (mode === 'edit_divider' && editDividerId === dv.id) ? 'active sm' : 'sm';
+  ebtn.textContent = 'Edit';
+  ebtn.title = 'Edit divider points';
+  ebtn.setAttribute('aria-label', `Edit divider ${sp.textContent}`);
+  ebtn.setAttribute('data-focus-key', `divider:${dv.id}:edit`);
+  ebtn.onclick = () => startEditDivider(dv.id);
   const btn = document.createElement('button'); btn.className = 'danger sm icon-btn';
   btn.title = 'Delete divider';
   btn.setAttribute('aria-label', `Delete divider ${sp.textContent}`);
   btn.setAttribute('data-focus-key', `divider:${dv.id}:del`);
   btn.appendChild(makeTrashIcon());
   btn.onclick = () => delDivider(dv.id);
-  d.appendChild(sp); d.appendChild(btn);
+  d.appendChild(sp); d.appendChild(ebtn); d.appendChild(btn);
   return d;
 }
 const ASCII_WS_SET = new Set([' ', '\t', '\r', '\n', '\f', '\v']);
@@ -3483,8 +3628,11 @@ function drawDotAtWorld(pt, r) {
   const [x, y] = worldToCanvas(pt[0], pt[1]);
   ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
 }
+function shouldSkipDividerDraw(dv) {
+  return !dv || typeof dv !== 'object' || (mode === 'edit_divider' && dv.id === editDividerId);
+}
 function drawOneDivider(dv) {
-  if (!dv || typeof dv !== 'object') return;
+  if (shouldSkipDividerDraw(dv)) return;
   const pts = finitePts(dv.points);
   if (pts.length < 2) return;
   const hl = isHighlighted('divider', dv.id);
@@ -3644,8 +3792,38 @@ function drawPolyDraft() {
   drawPolyHover(strokeCol, dash);
   ctx.restore();
 }
+function drawMidpointHandle(a, b) {
+  const [ax, ay] = worldToCanvas(a[0], a[1]), [bx, by] = worldToCanvas(b[0], b[1]);
+  if (Math.hypot(bx - ax, by - ay) < 18) return;
+  const mx = 0.5 * (ax + bx), my = 0.5 * (ay + by);
+  ctx.beginPath(); ctx.arc(mx, my, 5.5, 0, Math.PI * 2);
+  ctx.fillStyle = '#0f172a'; ctx.fill();
+  ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(mx - 2.8, my); ctx.lineTo(mx + 2.8, my);
+  ctx.moveTo(mx, my - 2.8); ctx.lineTo(mx, my + 2.8);
+  ctx.strokeStyle = '#e0f2fe'; ctx.lineWidth = 1.4; ctx.stroke();
+}
+function drawEditVertex(pt, selected) {
+  const [x, y] = worldToCanvas(pt[0], pt[1]);
+  if (selected) {
+    ctx.beginPath(); ctx.arc(x, y, 10, 0, Math.PI * 2);
+    ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2.5; ctx.stroke();
+  }
+  ctx.beginPath(); ctx.arc(x, y, selected ? 7 : 5.5, 0, Math.PI * 2);
+  ctx.fillStyle = '#facc15'; ctx.fill();
+  ctx.strokeStyle = selected ? '#ffffff' : '#0f172a'; ctx.lineWidth = 2; ctx.stroke();
+}
+function drawDividerEditDraft() {
+  ctx.save();
+  strokeCasedPath(polyPts, [6, 4], 3, '#fde047');
+  ctx.setLineDash([]);
+  for (let i = 0; i < polyPts.length - 1; i++) drawMidpointHandle(polyPts[i], polyPts[i + 1]);
+  polyPts.forEach((pt, i) => drawEditVertex(pt, i === selectedVertexIdx));
+  ctx.restore();
+}
 function drawActiveDrawing() {
-  if (mode === 'draw_divider' && polyPts.length >= 1) drawDividerDraft();
+  if (mode === 'edit_divider' && polyPts.length >= 2) drawDividerEditDraft();
+  else if (mode === 'draw_divider' && polyPts.length >= 1) drawDividerDraft();
   else if (polyPts.length) drawPolyDraft();
 }
 function parseLiveScanAge(s) {
@@ -3806,10 +3984,22 @@ function isMousePointer(ev) {
 function isSecondaryMouseClick(ev) {
   return isMousePointer(ev) && typeof ev.button === 'number' && ev.button !== 0;
 }
+function tryStartMidpointDrag(ev, pt, thresh) {
+  if (mode !== 'edit_divider') return false;
+  const midIdx = findDraftMidpointAt(pt[0], pt[1], thresh);
+  if (midIdx < 0) return false;
+  const a = polyPts[midIdx], b = polyPts[midIdx + 1];
+  insertEditPointAt(midIdx + 1, 0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]));
+  dragVertexIdx = midIdx + 1; dragPointerId = ev.pointerId; suppressClickOnce = true;
+  cv.setPointerCapture?.(ev.pointerId);
+  return true;
+}
 function tryStartVertexDrag(ev, pt) {
-  const vIdx = findDraftVertexAt(pt[0], pt[1], ev.pointerType === 'touch' ? 20 : 12);
-  if (vIdx < 0) return false;
+  const thresh = ev.pointerType === 'touch' ? 20 : 12;
+  const vIdx = findDraftVertexAt(pt[0], pt[1], thresh);
+  if (vIdx < 0) return tryStartMidpointDrag(ev, pt, thresh);
   dragVertexIdx = vIdx; dragPointerId = ev.pointerId; suppressClickOnce = true;
+  if (mode === 'edit_divider') { selectedVertexIdx = vIdx; syncDrawButtons(); draw(); }
   cv.setPointerCapture?.(ev.pointerId);
   return true;
 }
@@ -5922,6 +6112,7 @@ function bindUiEvents() {
     ['btn_pause_resume', pauseOrResumeClean], ['btn_stop_clean', stopClean],
     ['btn_dock', returnToDock],
     ['draw_save_btn', finishPoly], ['draw_undo_btn', undoDraftPoint],
+    ['draw_remove_pt_btn', () => removeDraftPoint()],
     ['draw_cancel_btn', () => setMode('select')],
     ['btn_preview', previewClean], ['btn_sim', simClean],
     ['btn_clean_sel', () => startClean(false)], ['btn_clean_all', () => startClean(true)],
@@ -5960,12 +6151,20 @@ function isUndoKey(ev) {
 function handleDrawNameEnter(ev, minPts) {
   if (ev.key === 'Enter' && polyPts.length >= minPts) { ev.preventDefault?.(); void finishPoly(); }
 }
+function isRemovePointKey(ev) {
+  return ev.key === 'Delete' || ev.key === 'Backspace';
+}
 function handleDrawMapKey(ev, minPts) {
-  if (isUndoKey(ev) && polyPts.length > 0) { ev.preventDefault?.(); undoDraftPoint(); return; }
+  if (mode === 'edit_divider' && isRemovePointKey(ev) && selectedVertexIdx >= 0) {
+    ev.preventDefault?.(); removeDraftPoint(selectedVertexIdx); return;
+  }
+  if (mode !== 'edit_divider' && isUndoKey(ev) && polyPts.length > 0) {
+    ev.preventDefault?.(); undoDraftPoint(); return;
+  }
   handleDrawNameEnter(ev, minPts);
 }
 function handleDrawKey(ev) {
-  const minPts = mode === 'draw_divider' ? 2 : 3;
+  const minPts = isDividerDrawMode(mode) ? 2 : 3;
   if (ev.target?.id === 'draw_name') { handleDrawNameEnter(ev, minPts); return; }
   if (isInteractiveTarget(ev.target)) return;
   handleDrawMapKey(ev, minPts);
@@ -6014,7 +6213,7 @@ cv.addEventListener('touchstart', (ev) => {
     if (mode === 'set_pose') { ev.preventDefault(); return; }
     const t = ev.touches[0];
     const pt = eventWorldXY({ clientX: t.clientX, clientY: t.clientY });
-    if (pt && findDraftVertexAt(pt[0], pt[1], 20) >= 0) ev.preventDefault();
+    if (pt && hasInteractiveDraftHandleAt(pt[0], pt[1], 20)) ev.preventDefault();
   }
 }, { passive: false });
 cv.addEventListener('touchmove', (ev) => {
@@ -6066,6 +6265,14 @@ cv.addEventListener('mouseleave', () => {
   if (!hoverWorld) return;
   hoverWorld = null; draw();
 });
+cv.addEventListener('contextmenu', (ev) => {
+  if (mode !== 'edit_divider' || !meta) return;
+  const pt = eventWorldXY(ev);
+  const vIdx = pt ? findDraftVertexAt(pt[0], pt[1], 14) : -1;
+  if (vIdx < 0) return;
+  ev.preventDefault?.();
+  removeDraftPoint(vIdx);
+});
 cv.addEventListener('click', async (ev) => {
   if (suppressClickOnce || Date.now() < suppressClickUntil) { suppressClickOnce = false; suppressClickUntil = 0; return; }
   if (!meta) return;
@@ -6081,6 +6288,7 @@ cv.addEventListener('click', async (ev) => {
   }
   else if (mode === 'draw_ko' || mode === 'draw_bo') { drawEpoch++; polyPts.push([Number(wx.toFixed(3)), Number(wy.toFixed(3))]); syncDrawButtons(); draw(); }
   else if (mode === 'draw_divider') await handleDividerClick(wx, wy);
+  else if (mode === 'edit_divider') handleEditDividerClick(wx, wy);
   else if (mode === 'select') handleSelectRoomClick(wx, wy);
 });
 

@@ -70,6 +70,58 @@ class DividerPolylineTests(unittest.TestCase):
             unchanged2 = snap_divider_endpoints_to_walls([[0.5, 0.5], [1.5, 0.5]], [], {"resolution": 0.05, "origin": [0, 0, 0]}, "missing.pgm")
             self.assertEqual(unchanged2, [[0.5, 0.5], [1.5, 0.5]])
 
+    def test_update_divider_preserves_id_order_and_room_metadata(self):
+        with tempfile.TemporaryDirectory() as td:
+            pgm, meta = _make_box_map(td)
+            zm = ZonesManager(os.path.join(td, "zones.json"))
+            zm.add_divider([[1.0, 0.5], [1.0, 2.5]], meta, pgm)
+            second = zm.add_divider([[2.5, 0.5], [2.5, 2.5]], meta, pgm)
+            did = second["divider"]["id"]
+            rid = zm.get_all()["cleaning_zones"][0]["id"]
+            zm.rename_room(rid, "Study", "#112233")
+
+            added = zm.update_divider(did, [[2.6, 2.2], [2.6, 1.4], [3.2, 1.4]], meta, pgm)
+            self.assertEqual(added["divider"]["id"], did)
+            self.assertEqual([d["id"] for d in zm.get_all()["room_dividers"]], ["div", did])
+            self.assertEqual(len(added["divider"]["points"]), 3)
+            self.assertEqual(added["divider"]["points"][1], [2.6, 1.4])
+            self.assertGreaterEqual(added["divider"]["points"][2][0], 3.85)
+            study = next(z for z in added["cleaning_zones"] if z["id"] == rid)
+            self.assertEqual(study["name"], "Study")
+            self.assertEqual(study["color"], "#112233")
+
+            removed = zm.update_divider(did, [[2.6, 0.5], [2.6, 2.5]], meta, pgm)
+            self.assertEqual(len(removed["divider"]["points"]), 2)
+            self.assertAlmostEqual(removed["divider"]["points"][0][0], 2.6, delta=0.1)
+
+    def test_update_divider_excludes_self_when_snapping(self):
+        with tempfile.TemporaryDirectory() as td:
+            pgm, meta = _make_box_map(td)
+            zm = ZonesManager(os.path.join(td, "zones.json"))
+            first = zm.add_divider([[2.0, 0.5], [2.0, 2.5]], meta, pgm)
+            did = first["divider"]["id"]
+            # Shift horizontal divider across its previous vertical line (x=2.0)
+            res = zm.update_divider(did, [[1.5, 1.5], [2.5, 1.5]], meta, pgm)
+            pts = res["divider"]["points"]
+            self.assertLessEqual(pts[0][0], 0.15)
+            self.assertGreaterEqual(pts[1][0], 3.85)
+            self.assertEqual(len(res["cleaning_zones"]), 2)
+
+    def test_update_divider_errors_leave_data_unchanged(self):
+        with tempfile.TemporaryDirectory() as td:
+            pgm, meta = _make_box_map(td)
+            zm = ZonesManager(os.path.join(td, "zones.json"))
+            created = zm.add_divider([[2.0, 0.5], [2.0, 2.5]], meta, pgm)
+            did = created["divider"]["id"]
+            before = zm.get_all()
+            with self.assertRaises(KeyError):
+                zm.update_divider("missing_div", [[1.0, 0.5], [1.0, 2.5]], meta, pgm)
+            with self.assertRaises(ValueError):
+                zm.update_divider(did, [[1.0, 0.5]], meta, pgm)
+            with self.assertRaises(ValueError):
+                zm.update_divider(did, [[1.0, float("nan")], [1.0, 2.5]], meta, pgm)
+            self.assertEqual(zm.get_all(), before)
+
 
 if __name__ == "__main__":
     unittest.main()
