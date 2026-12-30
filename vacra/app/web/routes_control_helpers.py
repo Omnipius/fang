@@ -187,17 +187,18 @@ def _record_live_power_state(mgr, st: dict) -> None:
         mgr.last_known_charging = int(bool(st.get("charging_active")))
 
 
-def resolve_standby_telemetry(mgr, status: dict) -> tuple:
+def resolve_standby_telemetry(mgr, status: dict, mission=None, publish_mqtt: bool = True) -> tuple:
+    from web.error_auto_clear import reconcile_resolved_error
     from web.standby_helpers import sync_docked_pose_on_ext_pwr, update_last_known_fuel
     st = status or {}
     if st.get("engaged") or st.get("passive_mapping"):
-        mgr.standby_fuel_live = False
-        _record_live_power_state(mgr, st)
+        mgr.standby_fuel_live = False; _record_live_power_state(mgr, st)
+        reconcile_resolved_error(mgr, st, ext_pwr=st.get("ext_pwr"), charging=st.get("charging_active"), mission=mission, publish_mqtt=publish_mqtt)
         return bool(st.get("fuel_valid")), update_last_known_fuel(mgr, st), st.get("ext_pwr")
-    update_last_known_fuel(mgr, st)
-    _refresh_ha_standby_cache(mgr)
-    ep = getattr(mgr, "last_known_ext_pwr", None)
-    sync_docked_pose_on_ext_pwr(mgr, st, ep)
+    update_last_known_fuel(mgr, st); _refresh_ha_standby_cache(mgr)
+    ep, chg = getattr(mgr, "last_known_ext_pwr", None), getattr(mgr, "last_known_charging", None)
+    sync_docked_pose_on_ext_pwr(mgr, st, ep, charging=chg)
+    reconcile_resolved_error(mgr, st, ext_pwr=ep, charging=chg, mission=mission, publish_mqtt=publish_mqtt)
     return bool(st.get("fuel_valid")), getattr(mgr, "last_known_fuel_pct", None), ep
 
 
@@ -228,11 +229,10 @@ def _parse_since_path_idx(query):
 
 
 def build_state_payload(mgr, mission, since_path_idx: int = None) -> dict:
-    from web.routes_control import undock_is_active
-    from web.routes_floors import _nav_starting_active
-    live, ms = mgr.get_live_state(), mission.get_status()
-    show_prev = ms["state"] in ("running", "recharging", "stopping", "paused") or bool(ms.get("actual_path"))
-    _fuel_valid, last_fuel, _ep = resolve_standby_telemetry(mgr, live["status"])
+    from web.routes_control import undock_is_active; from web.routes_floors import _nav_starting_active
+    live = mgr.get_live_state()
+    _fuel_valid, last_fuel, _ep = resolve_standby_telemetry(mgr, live["status"], mission=mission, publish_mqtt=True)
+    ms = mission.get_status(); show_prev = ms["state"] in ("running", "recharging", "stopping", "paused") or bool(ms.get("actual_path"))
     return {
         "version": ADDON_VERSION, "status": live["status"], "scan": live["scan"],
         "nav_state": live["nav_state"], "stack_mode": mgr.stack_mode, "nav_starting": _nav_starting_active(mgr),

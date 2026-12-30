@@ -85,7 +85,7 @@ def _forward_suction_preset(mgr, preset: str) -> None:
 
 def _reset_standby_cache(mgr) -> None:
     mgr._standby_gen = int(getattr(mgr, "_standby_gen", 0) or 0) + 1
-    for attr in ("last_known_fuel_pct", "last_known_raw_fuel_pct", "last_known_ext_pwr", "last_known_charging", "_ha_standby_ts", "_tcp_standby_ts", "_dock_snap_ext_pwr"):
+    for attr in ("last_known_fuel_pct", "last_known_raw_fuel_pct", "last_known_ext_pwr", "last_known_charging", "_ha_standby_ts", "_tcp_standby_ts", "_dock_snap_ext_pwr", "last_standby_health"):
         setattr(mgr, attr, None)
     mgr.standby_fuel_live = False
 

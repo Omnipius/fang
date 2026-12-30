@@ -97,13 +97,14 @@ def _standby_sw_overridden(mgr) -> tuple:
 
 def _ha_poll_ready(mgr, now: float) -> bool:
     from web.config import SUPERVISOR_TOKEN
+    from web.error_auto_clear import standby_poll_interval_s
     if _store_corrupt_or_ros2(mgr):
         return False
     sw, ov = _standby_sw_overridden(mgr)
     if not (SUPERVISOR_TOKEN and _has_ha_standby_target(sw, sw_overridden=ov)):
         return False
     prev = getattr(mgr, "_ha_standby_ts", None)
-    return prev is None or (now - float(prev)) >= 60.0
+    return prev is None or (now - float(prev)) >= standby_poll_interval_s(mgr, 60.0)
 
 
 def _standby_env_keys(ov: bool) -> tuple:
@@ -148,6 +149,7 @@ def _apply_ha_charging(mgr, has_pwr: bool, pwr_val, has_chg: bool, chg_val) -> N
 
 def _refresh_ha_locked(mgr, now: float) -> None:
     from web.config import calibrate_battery_pct
+    from web.error_auto_clear import build_ha_standby_health
     from web.mission_helpers_ops import calibrate_recharge_fuel
     gen, target = int(getattr(mgr, "_standby_gen", 0) or 0), _effective_standby_target(mgr)
     raw_fuel, has_pwr, pwr_val, has_chg, chg_val = _fetch_ha_standby_vals(mgr)
@@ -158,6 +160,7 @@ def _refresh_ha_locked(mgr, now: float) -> None:
     if has_pwr:
         _apply_ha_opt(mgr, "last_known_ext_pwr", pwr_val)
     _apply_ha_charging(mgr, has_pwr, pwr_val, has_chg, chg_val)
+    mgr.last_standby_health = build_ha_standby_health(raw_fuel, has_pwr, pwr_val, has_chg, chg_val, now)
 
 
 def _ha_standby_active(sw: str, ov: bool) -> bool:
@@ -288,11 +291,12 @@ def _tcp_session_busy(mgr) -> bool:
 
 
 def _tcp_standby_poll_due(mgr, now: float) -> bool:
+    from web.error_auto_clear import standby_poll_interval_s
     host, _p, _sw = _effective_standby_target(mgr)
     if not host or not _tcp_standby_enabled(mgr) or _tcp_standby_blocked(mgr):
         return False
     prev = getattr(mgr, "_tcp_standby_ts", None)
-    return prev is None or (now - float(prev)) >= 120.0
+    return prev is None or (now - float(prev)) >= standby_poll_interval_s(mgr, 120.0)
 
 
 def _apply_tcp_flag(mgr, kv: dict, key: str, attr: str) -> None:
@@ -344,17 +348,28 @@ def _apply_tcp_power_flags(mgr, kv: dict) -> None:
     _clear_charging_if_unpowered(mgr, kv)
 
 
+def _poll_tcp_standby_data(mgr, host: str, port: int, off_fn) -> tuple:
+    from web.error_auto_clear import has_active_error, poll_standby_health_via_tcp
+    from web.mission_helpers_ops import poll_charger_via_tcp
+    if not has_active_error(mgr):
+        return (poll_charger_via_tcp(host, port, should_turn_off_fn=off_fn) or {}), {}, {}
+    need_analog = str((getattr(mgr, "error_state", None) or {}).get("code") or "").upper() == "CLIFF"
+    return poll_standby_health_via_tcp(host, port, need_analog=need_analog, should_turn_off_fn=off_fn)
+
+
 def _refresh_tcp_standby(mgr, now: float) -> None:
     from web.config import calibrate_battery_pct
-    from web.mission_helpers_ops import calibrate_recharge_fuel, poll_charger_via_tcp
+    from web.error_auto_clear import build_tcp_standby_health, cliff_thresh_mm_from_env
+    from web.mission_helpers_ops import calibrate_recharge_fuel
     gen, target = int(getattr(mgr, "_standby_gen", 0) or 0), _effective_standby_target(mgr)
     host, port, _sw = target
-    kv = poll_charger_via_tcp(host, port, should_turn_off_fn=lambda: not _tcp_session_busy(mgr) and not _standby_poll_stale(mgr, gen, target)) or {}
+    kv, dig_kv, analog = _poll_tcp_standby_data(mgr, host, port, lambda: not _tcp_session_busy(mgr) and not _standby_poll_stale(mgr, gen, target))
     if _standby_poll_stale(mgr, gen, target):
         return
     mgr._tcp_standby_ts = now
     _apply_standby_fuel(mgr, parse_ha_float(kv.get("FuelPercent")), lambda raw: calibrate_recharge_fuel(mgr, raw, calibrate_battery_pct))
     _apply_tcp_power_flags(mgr, kv)
+    mgr.last_standby_health = build_tcp_standby_health(kv, dig_kv, analog, now, cliff_thresh_mm=cliff_thresh_mm_from_env())
 
 
 def _resolve_raw_fuel(st: dict, fallback: float) -> float:
@@ -456,24 +471,15 @@ def _commit_dock_pose_locked(mgr, status: dict) -> None:
         _MAPPING_OP_LOCK.release()
 
 
-def _initial_ext_pwr_error(mgr, prev_ep) -> bool:
-    return prev_ep is None and bool(getattr(mgr, "error_state", None) or getattr(mgr, "stack_mode", "") == "error")
-
-
-def sync_docked_pose_on_ext_pwr(mgr, status: dict, ext_pwr) -> None:
-    """Snap to calibrated dock pose on transition onto external power in standby."""
-    if ext_pwr not in (0, 1):
+def sync_docked_pose_on_ext_pwr(mgr, status: dict, ext_pwr, charging=None) -> None:
+    """Snap to calibrated dock pose on transition onto external or charging power in standby."""
+    from web.error_auto_clear import docked_from_power
+    if docked_from_power(ext_pwr, charging):
+        if getattr(mgr, "_dock_snap_ext_pwr", None) != 1:
+            _commit_dock_pose_locked(mgr, status)
         return
-    prev_ep = getattr(mgr, "_dock_snap_ext_pwr", None)
     if ext_pwr == 0:
         mgr._dock_snap_ext_pwr = 0
-        return
-    if prev_ep == 1:
-        return
-    if _initial_ext_pwr_error(mgr, prev_ep):
-        mgr._dock_snap_ext_pwr = 1
-        return
-    _commit_dock_pose_locked(mgr, status)
 
 
 def refresh_standby_cache(mgr) -> None:

@@ -225,32 +225,28 @@ def _dock_snap_mode_ok(node, mode: int) -> bool:
     return int(mode) == 0 and not maneuver_busy_name(node) and not _dock_snap_goal_busy(node)
 
 
+def _dock_engaged_still(node, vx_s: float) -> bool:
+    return bool(getattr(node, "engaged", False)) and not bool(getattr(node, "wheel_drops", False)) and not getattr(node, "_engage_handshake_active", False) and abs(float(vx_s)) < 0.01
 def _dock_snap_safe(node, vx_s: float) -> bool:
-    return bool(getattr(node, "engaged", False)) and not dock_hazard_active(node) and not getattr(node, "_engage_handshake_active", False) and abs(float(vx_s)) < 0.01
-
-
+    return _dock_engaged_still(node, vx_s) and not getattr(node, "cliff_active", False)
+def _dock_seated_idle(node, ep: int, mode: int, vx_s: float) -> bool:
+    return ep == 1 and _dock_snap_mode_ok(node, mode) and _dock_engaged_still(node, vx_s)
+def _clear_wheel_drop_last_err(node) -> None:
+    if "wheel" in str(getattr(node, "last_error", "")).lower(): node.last_error = ""
+def _clear_dock_seated_latches(node) -> None:
+    node.cliff_active = False
+    if hasattr(node, "last_error"): node.last_error = ""
 def maybe_snap_docked_pose_on_ext_pwr(node, streak: int, mode: int = 0, vx_s: float = 0.0) -> None:
     """Snap live map pose to the dock after 2 consecutive idle ext_pwr=1 frames."""
-    if streak != 2 or not _dock_snap_safe(node, vx_s) or not _dock_snap_mode_ok(node, mode):
-        return
-    snap_fn = getattr(node, "_set_docked_seed_pose", None)
-    if callable(snap_fn):
-        snap_fn()
-
-
-def _should_reset_ext_pwr_streak(node, ep: int, mode: int, vx_s: float) -> bool:
-    return ep != 1 or not _dock_snap_mode_ok(node, mode) or not _dock_snap_safe(node, vx_s)
-
-
+    if streak != 2 or not (_dock_snap_mode_ok(node, mode) and _dock_engaged_still(node, vx_s)): return
+    _clear_dock_seated_latches(node)
+    if callable(snap_fn := getattr(node, "_set_docked_seed_pose", None)): snap_fn()
 def apply_telem_power_and_drops(node, wd: bool, ep: int, mode: int = 0, vx_s: float = 0.0) -> None:
     node.wheel_drops, node.ext_pwr = wd, ep
-    if not wd: node._confirmed_wheel_drop_ev = False
+    if not wd: node._confirmed_wheel_drop_ev = False; _clear_wheel_drop_last_err(node)
     if ep == 0: node.charging_active = False
-    if _should_reset_ext_pwr_streak(node, ep, mode, vx_s):
-        node._ext_pwr_on_streak = 0
-        return
-    streak = int(getattr(node, "_ext_pwr_on_streak", 0) or 0) + 1
-    node._ext_pwr_on_streak = streak
+    if not _dock_seated_idle(node, ep, mode, vx_s): node._ext_pwr_on_streak = 0; return
+    streak = int(getattr(node, "_ext_pwr_on_streak", 0) or 0) + 1; node._ext_pwr_on_streak = streak
     maybe_snap_docked_pose_on_ext_pwr(node, streak, mode, vx_s)
 
 def dock_hazard_active(owner) -> bool:

@@ -42,9 +42,9 @@ def _active_floor_info() -> tuple:
 
 
 def build_mqtt_state(mgr, mission) -> dict:
-    live = mgr.get_live_state()
-    s, ms, err = live["status"], mission.get_status(), (mgr.error_state or {})
-    fuel_valid, last_fuel, ext_pwr = resolve_standby_telemetry(mgr, s)
+    live = mgr.get_live_state(); s = live["status"]
+    fuel_valid, last_fuel, ext_pwr = resolve_standby_telemetry(mgr, s, mission=mission, publish_mqtt=False)
+    ms, err = mission.get_status(), (mgr.error_state or {})
     eff_chg = s.get("charging_active") if (s.get("engaged") or s.get("passive_mapping")) else getattr(mgr, "last_known_charging", None)
     af_id, af_name = _active_floor_info()
     return {
@@ -354,11 +354,11 @@ def _check_mapping_idle_done(mgr):
 
 
 def _idle_watchdog_tick(mgr, mission):
-    if not mgr.is_running() or not live_disengaged_fresh(mgr): return
-    if mgr.stack_mode == "nav":
-        _check_nav_idle_timeout(mgr, mission)
-    elif mgr.stack_mode == "mapping":
-        _check_mapping_idle_done(mgr)
+    if not mgr.is_running():
+        from web.error_auto_clear import tick_standby_watchdog; tick_standby_watchdog(mgr, mission); return
+    if not live_disengaged_fresh(mgr): return
+    if mgr.stack_mode == "nav": _check_nav_idle_timeout(mgr, mission)
+    elif mgr.stack_mode == "mapping": _check_mapping_idle_done(mgr)
 
 
 def start_idle_watchdog(mgr, mission):

@@ -124,7 +124,7 @@ class DiagnosticsStore:
             self._write_json_atomic(self.fault_path, rec)
         return rec
 
-    def clear_error(self) -> bool:
+    def clear_error(self, reason: str = None) -> bool:
         with self.lock:
             if not os.path.exists(self.fault_path):
                 return False
@@ -133,6 +133,8 @@ class DiagnosticsStore:
                     rec = json.load(f)
                 rec["acknowledged"] = True
                 rec["cleared_at"] = _utc_iso()
+                if reason:
+                    rec["auto_cleared_reason"] = str(reason)
                 self._write_json_atomic(self.fault_path, rec)
                 return True
             except Exception:

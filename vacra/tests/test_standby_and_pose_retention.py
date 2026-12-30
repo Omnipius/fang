@@ -157,7 +157,7 @@ class PoseRetentionTests(unittest.TestCase):
                 p = os.path.join(td, "maps", "last_pose.json")
                 self.assertEqual(nmh.load_persisted_pose(p), ([0.2, -0.1, 0.5], True))
 
-    def test_external_power_skips_dock_snap_without_dock_or_in_mapping_or_error(self):
+    def test_external_power_snaps_from_error_and_skips_without_dock_or_in_mapping(self):
         mgr = _make_pose_mgr()
         mgr.meta = {"has_real_map": True}
         mgr.last_amcl, mgr.has_known_pose = [2.4, -1.3, 1.1], True
@@ -168,7 +168,9 @@ class PoseRetentionTests(unittest.TestCase):
         mgr._dock_snap_ext_pwr, mgr.error_state = None, {"code": "E_STUCK"}
         with patch("map_polish.compute_dock_meta", return_value={"x": 0.0, "y": 0.0, "yaw": 0.0}):
             rch.resolve_standby_telemetry(mgr, {"engaged": False, "fuel_valid": False, "amcl": [2.4, -1.3, 1.1]})
-        self.assertEqual(mgr.last_amcl, [2.4, -1.3, 1.1])
+        self.assertEqual(mgr.last_amcl, [0.0, 0.0, 0.0])
+        self.assertIsNone(mgr.error_state)
+        mgr.last_amcl = [2.4, -1.3, 1.1]
         mgr.error_state, mgr._dock_snap_ext_pwr, mgr.stack_mode = None, 0, "mapping"
         with patch("map_polish.compute_dock_meta", return_value={"x": 0.0, "y": 0.0, "yaw": 0.0}):
             rch.resolve_standby_telemetry(mgr, {"engaged": False, "fuel_valid": False, "amcl": [2.4, -1.3, 1.1]})
