@@ -5500,8 +5500,15 @@ test('Charging guard, sleep bridge lockouts, and mapping keepout warnings', asyn
   cvEl.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 });
   assert.equal(fdCtx.sandbox.canvasLabelPx(12, 12, 26), 12);
   // Mobile layout grid and icon-button CSS rules exist
-  for (const pat of [/\.icon-btn\{/, /\.top-menus\{display:grid/, /\.map-toolbar \.btn-group\{display:grid/, /\.map-toolbar #btn_rotate_view\{margin-right:auto\}/, /\.safety-bar\{display:grid/, /\.clean-actions\{display:grid/, /\.item\{flex-wrap:nowrap/]) {
+  for (const pat of [/\.icon-btn\{/, /\.top-menus\{display:grid/, /\.map-toolbar \.btn-group\{display:grid/, /\.map-toolbar \.zoom-group\{display:grid;grid-template-columns:1fr 1fr 1fr auto 1fr/, /\.safety-bar\{display:grid/, /\.clean-actions\{display:grid/, /\.item\{flex-wrap:nowrap/]) {
     assert.match(stylesCss, pat);
+  }
+  const rotIdx = indexHtml.indexOf('id="btn_rotate_view"');
+  const rstIdx = indexHtml.indexOf('id="btn_zoom_reset"');
+  const outIdx = indexHtml.indexOf('id="btn_zoom_out"');
+  assert.ok(rotIdx > 0 && rstIdx > rotIdx && outIdx > rstIdx, '1:1 reset button must sit between rotate and zoom out');
+  for (const [lid, lbl] of [['layer_legs_cb', 'Furniture'], ['layer_outlines_cb', 'Outlines'], ['layer_live_scan_cb', 'Live Scan'], ['layer_live_obs_cb', 'Obstacles']]) {
+    assert.match(indexHtml, new RegExp(`id="${lid}"[^>]*>\\s*<span[^>]*></span>${lbl}</label>`));
   }
   }
 });
