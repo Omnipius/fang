@@ -143,3 +143,6 @@ __pycache__/
 vacra/coverage.xml
 vacra/lcov.info
 *.tmp.*.pgm
+
+# Docs
+site/

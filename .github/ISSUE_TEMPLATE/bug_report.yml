@@ -1,0 +1,66 @@
+name: Bug Report
+description: Report a navigation, docking, firmware, UI, or add-on bug in Vac'Ra
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for reporting a bug! Please include diagnostics so we can reproduce it cleanly.
+  - type: input
+    id: robot_model
+    attributes:
+      label: Robot Model & Generation
+      placeholder: e.g., Neato Botvac D3 (Gen3), D85 (Gen2), Roborock S5 (rooted), custom ROS 2 rover
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Transport Backend
+      options:
+        - esp32_bridge (ESP32 TCP:9100)
+        - esp32_bridge (Rooted Linux vacuum bridge)
+        - ros2_cmd_vel (Generic ROS 2 /cmd_vel)
+    validations:
+      required: true
+  - type: dropdown
+    id: lds_tap
+    attributes:
+      label: Passive FFC LDS TX Tap Enabled?
+      options:
+        - "Yes (NAV2_LDS_TAP_RX_PIN set)"
+        - "No (CLI GetLDSScan polling)"
+        - "Not applicable (non-Neato / ROS 2)"
+    validations:
+      required: false
+  - type: input
+    id: version
+    attributes:
+      label: Vac'Ra Add-on Version
+      placeholder: e.g., 0.0.1-alpha.331
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Start from dock in standby
+        2. Select Kitchen and click Clean Selected
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Diagnostics / Error Banner Text
+      description: Paste relevant add-on logs, ESPHome logs, or `#CAPS` output (remove secrets/passwords first).
+      render: text
+    validations:
+      required: false

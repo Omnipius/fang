@@ -1,0 +1,63 @@
+site_name: "Vac'Ra"
+site_description: "Local-first ROS 2 Jazzy + Nav2 autonomous navigation, room cleaning, and docking for robot vacuums"
+site_url: https://omnipius.github.io/vacra/
+repo_url: https://github.com/Omnipius/vacra
+repo_name: Omnipius/vacra
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: light blue
+      accent: cyan
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: light blue
+      accent: cyan
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.indexes
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+
+markdown_extensions:
+  - admonition
+  - pymdownx.details
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - tables
+  - toc:
+      permalink: true
+  - attr_list
+
+nav:
+  - Home: index.md
+  - Installation:
+      - Hardware Guide: installation/hardware.md
+      - Software Guide: installation/software.md
+      - Configuration Reference: installation/configuration.md
+  - User Guide:
+      - First Run & Calibration: user-guide/first-run.md
+      - Web UI Guide: user-guide/web-ui.md
+      - Multi-Floor & Multi-Robot: user-guide/multi-floor-and-robots.md
+      - Home Assistant Integration: user-guide/home-assistant.md
+  - FAQ & Troubleshooting: faq.md
+  - Architecture: architecture.md
+  - Contributing: contributing.md

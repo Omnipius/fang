@@ -1,0 +1,38 @@
+name: Feature Request
+description: Suggest a new feature, UI improvement, or automation capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: Describe the gap or workflow friction you want to solve.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Behavior
+      description: Describe how it should work from a user or integrator perspective.
+    validations:
+      required: true
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Primary Area
+      options:
+        - Web UI (desktop / mobile)
+        - Navigation / Coverage Planner / Localization
+        - ESP32 Firmware / Bridge Protocol
+        - Rooted Linux Vacuum Bridge
+        - Home Assistant / MQTT Discovery
+        - Documentation
+    validations:
+      required: false
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+    validations:
+      required: false

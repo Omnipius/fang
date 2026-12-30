@@ -1,0 +1,37 @@
+name: Hardware Support Request
+description: Request or contribute support for a new vacuum model, ESP32 board, or transport shim
+title: "[Hardware]: "
+labels: ["hardware"]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Robot Brand & Model
+      placeholder: e.g., Neato Botvac D5, Xiaomi Mi Robot, custom differential-drive base
+    validations:
+      required: true
+  - type: dropdown
+    id: transport
+    attributes:
+      label: Connection Method
+      options:
+        - ESP32 UART bridge (TCP:9100)
+        - Rooted Linux vacuum bridge (TCP:9100 + --hw-cmd shim)
+        - ROS 2 /cmd_vel transport
+        - Unknown / need guidance
+    validations:
+      required: true
+  - type: textarea
+    id: dimensions
+    attributes:
+      label: Chassis Shape & Dimensions (if known)
+      description: Shape (d_shape / round / rect), wheelbase, width, LiDAR offset, brush width, wall sensor side.
+    validations:
+      required: false
+  - type: textarea
+    id: notes
+    attributes:
+      label: Serial / Protocol / Sensor Notes
+      description: UART baud rate, pinout references, LiDAR stream format, or existing open-source driver links.
+    validations:
+      required: true
