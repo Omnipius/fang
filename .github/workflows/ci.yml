@@ -64,7 +64,10 @@ jobs:
 
   sonarqube:
     needs: test
-    if: ${{ secrets.SONAR_TOKEN != '' && (vars.SONAR_HOST_URL != '' || secrets.SONAR_HOST_URL != '') }}
+    if: >-
+      vars.SONAR_HOST_URL != '' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ${{ vars.SONAR_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: Checkout repository with full history
@@ -78,27 +81,46 @@ jobs:
           name: coverage-reports
           path: vacra
 
-      - name: Align Cobertura source path to runner workspace
+      - name: Run SonarQube scan and quality gate
         shell: python
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
         run: |
-          import os, re
-          path = os.path.join("vacra", "coverage.xml")
-          with open(path, encoding="utf-8") as fp:
+          import os, re, subprocess, sys, urllib.parse
+
+          token = os.environ.get("SONAR_TOKEN", "").strip()
+          host_url = os.environ.get("SONAR_HOST_URL", "").strip()
+          if not token or not host_url:
+              print("::notice::Skipping SonarQube scan (SONAR_TOKEN or SONAR_HOST_URL not configured).")
+              sys.exit(0)
+
+          cov_path = os.path.join("vacra", "coverage.xml")
+          with open(cov_path, encoding="utf-8") as fp:
               xml = fp.read()
-          src = os.path.abspath("vacra").replace("\\", "/")
-          xml = re.sub(r"<source>[^<]+</source>", f"<source>{src}</source>", xml, count=1)
-          with open(path, "w", encoding="utf-8") as fp:
+          xml = re.sub(r"<source>[^<]+</source>", "<source>/usr/src/vacra</source>", xml, count=1)
+          with open(cov_path, "w", encoding="utf-8") as fp:
               fp.write(xml)
 
-      - name: SonarQube scan
-        uses: SonarSource/sonarqube-scan-action@v5
-        env:
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL || secrets.SONAR_HOST_URL }}
+          parsed = urllib.parse.urlparse(host_url)
+          if parsed.hostname in ("localhost", "127.0.0.1"):
+              netloc = parsed.netloc.replace(parsed.hostname, "host.docker.internal", 1)
+              container_url = urllib.parse.urlunparse(parsed._replace(netloc=netloc))
+          else:
+              container_url = host_url
 
-      - name: SonarQube quality gate check
-        uses: SonarSource/sonarqube-quality-gate-action@v1
-        timeout-minutes: 5
-        env:
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL || secrets.SONAR_HOST_URL }}
+          env = dict(os.environ)
+          env["SONAR_HOST_URL"] = container_url
+          env["SONAR_TOKEN"] = token
+
+          cmd = [
+              "docker", "run", "--rm",
+              "--add-host=host.docker.internal:host-gateway",
+              "-e", "SONAR_HOST_URL",
+              "-e", "SONAR_TOKEN",
+              "-v", f"{os.path.abspath('.')}:/usr/src",
+              "sonarsource/sonar-scanner-cli:latest",
+              "-Dsonar.qualitygate.wait=true",
+          ]
+          proc = subprocess.run(cmd, env=env, check=False)
+          sys.exit(proc.returncode)
