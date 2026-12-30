@@ -11,7 +11,7 @@ from driver.bumper_context import terrain_hazard_points
 from driver.bumper_tap_actions_helpers import (
     append_hazard_entries, clean_wall_front_hit, conf_detour_needed,
     conf_obs_in_pts, default_sf_hold, edge_wall_stop_ok, flat_wall_hold,
-    grazing_abort_status, grazing_backup_txt, halt_bumper_wheels,
+    goal_occupied_by_confirmed_obs, grazing_abort_status, grazing_backup_txt, halt_bumper_wheels,
     hazard_turn_sign, is_wall_or_prot, minor_corner_blocked,
     minor_corner_hold_lat, minor_edge_seg_yaw, minor_edge_yaw_hit,
     no_recovery_msg, outer_corner_prot_hold, outer_corner_std_hold,
@@ -416,6 +416,20 @@ class BumperTapActionsMixin:
         self.get_logger().info(f"[CONFIRMED_OBSTACLE_RETRY] Nav2 path passes near confirmed obstacle ({ctx['conf_cx']:.2f},{ctx['conf_cy']:.2f}); keeping original wp ({ctx['x']:.2f},{ctx['y']:.2f})")
         return pts2, False
 
+    def _abort_confirmed_obs_goal(self, ctx: dict) -> tuple:
+        halt_bumper_wheels(self, False)
+        gx, gy = float(ctx["x"]), float(ctx["y"])
+        self.last_error = f"Target ({gx:.2f}, {gy:.2f}) occupied on live map by confirmed obstacle"
+        self.get_logger().info(f"[CONFIRMED_OBSTACLE_GOAL_BLOCKED] Edge goal ({gx:.2f},{gy:.2f}) occupied by confirmed obstacle ({ctx['conf_cx']:.2f},{ctx['conf_cy']:.2f}) -> handing back to live edge replanner")
+        return (GoalStatus.STATUS_ABORTED, None, False)
+
+    def _post_non_grazing_replan(self, ctx: dict, force_nav2: bool, ec_handled: bool, ec_hold: float, ec_lat: float) -> tuple:
+        if goal_occupied_by_confirmed_obs(ctx, self.motion_profile):
+            return self._abort_confirmed_obs_goal(ctx)
+        rejoin_pts = self._post_bump_rejoin_pts(ctx, force_nav2, ec_handled, ec_hold, ec_lat)
+        pts2, pts2_ideal = self._resolve_post_bump_pts(ctx, rejoin_pts, bool(rejoin_pts))
+        return self._replan_after_bump(ctx, pts2, "Collision detour exceeds ideal corridor for edge wp", pts2_ideal=pts2_ideal)
+
     def _exec_non_grazing_recovery(self, ctx: dict, abort_check) -> tuple:
         self._last_recovery_snag = False
         force_nav2, ec_handled, ec_hold, ec_lat = self._exec_non_grazing_action(ctx)
@@ -427,6 +441,4 @@ class BumperTapActionsMixin:
             stop_wheels_if_sock(self)
         self._wait_fresh_scan(timeout=3.5)
         self._auto_relocalize_if_drifted(force_global=False, allow_wide=False, allow_full_yaw=False)
-        rejoin_pts = self._post_bump_rejoin_pts(ctx, force_nav2, ec_handled, ec_hold, ec_lat)
-        pts2, pts2_ideal = self._resolve_post_bump_pts(ctx, rejoin_pts, bool(rejoin_pts))
-        return self._replan_after_bump(ctx, pts2, "Collision detour exceeds ideal corridor for edge wp", pts2_ideal=pts2_ideal)
+        return self._post_non_grazing_replan(ctx, force_nav2, ec_handled, ec_hold, ec_lat)

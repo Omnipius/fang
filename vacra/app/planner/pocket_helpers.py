@@ -220,3 +220,34 @@ def mask_small_obs_deep(deep_int: np.ndarray, small_obs, r0: int, r1: int, c0: i
         deep_int &= dilate_fn(sub_small, cells_fn(0.45, res, min_cells=2))
     else:
         deep_int[:] = False
+
+
+def _keep_run_if_gain(kept: list, pr: tuple, covered: np.ndarray, cleanable: np.ndarray, br: float, min_cells: int, bbox_fn, stamp_fn) -> None:
+    r0, r1, c0, c1 = bbox_fn(pr, covered.shape, br)
+    if r1 <= r0 or c1 <= c0:
+        return
+    tmp = np.zeros((r1 - r0, c1 - c0), dtype=bool)
+    stamp_fn(tmp, [(p[0] - r0, p[1] - c0) for p in pr], brush_r=br)
+    if int(np.count_nonzero(tmp & cleanable[r0:r1, c0:c1] & (~covered[r0:r1, c0:c1]))) >= min_cells:
+        covered[r0:r1, c0:c1] |= tmp
+        kept.append(pr)
+
+
+def filter_pockets_by_cleanable_gain(
+    runs: list,
+    covered: np.ndarray,
+    cleanable: np.ndarray,
+    res: float,
+    brush_half_w: float,
+    min_gain_m2: float,
+    bbox_fn,
+    stamp_fn,
+) -> list:
+    """Keep pocket runs that cover at least min_gain_m2 of uncovered cleanable cells."""
+    r_f = max(0.01, float(res))
+    br = float(brush_half_w) / r_f
+    min_cells = max(1, int(round(float(min_gain_m2) / (r_f * r_f))))
+    kept = []
+    for pr in runs:
+        _keep_run_if_gain(kept, pr, covered, cleanable, br, min_cells, bbox_fn, stamp_fn)
+    return kept

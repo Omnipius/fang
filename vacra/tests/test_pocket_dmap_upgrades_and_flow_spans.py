@@ -76,6 +76,43 @@ class TestPocketDmapUpgradesAndFlowSpansPlanner(unittest.TestCase):
         _maybe_keep_probe(kept, mask.copy(), ((100.0, 100.0), (102.0, 102.0)), mask, mask, 1.0, 0.05)
         self.assertEqual(kept, [])
 
+    def test_filter_pockets_by_cleanable_gain_filters_slivers_and_overlaps(self):
+        from planner.pocket_helpers import filter_pockets_by_cleanable_gain
+        from planner.pocket_planner import _stamp_polyline
+
+        covered = np.zeros((100, 100), dtype=bool)
+        cleanable = np.ones((100, 100), dtype=bool)
+        # Restrict cleanable around the sliver so its brush disk gains < 0.055 m^2.
+        cleanable[:30, :30] = False
+        cleanable[10, 10:12] = True
+        sliver = ((10.0, 10.0), (10.0, 11.0))
+        real = ((50.0, 20.0), (50.0, 50.0))
+        overlap = ((50.0, 22.0), (50.0, 48.0))
+        oob = ((150.0, 150.0), (160.0, 160.0))
+        kept = filter_pockets_by_cleanable_gain(
+            [oob, sliver, real, overlap], covered, cleanable, 0.02, 0.140, 0.055, _bbox_slice, _stamp_polyline
+        )
+        self.assertEqual(kept, [real])
+        self.assertTrue(bool(covered[50, 35]))
+
+    def test_post_probe_pockets_recovers_leg_adjacent_gap_without_open_room_bloat(self):
+        from planner import plan_builder as pb
+
+        res, h, w = 0.02, 160, 160
+        z_mask = np.zeros((h, w), dtype=bool)
+        z_mask[10:150, 10:150] = True
+        small_obs = np.zeros((h, w), dtype=bool)
+        small_obs[78:82, 78:82] = True
+        covered = z_mask.copy()
+        # Leave an open 0.12 m^2 pocket near small_obs (inside 0.45 m deep_int dilation) uncovered.
+        covered[62:80, 50:68] = False
+        chosen = {"runs": [((20.0, 20.0), (20.0, 140.0))]}
+        ctx = {"res": res, "safe": z_mask, "lane_step": 12, "brush_half_w": 0.140}
+        extra = pb._plan_post_probe_pockets(covered, z_mask, chosen, [], [0.0, 1.5708], (20, 20), ctx)
+        self.assertGreaterEqual(len(extra), 1)
+        # Already-covered open room produces zero extra pocket runs.
+        self.assertEqual(pb._plan_post_probe_pockets(z_mask.copy(), z_mask, chosen, [], [0.0, 1.5708], (20, 20), ctx), [])
+
 class TestPocketDmapUpgradesAndFlowSpansPortability(unittest.TestCase):
     def test_flow_val_end_comment_and_nested(self):
         src = "map_server:\n  ros__parameters: { yaml_filename: old.yaml # keep comment\n  }\n"

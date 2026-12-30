@@ -415,6 +415,58 @@ class EdgeDetourAndRejoinTests(unittest.TestCase):
         runner._first_blocked_wp = lambda _wps, clearance_m=None: None
         self.assertEqual(runner._eval_edge_replan_trigger(guard, 3, (0.5, 2.0), [prev_rot, wp], 1, [], None, prev_wp=prev_rot), (None, None))
 
+    def test_confirmed_obs_covering_edge_goal_aborts_without_replanning_into_it(self):
+        drv = make_behavior_driver()
+        drv.motion_profile = "edge"
+        drv.amcl_pose = [1.30, 1.75, 0.1]
+        drv.last_bump_event_mask = 4
+        drv._recent_tap_log = [(time.monotonic(), 1.46, 1.77, True), (time.monotonic(), 1.46, 1.77, True)]
+        drv._contact_centroid = lambda _m: (1.46, 1.77)
+        plan_calls = []
+        drv._plan_with_recovery = lambda *a, **k: (plan_calls.append(1), [(1.30, 1.75), (1.55, 1.81)])[1]
+        drv._build_stripe_line_path = lambda *a, **k: []
+        st, pts, ideal = drv._handle_bumper_tap(1.55, 1.81, 0.0, (1.00, 1.81), True, 2, False, lambda: False)
+        self.assertEqual((st, pts, ideal), (GoalStatus.STATUS_ABORTED, None, False))
+        self.assertIn("occupied on live map", drv.last_error.lower())
+        self.assertEqual(plan_calls, [])
+
+        # Obstacle farther than 0.22 m from the goal still plans a bypass.
+        drv2 = make_behavior_driver()
+        drv2.motion_profile = "edge"
+        drv2.amcl_pose = [1.30, 1.75, 0.1]
+        drv2.last_bump_event_mask = 4
+        drv2._recent_tap_log = [(time.monotonic(), 1.46, 1.77, True), (time.monotonic(), 1.46, 1.77, True)]
+        drv2._contact_centroid = lambda _m: (1.46, 1.77)
+        bypass_calls = []
+        drv2._plan_with_recovery = lambda *a, **k: (bypass_calls.append(1), [(1.30, 1.75), (1.80, 2.20), (2.20, 1.81)])[1]
+        drv2._build_stripe_line_path = lambda *a, **k: []
+        st2, pts2, _ = drv2._handle_bumper_tap(2.20, 1.81, 0.0, (1.00, 1.81), True, 2, False, lambda: False)
+        self.assertIsNone(st2)
+        self.assertTrue(pts2)
+        self.assertEqual(len(bypass_calls), 1)
+
+    def test_execute_escape_direction_reverses_directly_when_rear_sector_best(self):
+        drv = make_behavior_driver()
+        drv.motion_profile = "edge"
+        drv.last_bump_event_mask = 0
+        sent = []
+        drv._send_line = lambda line: (sent.append(line), True)[1]
+        drv._drive_escape_move = lambda cmd, t1, t2: sent.append(cmd)
+        drv._score_escape_sectors = lambda *a, **k: {180: 5.0, 90: 1.0, 270: 1.0}
+        drv._rear_escape_min_m = lambda d: d
+        self.assertTrue(drv._execute_escape_direction({180: 1.52, 90: 0.40, 270: 0.40}, {180: 1.60, 90: 0.40, 270: 0.40}, True, False, False))
+        self.assertTrue(any(c.startswith("#MOVE -") for c in sent), sent)
+        self.assertFalse(any(c.startswith("#ROTATE_REL") for c in sent), sent)
+
+        # Non-rear best sector still rotates before driving.
+        sent2 = []
+        drv._send_line = lambda line: (sent2.append(line), True)[1]
+        drv._drive_escape_move = lambda cmd, t1, t2: sent2.append(cmd)
+        drv._escape_turn_allowed = lambda rel, *a: (sent2.append(f"#ROTATE_REL {rel:.4f}"), True)[1]
+        drv._score_escape_sectors = lambda *a, **k: {180: 1.0, 90: 5.0, 270: 1.0}
+        self.assertTrue(drv._execute_escape_direction({180: 1.52, 90: 0.80, 270: 0.40}, {180: 1.60, 90: 0.90, 270: 0.40}, True, False, False))
+        self.assertTrue(any(c.startswith("#ROTATE_REL") for c in sent2), sent2)
+
 
 if __name__ == "__main__":
     unittest.main()

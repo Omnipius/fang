@@ -9,7 +9,7 @@ import numpy as np
 from PIL import Image
 
 from chassis_geom import chassis_radius_m, normalize_chassis_shape, normalize_wall_sensor
-from grid_ops import cells_for_m
+from grid_ops import area_cells_for_m2, cells_for_m
 from planner.cell_order import insert_pockets_min_cost, order_blocks_hk_multi, order_furniture_loops_opt
 from planner.edge_planner import (
     _annotate_edge_corners, _expand_kinematic_edge_waypoints,
@@ -29,7 +29,8 @@ from planner.plan_builder_helpers import (
     stamp_loop_pts, stamp_polyline_pts, stripe_step_emit, update_edge_entry_xy,
     zone_mask_roi,
 )
-from planner.pocket_planner import _plan_leg_maze_probes, _plan_pocket_stripes, _stamp_segment, compute_pocket_nav, filter_and_cluster_leg_probes
+from planner.pocket_helpers import filter_pockets_by_cleanable_gain
+from planner.pocket_planner import _bbox_slice, _plan_leg_maze_probes, _plan_pocket_stripes, _stamp_polyline, _stamp_segment, compute_pocket_nav, filter_and_cluster_leg_probes
 from planner.ring_cleaner import _extract_edge_loops, _extract_furniture_loops, _find_edge_entry, _rotate_closed_loop
 from planner.stripe_planner import _room_orthogonal_angles
 from planner.sweep_subdivider import _reverse_runs, plan_subdivided_stripes
@@ -226,6 +227,28 @@ def _plan_zone_pockets(covered, edge_cleanable, cleanable, chosen: dict, angles,
     return pocket_runs
 
 
+def _stamp_probe_clusters(covered, probe_clusters: list, res: float, brush_half_w: float) -> None:
+    if not probe_clusters:
+        return
+    runs = []
+    for cl in probe_clusters:
+        runs.extend(cl)
+    _stamp_loops_and_runs(covered, runs, [], res=res, brush_half_w=brush_half_w)
+
+
+def _plan_post_probe_pockets(covered, cleanable, chosen: dict, probe_clusters: list, angles, cur_rc: tuple, ctx: dict) -> list:
+    res, brush_half_w = ctx["res"], ctx.get("brush_half_w", 0.140)
+    _stamp_probe_clusters(covered, probe_clusters, res, brush_half_w)
+    rem_clean = cleanable & (~covered)
+    if int(np.count_nonzero(rem_clean)) < area_cells_for_m2(0.055, res, min_cells=14):
+        return []
+    last_rc = chosen["runs"][-1][-1] if chosen.get("runs") else cur_rc
+    raw = _plan_pocket_stripes(rem_clean, cleanable, ctx["safe"], angles, ctx["lane_step"], last_rc, res=res)
+    if not raw:
+        return []
+    return filter_pockets_by_cleanable_gain(raw, covered, cleanable, res, brush_half_w, 0.055, _bbox_slice, _stamp_polyline)
+
+
 def _plan_zone_sweeps(z: dict, z_mask, cleanable, edge_cleanable, stripe_cleanable, z_edge, floops, cur_rc: tuple, ctx: dict, next_rc=None) -> tuple:
     h, w, res, ox, oy = ctx["h"], ctx["w"], ctx["res"], ctx["ox"], ctx["oy"]
     covered, angles = np.zeros((h, w), dtype=bool), _room_orthogonal_angles(z["polygon"], res, ox, oy, h)
@@ -233,6 +256,9 @@ def _plan_zone_sweeps(z: dict, z_mask, cleanable, edge_cleanable, stripe_cleanab
     _stamp_loops_and_runs(covered, chosen.get("runs") or [], [z_edge] + floops, res=res, brush_half_w=ctx.get("brush_half_w", 0.140))
     pocket_runs = _plan_zone_pockets(covered, edge_cleanable, cleanable, chosen, angles, cur_rc, ctx)
     probe_clusters = filter_and_cluster_leg_probes(_plan_leg_maze_probes(ctx["safe_leg"], z_mask, ctx["small_obs"], covered, angles, cur_rc, res=res), ctx["safe_leg"], z_mask, covered, cur_rc, res=res)
+    extra_pockets = _plan_post_probe_pockets(covered, cleanable, chosen, probe_clusters, angles, cur_rc, ctx)
+    if extra_pockets:
+        pocket_runs = list(pocket_runs) + extra_pockets
     ordered_runs = _collect_zone_runs(chosen, pocket_runs, probe_clusters, z_mask, cur_rc, next_rc, ctx)
     ctx["has_leg_probes"] = bool(probe_clusters)
     sweep_info = {"angle_deg": chosen["angle_deg"], "num_runs": len(ordered_runs), "u_turns": max(0, len(ordered_runs) - 1), "diversion_turns": int(chosen.get("diversion_turns", 0)), "leg_probe_count": sum(len(cl) for cl in probe_clusters), "subzone_count": int(chosen.get("subzone_count", 1))}

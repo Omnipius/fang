@@ -17,12 +17,10 @@ from chassis_geom import (
     normalize_wall_sensor, turret_extent_front_m, turret_extent_rear_m,
 )
 from driver.bumper_sensors_helpers import (
-    apply_conf_penalty, apply_mask_penalty, both_front_dict, build_bumper_pc2_data,
-    bump_pose_close, clamped_diff_ratio, confirmed_near_angle,
-    corner_or_single_dict, escape_back_cmd, escape_front_penalty, escape_move_mm,
-    filter_confirmed_far, filter_recent_ts, front_side_from_flags, is_outer_corner_flags,
-    maybe_append_confirmed, recent_bump_fresh, scan_sector_vals, side_bumper_pts,
-    side_mask_dict,
+    apply_conf_penalty, apply_mask_penalty, both_front_dict, build_bumper_pc2_data, bump_pose_close,
+    clamped_diff_ratio, confirmed_near_angle, corner_or_single_dict, escape_back_cmd, escape_front_penalty,
+    escape_move_mm, filter_confirmed_far, filter_recent_ts, front_side_from_flags, is_outer_corner_flags,
+    maybe_append_confirmed, recent_bump_fresh, scan_sector_vals, should_reverse_escape_rear, side_bumper_pts, side_mask_dict,
 )
 from driver.geom_utils import wrap_angle
 
@@ -460,6 +458,8 @@ class BumperSensorsMixin:
         best_sec = max(scores, key=lambda k: scores[k])
         if self._escape_dir_blocked(best_sec, sector_min, recent_rear):
             return False
+        if should_reverse_escape_rear(best_sec, recent_rear, sector_min.get(180, 0.0), self._rear_escape_min_m(0.21)):
+            return self._reverse_escape_move(sector_min)
         rel = math.radians(best_sec if best_sec <= 180 else best_sec - 360)
         move_mm, move_spd = self._escape_drive_params(best_sec, sector_min)
         self.get_logger().info(f"Recovery escape: turning {math.degrees(rel):+.0f}deg (min={sector_min[best_sec]:.2f}m, clr={sector_clear[best_sec]:.2f}m) -> +{move_mm}mm")
@@ -475,6 +475,12 @@ class BumperSensorsMixin:
     def _escape_ready(self) -> bool:
         return bool(self.engaged and self.auto_mode and self.sock and not _escape_blocked(self))
 
+    def _reverse_escape_move(self, sector_min: dict) -> bool:
+        bk_mm, bk_spd = escape_back_cmd(self.motion_profile in ("edge", "clean"))
+        self.get_logger().info(f"Recovery escape: backing {bk_mm}mm (rear_min={sector_min.get(180, 0.0):.2f}m, fwd_min={sector_min.get(0, 0.0):.2f}m, bump_mask={self.last_bump_event_mask})")
+        self._drive_escape_move(f"#MOVE -{bk_mm} {bk_spd}", 4.5, 2.0)
+        return True
+
     def _escape_open_space(self, prefer_back: bool = True) -> bool:
         """Scan 8 LIDAR sectors and drive toward the clearest direction."""
         if not self._escape_ready():
@@ -484,10 +490,7 @@ class BumperSensorsMixin:
         tight_profile = self.motion_profile in ("edge", "clean")
         if not self._can_escape_back(prefer_back, recent_rear, sector_min, tight_profile, bumped_front):
             return self._execute_escape_direction(sector_min, sector_clear, bumped_front, prefer_back, recent_rear)
-        bk_mm, bk_spd = escape_back_cmd(tight_profile)
-        self.get_logger().info(f"Recovery escape: backing {bk_mm}mm (rear_min={sector_min[180]:.2f}m, fwd_min={sector_min.get(0, 0.0):.2f}m, bump_mask={self.last_bump_event_mask})")
-        self._drive_escape_move(f"#MOVE -{bk_mm} {bk_spd}", 4.5, 2.0)
-        return True
+        return self._reverse_escape_move(sector_min)
 
 
 def _escape_blocked(drv) -> bool:

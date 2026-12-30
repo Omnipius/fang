@@ -159,6 +159,10 @@ def escape_back_cmd(tight_profile: bool) -> tuple:
     return (55, 60) if tight_profile else (120, 70)
 
 
+def should_reverse_escape_rear(best_sec: int, recent_rear: bool, rear_min: float, min_rear: float) -> bool:
+    return best_sec == 180 and (not recent_rear) and rear_min > min_rear
+
+
 def filter_confirmed_far(confirmed_list: list, rx: float, ry: float, d_lim: float) -> list:
     return list(filter(lambda it: math.hypot(it[1] - rx, it[2] - ry) >= d_lim, confirmed_list))
 

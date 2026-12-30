@@ -161,3 +161,13 @@ def append_hazard_entries(conf: list, hits: list, now_h: float, pts: list) -> No
     for px, py in pts:
         conf.append((now_h, px, py))
         hits.append((now_h, px, py))
+
+
+def goal_occupied_by_confirmed_obs(ctx: dict, profile: str, radius_m: float = 0.22) -> bool:
+    """Return True when an edge goal sits inside a confirmed obstacle's footprint."""
+    if profile != "edge" or not ctx.get("is_confirmed_obs"):
+        return False
+    cx, cy = ctx.get("conf_cx"), ctx.get("conf_cy")
+    if cx is None or cy is None:
+        return False
+    return math.hypot(float(ctx["x"]) - float(cx), float(ctx["y"]) - float(cy)) <= radius_m
