@@ -355,6 +355,7 @@ class VacRaDriver(
         self.dock_result = None
         self._last_rear_collision_ts = self._last_reverse_ts = 0.0
         self.bumper_ev, self.obstacle_ev = threading.Event(), threading.Event()
+        self.cliff_avoid_ev, self._cliff_avoid_history = threading.Event(), []
         self.snag_ev, self.stalled_ev = threading.Event(), threading.Event()
         self.last_bump_event_mask = self.last_bump_lead_bit = self._recent_bump_mask = 0
         self.last_bump_diff_ms = self._recent_bump_pose = None

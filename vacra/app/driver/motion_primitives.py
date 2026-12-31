@@ -75,6 +75,10 @@ class MotionPrimitivesMixin:
         return None
 
     def _check_motion_interrupt(self, stop_on_obstacle: bool, stop_on_bumper: bool):
+        cliff_ev = getattr(self, "cliff_avoid_ev", None)
+        if cliff_ev is not None and cliff_ev.is_set():
+            cliff_ev.clear()
+            return "cliff_avoid"
         if self.stalled_ev.is_set():
             self.stalled_ev.clear()
             return "stalled"

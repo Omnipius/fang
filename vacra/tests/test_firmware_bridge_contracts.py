@@ -88,7 +88,7 @@ HEADER_CONTRACTS = {
     '20_uart_and_sensors.h': (
         'inline bool is_docked_power()',
         'bool live_rear_tight = lds_fresh && !lds_rear_retract_clear(0.10f);',
-        'bool can_retract = (v_cmd > 0.01f && lds_fresh && lds_rear_retract_clear(0.10f));',
+        'bool can_retract = ((v_cmd > 0.01f || ctrl_mode == MODE_ROTATE || fabsf(w_cmd) > 0.05f || was_confirm) && lds_fresh && lds_rear_retract_clear(0.10f));',
         'lds_ray_body_xy(deg, rm, bx, by);',
         'DropSensorLeft',
         '#E CLIFF',

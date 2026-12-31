@@ -132,7 +132,7 @@ class CornerRotateMixin:
     def _run_trim_rotate(self, tyaw: float, post_err: float, is_clean: bool):
         self.get_logger().info(f"[TURN_TRIM] post_err={math.degrees(post_err):+.1f}deg -> fine rotate to {math.degrees(tyaw):+.1f}deg")
         st_t = self._send_rotate_uart_retry(tyaw, 5.0, "Re-issuing fine trim after UART recovery")
-        if st_t in ("cancelled", "fault", "snag", "bumper", "stalled", "timeout"):
+        if st_t in ("cancelled", "fault", "snag", "bumper", "stalled", "timeout", "cliff_avoid"):
             return {"success": False, "status": st_t}
         if abs(post_err) > math.radians(6.0 if is_clean else 4.0):
             time.sleep(0.12)
@@ -184,13 +184,16 @@ class CornerRotateMixin:
 
     def _run_rotate_with_retries(self, tyaw: float):
         st_r = self._send_rotate_uart_retry(tyaw, 12.0, "Re-issuing rotate after UART recovery")
+        if st_r == "cliff_avoid":
+            from driver.cliff_avoid import retry_rotate_after_cliff_avoid
+            return retry_rotate_after_cliff_avoid(self, tyaw)
         if st_r not in ("bumper", "stalled", "timeout") or not self._yaw_far(tyaw):
             return st_r, None
         st_r, ab = self._retry_rotate_after_bump(tyaw, st_r, 1, False, 0.090, 3.5, "turn_retry")
         return (None, ab) if ab is not None else self._maybe_second_rotate_retry(tyaw, st_r)
 
     def _finish_rotate_result(self, tyaw: float, st_r: str, wait_scan: bool) -> dict:
-        if st_r in ("cancelled", "fault", "snag", "stalled", "bumper", "timeout"):
+        if st_r in ("cancelled", "fault", "snag", "stalled", "bumper", "timeout", "cliff_avoid"):
             return {"success": False, "status": st_r}
         ab = self._post_turn_trim(tyaw) if wait_scan else None
         if ab is not None:

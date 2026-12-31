@@ -432,6 +432,16 @@ inline bool is_pillar_blind_deg(int deg) {
 }
 inline float cliff_thresh_mm = 80.0f;
 inline uint32_t cliff_cooldown_ms = 0;
+inline uint8_t cliff_streak = 0;
+inline uint32_t cliff_last_trip_ms = 0;
+inline uint8_t cliff_avoid_count = 0;
+inline uint32_t cliff_avoid_window_ms = 0;
+inline bool cliff_confirm_pending = false;
+inline uint32_t cliff_confirm_until_ms = 0;
+inline bool cliff_post_retract_verify = false;
+inline uint32_t cliff_post_retract_until_ms = 0;
+inline char cliff_pending_side = 'L';
+inline float cliff_pending_mm = 0.0f;
 static constexpr int LDS_TAP_BAUD = 115200;
 static constexpr int LDS_TAP_PORT_NONE = -1;
 #if NAV2_LDS_TAP_RX_PIN >= 0

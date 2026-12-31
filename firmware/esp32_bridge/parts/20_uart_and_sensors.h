@@ -678,13 +678,52 @@ inline void maybe_stop_clean_motors_on_pwr() {
   }
 }
 
+inline void emit_cliff_event(const char *tag, char side_ch, float dm, uint32_t now_ms) {
+  if (cliff_cooldown_ms == 0 || (now_ms - cliff_cooldown_ms) > 1500) {
+    cliff_cooldown_ms = now_ms;
+    char cb[40];
+    if (strcmp(tag, "CLIFF_AVOID") == 0) {
+      snprintf(cb, sizeof(cb), "#E CLIFF_AVOID %c %.0f\x1A", side_ch, dm);
+    } else {
+      snprintf(cb, sizeof(cb), "#E CLIFF %c %.0f\x1A", side_ch, dm);
+    }
+    emit_frame(cb);
+  }
+}
+
+inline void latch_cliff_stop(esphome::uart::UARTComponent *uart, char side_ch, float dm, uint32_t now_ms) {
+  reset_cliff_debounce_state();
+  brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0, true);
+  disable_clean_motors_queue();
+  emit_cliff_event("CLIFF", side_ch, dm, now_ms);
+}
+
 inline bool handle_cliff_sensor(esphome::uart::UARTComponent *uart, char side_ch, float dm, uint32_t now_ms) {
-  bool active_drive = (ctrl_mode != MODE_IDLE) || wheels_moving || aux_queue_has_wheel_activate() || (rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms));
+  bool active_drive = (ctrl_mode != MODE_IDLE) || wheels_moving || aux_queue_has_wheel_activate() || (rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms)) || cliff_confirm_pending || cliff_post_retract_verify;
   if (!auto_mode || ctrl_mode == MODE_DOCK_BACK || !active_drive || dm <= cliff_thresh_mm) return false;
   if (ctrl_mode == MODE_IDLE && cliff_retract_hold_until_ms != 0 && ms_before(now_ms, cliff_retract_hold_until_ms)) return false;
+  if (cliff_post_retract_verify) {
+    latch_cliff_stop(uart, side_ch, dm, now_ms);
+    return true;
+  }
+  if (cliff_streak == 0 && side_ch != 'B' && dm < (cliff_thresh_mm + 40.0f)) {
+    cliff_streak = 1;
+    cliff_confirm_pending = true;
+    cliff_last_trip_ms = now_ms;
+    cliff_confirm_until_ms = nonzero_deadline(now_ms, 800u);
+    cliff_pending_side = side_ch;
+    cliff_pending_mm = dm;
+    stop_wheels_only(uart);
+    last_analog_ms = 0;
+    return true;
+  }
+  bool was_confirm = cliff_confirm_pending;
+  cliff_confirm_pending = false;
+  cliff_confirm_until_ms = 0;
+  cliff_streak = 0;
   uint32_t lds_age_lim = lds_fresh_window_ms();
   bool lds_fresh = (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_age_lim));
-  bool can_retract = (v_cmd > 0.01f && lds_fresh && lds_rear_retract_clear(0.10f));
+  bool can_retract = ((v_cmd > 0.01f || ctrl_mode == MODE_ROTATE || fabsf(w_cmd) > 0.05f || was_confirm) && lds_fresh && lds_rear_retract_clear(0.10f));
   if (can_retract) {
     brake_and_retract(uart, -35, -35, 60, true);
   } else {
@@ -695,12 +734,23 @@ inline bool handle_cliff_sensor(esphome::uart::UARTComponent *uart, char side_ch
   analog_refresh_pending = false;
   analog_refresh_until_ms = 0;
   last_reverse_ms = 0;
-  disable_clean_motors_queue();
-  if (cliff_cooldown_ms == 0 || (now_ms - cliff_cooldown_ms) > 1500) {
-    cliff_cooldown_ms = now_ms;
-    char cb[32];
-    snprintf(cb, sizeof(cb), "#E CLIFF %c %.0f\x1A", side_ch, dm);
-    emit_frame(cb);
+  if (cliff_avoid_window_ms == 0 || (now_ms - cliff_avoid_window_ms) > 25000u) {
+    cliff_avoid_window_ms = now_ms;
+    cliff_avoid_count = 0;
+  }
+  cliff_avoid_count++;
+  bool can_avoid = can_retract && (cliff_avoid_count <= 2);
+  if (can_avoid) {
+    cliff_post_retract_verify = true;
+    cliff_post_retract_until_ms = nonzero_deadline(now_ms, 2200u);
+    cliff_pending_side = side_ch;
+    cliff_pending_mm = dm;
+    emit_cliff_event("CLIFF_AVOID", side_ch, dm, now_ms);
+  } else {
+    cliff_post_retract_verify = false;
+    cliff_post_retract_until_ms = 0;
+    disable_clean_motors_queue();
+    emit_cliff_event("CLIFF", side_ch, dm, now_ms);
   }
   return true;
 }
@@ -847,9 +897,12 @@ inline void parse_accel(const std::string &payload) {
 
 inline bool parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::string &payload) {
   uint32_t now_ms = esphome::millis();
-  bool cliff_tripped = false;
   bool seen_left_drop = false;
   bool seen_right_drop = false;
+  bool left_trip = false;
+  bool right_trip = false;
+  float left_drop_mm = 0.0f;
+  float right_drop_mm = 0.0f;
   const char *p = payload.c_str();
   while (*p) {
     const char *nl = strchr(p, '\n');
@@ -876,7 +929,8 @@ inline bool parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::
       float v = 0.0f;
       if (parse_finite_float(lp + off, v)) {
         seen_left_drop = true;
-        if (!cliff_tripped) cliff_tripped = handle_cliff_sensor(uart, 'L', v, now_ms);
+        left_drop_mm = v;
+        if (v > cliff_thresh_mm) left_trip = true;
       }
     } else if ((ll > 19 && strncmp(lp, "DropSensorRight,mm,", 19) == 0) ||
                (ll > 20 && strncmp(lp, "DropSensorRightInMM,", 20) == 0) ||
@@ -885,11 +939,29 @@ inline bool parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::
       float v = 0.0f;
       if (parse_finite_float(lp + off, v)) {
         seen_right_drop = true;
-        if (!cliff_tripped) cliff_tripped = handle_cliff_sensor(uart, 'R', v, now_ms);
+        right_drop_mm = v;
+        if (v > cliff_thresh_mm) right_trip = true;
       }
     }
     if (!nl) break;
     p = nl + 1;
+  }
+  if (left_trip || right_trip) {
+    char side_ch = (left_trip && right_trip) ? 'B' : (left_trip ? 'L' : 'R');
+    float dm = (left_trip && right_trip) ? fmaxf(left_drop_mm, right_drop_mm) : (left_trip ? left_drop_mm : right_drop_mm);
+    handle_cliff_sensor(uart, side_ch, dm, now_ms);
+  } else if (seen_left_drop || seen_right_drop) {
+    cliff_streak = 0;
+    cliff_confirm_pending = false;
+    cliff_confirm_until_ms = 0;
+    if (cliff_post_retract_verify && !cliff_hold_active(now_ms)) {
+      cliff_post_retract_verify = false;
+      cliff_post_retract_until_ms = 0;
+    }
+    if (cliff_avoid_window_ms != 0 && (now_ms - cliff_avoid_window_ms) > 25000u) {
+      cliff_avoid_count = 0;
+      cliff_avoid_window_ms = 0;
+    }
   }
   bool both_drops_seen = seen_left_drop && seen_right_drop;
   if (both_drops_seen) { analog_refresh_pending = false; analog_refresh_until_ms = 0; }

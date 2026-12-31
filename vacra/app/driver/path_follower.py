@@ -203,12 +203,11 @@ class PathFollowerMixin:
         return ready and self._proactive_scan_fresh(ps, now) and (now - ps["last_replan_ts"] > 2.5) and dist_goal > 0.28
 
     def _step_path_events(self, ps: dict, now_m: float, abort_check):
-        if self._uart_fault_due(now_m):
-            return self._handle_goal_uart_fault(ps), True
-        if self.obstacle_ev.is_set():
-            return self._handle_goal_obstacle_ev(ps, abort_check), True
-        if self.bumper_ev.is_set() or self.snag_ev.is_set():
-            return self._handle_goal_bumper_ev(ps, abort_check), True
+        from driver.cliff_avoid import bump_or_snag_event_pending, cliff_avoid_event_pending, handle_goal_cliff_avoid
+        if self._uart_fault_due(now_m): return self._handle_goal_uart_fault(ps), True
+        if cliff_avoid_event_pending(self): return handle_goal_cliff_avoid(self, ps, abort_check), True
+        if self.obstacle_ev.is_set(): return self._handle_goal_obstacle_ev(ps, abort_check), True
+        if bump_or_snag_event_pending(self): return self._handle_goal_bumper_ev(ps, abort_check), True
         return None, False
 
     def _abort_unrecoverable_drift(self, ps: dict):

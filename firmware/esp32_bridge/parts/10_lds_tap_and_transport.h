@@ -971,6 +971,8 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   side_graze_until_ms = 0;
   retract_hold_until_ms = 0;
   cliff_retract_hold_until_ms = 0;
+  reset_cliff_debounce_state();
+  reset_cliff_avoid_budget();
   standalone_suppress_replies = 0;
   standalone_suppress_until_ms = 0;
   wait_interrupted_by_stop = false;
@@ -1005,6 +1007,20 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
 inline uint32_t nonzero_deadline(uint32_t now_ms, uint32_t dur_ms) {
   uint32_t d = now_ms + dur_ms;
   return (d == 0) ? 1u : d;
+}
+
+inline void reset_cliff_debounce_state() {
+  cliff_streak = 0;
+  cliff_last_trip_ms = 0;
+  cliff_confirm_pending = false;
+  cliff_confirm_until_ms = 0;
+  cliff_post_retract_verify = false;
+  cliff_post_retract_until_ms = 0;
+}
+
+inline void reset_cliff_avoid_budget() {
+  cliff_avoid_count = 0;
+  cliff_avoid_window_ms = 0;
 }
 
 inline bool cliff_hold_active(uint32_t now_ms) {
@@ -1130,6 +1146,8 @@ inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char
   wait_interrupted_by_stop = false;
   retract_hold_until_ms = 0;
   cliff_retract_hold_until_ms = 0;
+  reset_cliff_debounce_state();
+  reset_cliff_avoid_budget();
   standalone_suppress_replies = 0;
   standalone_suppress_until_ms = 0;
   pending_side_brush_disable = false;
@@ -1189,6 +1207,8 @@ inline void reset_auto_state() {
   wait_interrupted_by_stop = false;
   retract_hold_until_ms = 0;
   cliff_retract_hold_until_ms = 0;
+  reset_cliff_debounce_state();
+  reset_cliff_avoid_budget();
   standalone_suppress_replies = 0;
   standalone_suppress_until_ms = 0;
   pending_side_brush_disable = false;

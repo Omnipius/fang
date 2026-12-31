@@ -258,7 +258,7 @@ class FrameEventsMixin:
         else:
             fn(now_h, pts)
 
-    def _stamp_cliff_hazard(self, ev: str):
+    def _stamp_cliff_hazard(self, ev: str, set_error: bool = True):
         pose = _pose_triple(getattr(self, "amcl_pose", None))
         if pose is None:
             return
@@ -269,7 +269,8 @@ class FrameEventsMixin:
         self._append_hazard_locked(pts)
         self._call_if_present("_stamp_confirmed_obstacle_to_live_env", pts)
         self._call_if_present("_publish_bumper_cloud")
-        self.last_error = f"Cliff hazard ({ev})"
+        if set_error:
+            self.last_error = f"Cliff hazard ({ev})"
         self.get_logger().warning(f"[CLIFF_GUARD] {ev} -> stamped {len(pts)} cliff exclusion points ahead of ({pose[0]:.2f},{pose[1]:.2f})")
 
     def _handle_cap_disabled_ev(self, ev: str):
@@ -378,6 +379,22 @@ class FrameEventsMixin:
             self._blocked_wd_cancel_seq = int(getattr(self, "_stop_cancel_seq", 0))
         return True
 
+    def _latch_cliff_fault(self, ev: str):
+        self.cliff_active = True
+        self.vacuum_on = False
+        self.brush_on = False
+        self.side_brush_on = False
+        self.last_error = f"Cliff hazard ({ev})"
+        self._stamp_cliff_hazard(ev)
+        self._wake_motion_interlock()
+
+    def _dispatch_cliff_ev(self, ev: str):
+        if ev.startswith("CLIFF_AVOID "):
+            from driver.cliff_avoid import handle_cliff_avoid_frame
+            handle_cliff_avoid_frame(self, ev)
+        elif ev.startswith("CLIFF "):
+            FrameEventsMixin._latch_cliff_fault(self, ev)
+
     def _handle_cliff_meta_ev(self, ev: str):
         if FrameEventsMixin._handle_blocked_ev(self, ev):
             return
@@ -388,15 +405,7 @@ class FrameEventsMixin:
             self.vacuum_on = self.brush_on = self.side_brush_on = False
             self.last_error = "Hardware shim disconnected"
             self._wake_motion_interlock(); return
-        if not ev.startswith("CLIFF "):
-            return
-        self.cliff_active = True
-        self.vacuum_on = False
-        self.brush_on = False
-        self.side_brush_on = False
-        self.last_error = f"Cliff hazard ({ev})"
-        self._stamp_cliff_hazard(ev)
-        self._wake_motion_interlock()
+        FrameEventsMixin._dispatch_cliff_ev(self, ev)
 
     def _dispatch_event_frame(self, ev: str):
         self.last_event = ev

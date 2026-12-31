@@ -86,6 +86,22 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   if (analog_refresh_pending && analog_refresh_until_ms != 0 && ms_reached(now_ms, analog_refresh_until_ms)) {
     fail_closed_analog_refresh();
   }
+  if (cliff_confirm_pending && cliff_confirm_until_ms != 0 && ms_reached(now_ms, cliff_confirm_until_ms)) {
+    char s_ch = cliff_pending_side;
+    float s_mm = cliff_pending_mm;
+    reset_cliff_debounce_state();
+    brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0, true);
+    disable_clean_motors_queue();
+    emit_cliff_event("CLIFF", s_ch, s_mm, now_ms);
+  }
+  if (cliff_post_retract_verify && cliff_post_retract_until_ms != 0 && ms_reached(now_ms, cliff_post_retract_until_ms)) {
+    char s_ch = cliff_pending_side;
+    float s_mm = cliff_pending_mm;
+    cliff_post_retract_verify = false;
+    cliff_post_retract_until_ms = 0;
+    disable_clean_motors_queue();
+    emit_cliff_event("CLIFF", s_ch, s_mm, now_ms);
+  }
 
   if (uart_dead) {
     if ((int32_t) (now_ms - uart_recover_next_ms) >= 0) {

@@ -24,6 +24,10 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
     if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) stop_wheels_only(uart);
     return;
   }
+  if (cliff_confirm_pending) {
+    if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) stop_wheels_only(uart);
+    return;
+  }
   if (wheel_drops) {
     ctrl_mode = MODE_IDLE;
   } else if ((raw_wheel_drop || wheel_drop_start_ms != 0) && rear_clear_until_ms == 0) {
@@ -655,6 +659,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
   if (ctrl_mode == MODE_IDLE && fabsf(v_cmd) < 0.015f && fabsf(w_cmd) < 0.03f) {
     if (cliff_retract_hold_until_ms != 0 && !ms_before(now_ms, cliff_retract_hold_until_ms)) {
       cliff_retract_hold_until_ms = 0;
+      if (cliff_post_retract_verify) last_analog_ms = 0;
     }
     if (retract_hold_until_ms != 0) {
       if (ms_before(now_ms, retract_hold_until_ms)) return;
