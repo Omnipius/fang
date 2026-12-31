@@ -951,6 +951,20 @@ inline void write_wheel_stop(esphome::uart::UARTComponent *uart) {
   uart->write_str(cmd);
 }
 
+inline void reset_cliff_debounce_state() {
+  cliff_streak = 0;
+  cliff_last_trip_ms = 0;
+  cliff_confirm_pending = false;
+  cliff_confirm_until_ms = 0;
+  cliff_post_retract_verify = false;
+  cliff_post_retract_until_ms = 0;
+}
+
+inline void reset_cliff_avoid_budget() {
+  cliff_avoid_count = 0;
+  cliff_avoid_window_ms = 0;
+}
+
 inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   if (uart) {
     write_wheel_stop(uart);
@@ -1007,20 +1021,6 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
 inline uint32_t nonzero_deadline(uint32_t now_ms, uint32_t dur_ms) {
   uint32_t d = now_ms + dur_ms;
   return (d == 0) ? 1u : d;
-}
-
-inline void reset_cliff_debounce_state() {
-  cliff_streak = 0;
-  cliff_last_trip_ms = 0;
-  cliff_confirm_pending = false;
-  cliff_confirm_until_ms = 0;
-  cliff_post_retract_verify = false;
-  cliff_post_retract_until_ms = 0;
-}
-
-inline void reset_cliff_avoid_budget() {
-  cliff_avoid_count = 0;
-  cliff_avoid_window_ms = 0;
 }
 
 inline bool cliff_hold_active(uint32_t now_ms) {

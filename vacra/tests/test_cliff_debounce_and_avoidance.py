@@ -101,6 +101,15 @@ class CliffDebounceAndAvoidanceTests(unittest.TestCase):
         bundled = (REPO_ROOT / "firmware" / "esp32_bridge" / "vacra_bridge.h").read_bytes()
         expected, _ = mod.build_bundle(str(parts))
         self.assertEqual(bundled, expected)
+        bundle_txt = expected.decode("utf-8")
+        self.assertLess(
+            bundle_txt.index("inline void reset_cliff_debounce_state()"),
+            bundle_txt.index("reset_cliff_debounce_state();"),
+        )
+        self.assertLess(
+            bundle_txt.index("inline void reset_cliff_avoid_budget()"),
+            bundle_txt.index("reset_cliff_avoid_budget();"),
+        )
 
     def test_cliff_avoid_stamps_barrier_without_latching_until_repeated(self):
         drv = _make_cliff_driver()
