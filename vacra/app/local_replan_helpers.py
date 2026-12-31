@@ -104,13 +104,28 @@ def _safe_mtime(path: str):
 
 def _compute_full_split(base_arr, live_arr, disp_arr, res: float) -> tuple:
     import numpy as np
-    from planner.live_map_prep import _split_solid_and_small_obs
+    from planner.live_map_prep import _drop_stale_shifted_legs, _solid_added_live, _split_solid_and_small_obs
     static_free = base_arr >= 230
     live_added = ((base_arr >= 230) | ((base_arr >= 100) & (base_arr < 230))) & (live_arr < 100)
     live_cleared = ((base_arr < 230) & (live_arr >= 230)) | (live_arr == 255)
     free = (static_free | live_cleared) & (~live_added)
     disp_occ = (disp_arr < 100) if (disp_arr is not None and disp_arr.shape == base_arr.shape) else np.zeros_like(free, dtype=bool)
-    return _split_solid_and_small_obs(~free, (static_free & disp_occ) & (~live_cleared), res)
+    _, added_small = _solid_added_live(static_free & (live_arr < 100), res=res)
+    static_legs = _drop_stale_shifted_legs((static_free & disp_occ) & (~live_cleared), live_arr, added_small, res)
+    return _split_solid_and_small_obs(~free, static_legs, res)
+
+
+def dilate_leg_masks(small_obs, free, leg_clearance_m, d_half_w: float, res: float) -> tuple:
+    """Return (leg_blocked, tight_blocked, probe_blocked) dilation masks for small obstacles."""
+    import numpy as np
+    from planner.grid_routing import _disk_dilation
+    if not np.any(small_obs):
+        empty = np.zeros_like(free, dtype=bool)
+        return empty, empty, empty
+    leg_b = _disk_dilation(small_obs, max(1.0, max(float(leg_clearance_m), d_half_w + 0.005) / res))
+    tight_b = _disk_dilation(small_obs, max(1.0, (d_half_w + 0.015) / res))
+    probe_b = _disk_dilation(small_obs, max(1.0, (d_half_w + 0.008) / res))
+    return leg_b, tight_b, probe_b
 
 
 def split_solid_small_full_cached(map_pgm: str, live_env_pgm: str, display_pgm: str, base_arr, live_arr, disp_arr, res: float) -> tuple:

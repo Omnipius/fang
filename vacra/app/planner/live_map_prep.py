@@ -14,7 +14,7 @@ except ImportError:
     _ndi = None
 
 from grid_ops import area_cells_for_m2, cells_for_m
-from planner.grid_routing import _box_erosion, _dilate8, _rasterize_polygon, _solidify_live_obstacles
+from planner.grid_routing import _box_erosion, _dilate8, _disk_dilation, _rasterize_polygon, _solidify_live_obstacles
 from planner.live_map_prep_helpers import (
     apply_filled_holes, enqueue_4_if_vis_new, mark_rad_row, save_alcove_owner,
     seed_one_alcove_pt, stamp_dense_comp, stamp_hole_if_ok, stamp_leg_id_comp,
@@ -104,6 +104,14 @@ def _load_live_env_arr(env_path: str, ref_shape: tuple):
     return larr if larr.shape == ref_shape else None
 
 
+def _drop_stale_shifted_legs(legs_occ: np.ndarray, larr: np.ndarray, added_small: np.ndarray, res: float) -> np.ndarray:
+    """Drop static leg cells now reported free on live map when a shifted leg sits within 10 cm."""
+    if not np.any(added_small) or not np.any(legs_occ):
+        return legs_occ
+    stale = legs_occ & (larr >= 230) & _disk_dilation(added_small, max(1.0, 0.10 / max(0.01, float(res))))
+    return legs_occ & (~stale)
+
+
 def _merge_live_env(arr: np.ndarray, free: np.ndarray, wall_occ: np.ndarray, legs_occ: np.ndarray, env_path: str, res: float = 0.05):
     larr = _load_live_env_arr(env_path, arr.shape)
     if larr is None:
@@ -113,7 +121,8 @@ def _merge_live_env(arr: np.ndarray, free: np.ndarray, wall_occ: np.ndarray, leg
     revealed_wall, static_wall = (arr >= 100) & (arr < 230) & (larr < 100), arr < 100
     open_floor = free & (larr >= 230) & (~added_solid) & (~added_small)
     free = (free & (~added_solid) & (~added_small)) | cleared_live
-    wall_occ, legs_occ = (wall_occ | added_solid | revealed_wall) & (~cleared_live), (legs_occ | added_small) & (~cleared_live)
+    dedup_legs = _drop_stale_shifted_legs(legs_occ, larr, added_small, res)
+    wall_occ, legs_occ = (wall_occ | added_solid | revealed_wall) & (~cleared_live), (dedup_legs | added_small) & (~cleared_live)
     if np.any(added_solid):
         apply_filled_holes(free, wall_occ, cleared_live, _fill_holes_touching_live(wall_occ, added_solid, cleared_live, static_wall=static_wall, open_floor=open_floor, res=res))
     return free, wall_occ, legs_occ, cleared_live

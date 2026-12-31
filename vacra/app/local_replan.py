@@ -126,7 +126,7 @@ def _load_map_meta(map_pgm: str, live_env_pgm: str, meta: dict):
 
 
 def _build_roi_mask_dict(bsub, lsub, keepout_sub, disp_occ, res, wall_clearance_m, edge_clearance_m, leg_clearance_m, d_half_w, chassis_shape="d_shape", pre_split=None):
-    from local_replan_helpers import resolve_roi_split
+    from local_replan_helpers import dilate_leg_masks, resolve_roi_split
     static_free = bsub >= 230
     live_added = ((bsub >= 230) | ((bsub >= 100) & (bsub < 230))) & (lsub < 100)
     live_cleared = ((bsub < 230) & (lsub >= 230)) | (lsub == 255)
@@ -138,13 +138,11 @@ def _build_roi_mask_dict(bsub, lsub, keepout_sub, disp_occ, res, wall_clearance_
     wall_offset_m = max(d_half_w + 0.005, float(edge_clearance_m or 0.0))
     edge_erode = _disk_erosion if chassis_shape == "round" else _box_erosion
     edge_safe_walls = edge_erode(free_solid, max(1, int(math.floor((wall_offset_m / res) - 0.5))))
-    has_small = bool(np.any(small_obs))
-    leg_blocked = _disk_dilation(small_obs, max(1.0, max(float(leg_clearance_m), d_half_w + 0.005) / res)) if has_small else np.zeros_like(free, dtype=bool)
-    tight_blocked = _disk_dilation(small_obs, max(1.0, (d_half_w + 0.015) / res)) if has_small else np.zeros_like(free, dtype=bool)
+    leg_blocked, tight_blocked, probe_blocked = dilate_leg_masks(small_obs, free, leg_clearance_m, d_half_w, res)
     return {
         "free": free, "live_added": live_added, "live_cleared": live_cleared,
         "solid_obs": solid_obs, "small_obs": small_obs, "leg_blocked": leg_blocked,
-        "safe_walls": safe_walls, "safe": safe_walls & (~leg_blocked),
+        "safe_walls": safe_walls, "safe": safe_walls & (~leg_blocked), "safe_leg": safe_walls & (~probe_blocked),
         "edge_safe_walls": edge_safe_walls, "edge_safe_tight": edge_safe_walls & (~tight_blocked),
     }
 

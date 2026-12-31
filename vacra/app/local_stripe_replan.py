@@ -16,6 +16,7 @@ from local_replan import (
     roi2w,
     w2roi,
 )
+from local_stripe_replan_helpers import sample_run_pts_with_perp, select_run_patch_nav, step_recentered_subrun
 from planner.edge_planner import _expand_kinematic_stripe_waypoints, _subdivide_waypoints_max_step
 from planner.grid_routing import _disk_dilation, _line_clear_on_mask, _route_on_mask
 from planner.stripe_planner import _plan_stripes_for_angle
@@ -55,21 +56,11 @@ def _flush_subrun(subs: list, cur: list):
         subs.append(cur)
 
 
-def _step_safe_subrun(subs: list, cur: list, roi: dict, nav: np.ndarray, wx: float, wy: float) -> list:
-    lr, lc = w2roi(roi, wx, wy)
-    if 0 <= lr < roi["h"] and 0 <= lc < roi["w"] and bool(nav[lr, lc]):
-        cur.append((wx, wy))
-        return cur
-    if cur:
-        _flush_subrun(subs, cur)
-    return []
-
-
-def _split_safe_subruns(drives: list, roi: dict) -> list:
-    nav = roi["safe"]
+def _split_safe_subruns(drives: list, roi: dict, nav: np.ndarray = None) -> list:
+    eff_nav = roi["safe"] if nav is None else nav
     subs, cur = [], []
-    for wx, wy in _sample_run_pts(drives, step_m=0.04):
-        cur = _step_safe_subrun(subs, cur, roi, nav, wx, wy)
+    for sample in sample_run_pts_with_perp(drives, step_m=0.04):
+        cur = step_recentered_subrun(subs, cur, roi, eff_nav, sample, _flush_subrun, w2roi)
     _flush_subrun(subs, cur)
     return subs
 
@@ -86,9 +77,10 @@ def _rc_in_mask(mask: np.ndarray, rc: tuple) -> bool:
     return 0 <= rc[0] < mask.shape[0] and 0 <= rc[1] < mask.shape[1] and bool(mask[rc[0], rc[1]])
 
 
-def _bridge_nav_mask(roi: dict, ra: tuple, rb: tuple) -> np.ndarray:
+def _bridge_nav_mask(roi: dict, ra: tuple, rb: tuple, base_nav: np.ndarray = None) -> np.ndarray:
+    nav = roi["safe"] if base_nav is None else base_nav
     both_in = _rc_in_mask(roi["zone_sub"], ra) and _rc_in_mask(roi["zone_sub"], rb)
-    return (roi["safe"] & roi["zone_sub"]) if both_in else roi["safe"]
+    return (nav & roi["zone_sub"]) if both_in else nav
 
 
 def _bridge_chain_ok(nav: np.ndarray, chain: list) -> bool:
@@ -99,28 +91,28 @@ def _bridge_detour_valid(wchain: list, pa: tuple, pb: tuple, gap_m: float) -> bo
     return _pts_len_m(wchain) <= gap_m + 0.55 and max(_perp_dev_m(wp, pa, pb) for wp in wchain) <= 0.48
 
 
-def _bridge_chain_from_roi(pa: tuple, pb: tuple, roi: dict):
+def _bridge_chain_from_roi(pa: tuple, pb: tuple, roi: dict, base_nav: np.ndarray = None):
     ra, rb = w2roi(roi, pa[0], pa[1]), w2roi(roi, pb[0], pb[1])
-    nav = _bridge_nav_mask(roi, ra, rb)
+    nav = _bridge_nav_mask(roi, ra, rb, base_nav=base_nav)
     if not (_rc_in_mask(nav, ra) and _rc_in_mask(nav, rb)):
         return None
     chain = _route_on_mask(nav, ra, rb)
     return [roi2w(roi, p[0], p[1]) for p in chain] if _bridge_chain_ok(nav, chain) else None
 
 
-def _try_bridge_gap_roi(pts_a: list, pts_b: list, roi: dict):
+def _try_bridge_gap_roi(pts_a: list, pts_b: list, roi: dict, base_nav: np.ndarray = None):
     pa, pb = pts_a[-1], pts_b[0]
     gap_m = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
     if not (0.02 <= gap_m <= 0.70):
         return None
-    wchain = _bridge_chain_from_roi(pa, pb, roi)
+    wchain = _bridge_chain_from_roi(pa, pb, roi, base_nav=base_nav)
     if wchain is None or not _bridge_detour_valid(wchain, pa, pb, gap_m):
         return None
     return wchain[1:-1] if len(wchain) > 2 else []
 
 
-def _merge_or_append_sub(merged: list, nxt: list, roi: dict):
-    detour = _try_bridge_gap_roi(merged[-1], nxt, roi)
+def _merge_or_append_sub(merged: list, nxt: list, roi: dict, base_nav: np.ndarray = None):
+    detour = _try_bridge_gap_roi(merged[-1], nxt, roi, base_nav=base_nav)
     if detour is None:
         merged.append(list(nxt))
         return
@@ -128,12 +120,12 @@ def _merge_or_append_sub(merged: list, nxt: list, roi: dict):
     merged[-1].extend(nxt)
 
 
-def _bridge_safe_subruns(subs: list, roi: dict) -> list:
+def _bridge_safe_subruns(subs: list, roi: dict, base_nav: np.ndarray = None) -> list:
     if len(subs) < 2:
         return subs
     merged = [list(subs[0])]
     for nxt in subs[1:]:
-        _merge_or_append_sub(merged, nxt, roi)
+        _merge_or_append_sub(merged, nxt, roi, base_nav=base_nav)
     return merged
 
 
@@ -223,7 +215,7 @@ def _zone_added_roi_from_loaded(loaded: tuple, zone_poly: list, wall_clearance_m
     added = _added_roi_mask(base_arr, live_arr, zone_poly, bounds, res)
     if not np.any(added):
         return None, None
-    added_dil = _disk_dilation(added, max(1.0, (float(wall_clearance_m) + 0.12) / res))
+    added_dil = _disk_dilation(added, max(1.0, (float(wall_clearance_m) + 0.02) / res))
     return {"h": r1 - r0, "w": c1 - c0, "res": res, "ox": roi_ox, "oy": roi_oy}, added_dil
 
 
@@ -246,7 +238,8 @@ def _append_subrun_wps(out: list, sub: list, zid: str, zname: str, rid: int, tra
 
 def _patch_affected_run(run: list, roi: dict, zid: str, zname: str, next_rid: int, tracker, pose_xy: tuple) -> tuple:
     drives = [w for w in run if w.get("action", "drive") == "drive"]
-    subs = _bridge_safe_subruns(_split_safe_subruns(drives, roi), roi)
+    nav = select_run_patch_nav(drives, roi, _sample_run_pts, w2roi)
+    subs = _bridge_safe_subruns(_split_safe_subruns(drives, roi, nav=nav), roi, base_nav=nav)
     out, cur_xy = [], pose_xy
     for sub in subs:
         cur_xy = _append_subrun_wps(out, sub, zid, zname, next_rid, tracker, cur_xy)

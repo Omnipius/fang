@@ -1,5 +1,5 @@
 name: "Vac'Ra"
-version: "0.0.1-alpha.336"
+version: "0.0.1-alpha.337"
 slug: "vacra"
 description: "Vac'Ra — Local-first ROS 2 Jazzy + Nav2 navigation, room cleaning, keep-out/brush-off zones, and LIDAR docking for robot vacuums"
 url: "https://github.com/Omnipius/vacra"
