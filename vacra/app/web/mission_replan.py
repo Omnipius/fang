@@ -240,7 +240,7 @@ class MissionReplanMixin:
         plan = run_plan_coverage(plan_coverage, target, self.mgr.meta, map_pgm=ap["map_pgm"], keepout_pgm=ap["keepout_pgm"], start_xy=(float(cur_xy[0]), float(cur_xy[1])), display_pgm=ap["map_display_pgm"], live_env_pgm=ap["live_env_pgm"], all_zones=all_z, **self._replan_kwargs())
         zps = plan.get("zone_plans") or []
         if not zps:
-            return None
+            return {"zone_id": zid, "zone_name": target[0].get("name", zid), "polygon": target[0].get("polygon") or [], "edge_waypoints": [], "furniture_edge_waypoints": [], "stripe_waypoints": [], "_segments": [], "_unreachable": True}
         if getattr(self, "_active_skip_furniture_loops", False):
             zps[0]["furniture_edge_waypoints"] = []
         zps[0]["_segments"] = self._filter_replan_zone_segs(plan, zid)

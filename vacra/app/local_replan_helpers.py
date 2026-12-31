@@ -140,3 +140,40 @@ def resolve_roi_split(pre_split, free, static_free, disp_occ, live_cleared, res:
     if pre_split is not None:
         return pre_split
     return fallback_fn(~free, (static_free & disp_occ) & (~live_cleared), res)
+
+
+def zone_with_door_margin(roi: dict, margin_m: float = 0.25):
+    """Return zone_sub dilated by doorway margin so edge patches never route through adjacent rooms."""
+    from planner.grid_routing import _disk_dilation
+    return _disk_dilation(roi["zone_sub"], max(1.0, float(margin_m) / max(0.01, float(roi["res"]))))
+
+
+def _min_zone_reach_cells(zmask, res: float) -> int:
+    import numpy as np
+    from grid_ops import area_cells_for_m2
+    return min(max(1, int(np.count_nonzero(zmask)) // 4), area_cells_for_m2(0.15, res, min_cells=12))
+
+
+def _snap_start_in_roi(roi: dict, pose_xy: tuple, max_snap_m: float = 0.35):
+    from planner.grid_routing import _nearest_true_rc
+    res = float(roi["res"])
+    rc = (int(round((roi["h"] - 1) - (float(pose_xy[1]) - roi["oy"]) / res)), int(round((float(pose_xy[0]) - roi["ox"]) / res)))
+    snap = _nearest_true_rc(roi["edge_safe_tight"], rc)
+    if snap is None or math.hypot(snap[0] - rc[0], snap[1] - rc[1]) * res > max_snap_m:
+        return None
+    return snap
+
+
+def zone_reachable_from_pose(pose_xy: tuple, zone_poly: list, meta: dict, map_pgm: str, live_env_pgm: str, keepout_pgm, display_pgm, kin, clrs: tuple, build_roi_fn) -> bool:
+    """Return True when pose_xy can reach meaningful floor inside zone_poly on the live edge mask."""
+    import numpy as np
+    from planner.grid_routing import _keep_reachable_component
+    pts = list(zone_poly) + [(float(pose_xy[0]), float(pose_xy[1]))]
+    roi = build_roi_fn(map_pgm, live_env_pgm, meta, pts, keepout_pgm=keepout_pgm, display_pgm=display_pgm, zone_poly=zone_poly, pad_m=0.50, wall_clearance_m=clrs[0], edge_clearance_m=clrs[1], leg_clearance_m=clrs[2], kin=kin)
+    if roi is None or not np.any(roi["zone_sub"]):
+        return False
+    s_snap = _snap_start_in_roi(roi, pose_xy)
+    if s_snap is None:
+        return False
+    reach = _keep_reachable_component(roi["edge_safe_tight"], s_snap)
+    return int(np.count_nonzero(reach & roi["zone_sub"])) >= _min_zone_reach_cells(roi["zone_sub"], float(roi["res"]))

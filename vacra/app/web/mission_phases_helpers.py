@@ -345,12 +345,8 @@ def _cand_step_inc(st: str, ok: bool) -> int:
 
 
 def enter_first_candidate(runner, rs: dict, wps: list, cands: list, zname: str, label: str, max_tries: int, on_poll=None):
-    i, res = 0, None
-    while i < len(cands) and res is None:
-        st, ok = step_enter_cand(runner, rs, wps, cands[i], zname, label, max_tries, on_poll)
-        res = _cand_terminal_res(st, ok, cands[i])
-        i += _cand_step_inc(st, ok)
-    return (None, True) if res is None else res
+    from web.waypoint_achievability import enter_first_achievable_candidate
+    return enter_first_achievable_candidate(runner, rs, wps, cands, zname, label, max_tries, on_poll=on_poll)
 
 
 def _corner_hard_fault(res, cur: dict, is_stale: bool = False) -> bool:

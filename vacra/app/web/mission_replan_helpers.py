@@ -190,6 +190,8 @@ def preserve_stripes_on_collapse(
 
 def restore_collapsed_zp_stripes(runner, new_zp: dict, old_zp: dict, zname: str) -> None:
     """Preserve prior room stripes and preview segments if a mid-edge replan collapses sweeps."""
+    if isinstance(new_zp, dict) and new_zp.get("_unreachable"):
+        return
     old_st, new_st = _old_stripes_of(old_zp), list(new_zp.get("stripe_waypoints") or [])
     kept, collapsed = preserve_stripes_on_collapse(old_st, new_st, blocked_fn=runner._edge_waypoints_blocked_by_live_env_single)
     if not collapsed:
@@ -197,6 +199,24 @@ def restore_collapsed_zp_stripes(runner, new_zp: dict, old_zp: dict, zname: str)
     new_zp["stripe_waypoints"] = list(kept)
     _restore_zp_stripe_segs(new_zp, old_zp)
     runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Preserved existing sweeps after mid-edge replan collapse for {zname} ({len(new_st)} < {len(old_st)})")
+
+
+def commit_unreachable_mid_edge(runner, rs: dict, new_zp: dict, z_idx: int, cur_env) -> tuple:
+    """Clear remaining ring/stripe preview for a room sealed off on the live map."""
+    new_zp["_planned_env_ver"] = int(cur_env if cur_env is not None else rs["zone_plans"][z_idx].get("_planned_env_ver", rs.get("planned_env_ver", 0)))
+    runner._update_zone_preview_and_total(rs["zone_plans"], z_idx, new_zp, ring_override=[])
+    with runner.lock:
+        rs["total_steps"] = runner.wp_total = runner._recompute_total_steps(rs["step_done"], rs["zone_plans"], z_idx, rem_edge=0, floops=[], stripes=[])
+    runner.mgr.get_logger().warning(f"Skipping unreachable room {new_zp.get('zone_name', '')} (closed door / blocked on live map)")
+    return [], new_zp
+
+
+def edge_zone_unusable(zp: dict, edge_wps: list, entry_idx) -> bool:
+    return bool(zp.get("_unreachable") or not edge_wps or entry_idx is None)
+
+
+def is_unreachable_zp(zp) -> bool:
+    return isinstance(zp, dict) and bool(zp.get("_unreachable"))
 
 
 def _majority_blocked(rem_orig: list, blocked_fn) -> bool:

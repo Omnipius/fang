@@ -334,7 +334,8 @@ class TransitPreReplanner:
 
     def _worker(self, env_ver: int, sig):
         try:
-            new_zp = replan_or_patch_zone(self._runner, self._zp, self._entry_xy)
+            cur_xy = self._current_xy_for_adopt(self._runner)
+            new_zp = replan_or_patch_zone(self._runner, self._zp, cur_xy)
         except Exception:
             new_zp = None
         if new_zp:
@@ -372,10 +373,8 @@ class TransitPreReplanner:
             )
         runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Adopted transit pre-replan for {self._zname} (env_v={env_ver})")
 
-    def adopt_if_ready(self, runner, rs: dict, zp: dict, z_idx: int, entry_idx: int, edge_wps: list) -> tuple:
-        """On the mission thread, swap in a completed transit pre-replan without blocking the doorway."""
-        env_ver, sig, new_zp = self.collect(join_s=0.5)
-        new_edge = list(new_zp.get("edge_waypoints") or []) if new_zp else []
+    def _adopt_reachable_zp(self, runner, rs: dict, zp: dict, z_idx: int, entry_idx: int, edge_wps: list, new_zp: dict, env_ver: int, sig) -> tuple:
+        new_edge = list(new_zp.get("edge_waypoints") or [])
         if not new_edge:
             return zp, edge_wps, entry_idx
         self._stamp_adopted_zp(new_zp, env_ver, sig)
@@ -386,3 +385,14 @@ class TransitPreReplanner:
             return zp, edge_wps, entry_idx
         self._commit_adopted_zp(runner, rs, z_idx, new_zp, new_edge, env_ver)
         return new_zp, new_edge, new_entry_idx
+
+    def adopt_if_ready(self, runner, rs: dict, zp: dict, z_idx: int, entry_idx: int, edge_wps: list) -> tuple:
+        """On the mission thread, swap in a completed transit pre-replan without blocking the doorway."""
+        env_ver, sig, new_zp = self.collect(join_s=0.5)
+        if not isinstance(new_zp, dict):
+            return zp, edge_wps, entry_idx
+        if new_zp.get("_unreachable"):
+            self._stamp_adopted_zp(new_zp, env_ver, sig)
+            self._commit_adopted_zp(runner, rs, z_idx, new_zp, [], env_ver)
+            return new_zp, [], None
+        return self._adopt_reachable_zp(runner, rs, zp, z_idx, entry_idx, edge_wps, new_zp, env_ver, sig)

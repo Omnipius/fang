@@ -26,6 +26,7 @@ from web.mission_phases_helpers import (
 )
 from web.replan_guard import ReplanGuard
 from web.transit_replan import replan_or_patch_zone, try_local_edge_replan, zone_needs_live_replan
+from web.waypoint_achievability import achievable_chain_blocked_fn, next_achievable_quick_idx, run_achievable_edge_step
 
 
 class MissionPhasesMixin:
@@ -56,6 +57,8 @@ class MissionPhasesMixin:
         return quick_edge_precheck_impl(self, rs, fl, zname)
 
     def _step_quick_edge_item(self, fl: list, wi: int, zname: str, tracker, vacuum: bool, brush: bool) -> tuple:
+        wi = next_achievable_quick_idx(self, fl, wi, zname)
+        if wi >= len(fl): return "ok", wi
         if fl[wi].get("action") in ("rotate", "reverse"):
             return self._exec_quick_edge_wp(fl[wi], tracker, vacuum, brush), wi + 1
         return self._exec_quick_edge_drive(fl, wi, zname, tracker, vacuum, brush)
@@ -307,15 +310,15 @@ class MissionPhasesMixin:
         return self._assemble_spliced_ring(ring, ei, tail, max_ring_len) if spliced_tail_ok(tail, recent_corners, _tail_repeats_recent_corner) else None
 
     def _try_mid_edge_splice(self, rs: dict, ring: list, ei: int, zid: str, z_idx: int, ring_end_xy: tuple, c_xy: tuple, max_extra_wps: int = 65, cur_env: int = None, max_ring_len: int = None):
+        from web.mission_replan_helpers import commit_unreachable_mid_edge, restore_collapsed_zp_stripes
         new_zp = self._replan_single_zone(zid, c_xy)
+        if isinstance(new_zp, dict) and new_zp.get("_unreachable"): return commit_unreachable_mid_edge(self, rs, new_zp, z_idx, cur_env)
         new_ring = self._build_spliced_ring(ring, ei, new_zp, _recent_corner_xys(ring, ei, lookback=5), c_xy, ring_end_xy, max_extra_wps, max_ring_len)
         if new_ring is None: return None, None
         new_zp["_planned_env_ver"] = int(cur_env if cur_env is not None else rs["zone_plans"][z_idx].get("_planned_env_ver", rs.get("planned_env_ver", 0)))
-        from web.mission_replan_helpers import restore_collapsed_zp_stripes
         restore_collapsed_zp_stripes(self, new_zp, rs["zone_plans"][z_idx], zid)
         self._update_zone_preview_and_total(rs["zone_plans"], z_idx, new_zp, ring_override=new_ring)
-        with self.lock:
-            rs["total_steps"] = self.wp_total = self._recompute_total_steps(rs["step_done"], rs["zone_plans"], z_idx, rem_edge=(len(new_ring) - ei), floops=new_zp.get("furniture_edge_waypoints"), stripes=new_zp.get("stripe_waypoints"))
+        with self.lock: rs["total_steps"] = self.wp_total = self._recompute_total_steps(rs["step_done"], rs["zone_plans"], z_idx, rem_edge=(len(new_ring) - ei), floops=new_zp.get("furniture_edge_waypoints"), stripes=new_zp.get("stripe_waypoints"))
         return new_ring, new_zp
 
     def _end_segment_record(self, room_metrics: list):
@@ -382,7 +385,8 @@ class MissionPhasesMixin:
     def _pick_edge_drive_target(self, ring: list, ei: int, c_pose, consec_skips: int):
         if consec_skips > 0 or math.hypot(float(ring[ei]["x"]) - float(c_pose[0]), float(ring[ei]["y"]) - float(c_pose[1])) > 0.45:
             return ei, None, ring[ei].get("corner") in ("inside", "outside")
-        return self._chain_straight_drive_run(ring, ei, blocked_fn=self._edge_waypoints_blocked_by_live_env_single)
+        bfn = achievable_chain_blocked_fn(self, c_pose, scaled_wp_clr(self, -0.068, 0.05, 0.10), scaled_wp_clr(self, -0.048, 0.07, 0.12))
+        return self._chain_straight_drive_run(ring, ei, blocked_fn=bfn)
 
     def _advance_chain_step_count(self, rs: dict, target_idx: int, ei: int, zname: str, ring_id: int = 0) -> None:
         if target_idx > ei and count_step_once(rs, (zname, "edge_chain", ring_id, ei, target_idx), target_idx - ei):
@@ -437,6 +441,7 @@ class MissionPhasesMixin:
     def _apply_edge_replan_if_any(self, rs: dict, ectx: dict, ring: list, ei: int, cur: dict, zid: str, z_idx: int, zname: str, zone_poly: list, c_pose, floops: list, stripes: list):
         ring, new_zp = self._maybe_replan_edge_step(rs, ectx, ring, ei, cur, zid, z_idx, zone_poly, c_pose)
         if new_zp is None: return ring, cur, c_pose, floops, stripes, True
+        if new_zp.get("_unreachable"): return [], cur, c_pose, [], [], True
         floops, stripes = new_zp.get("furniture_edge_waypoints") or [], new_zp.get("stripe_waypoints") or []
         cur, c_pose, ok = self._refresh_after_edge_replan(rs, zname, c_pose)
         return ring, cur, c_pose, floops, stripes, ok
@@ -452,10 +457,7 @@ class MissionPhasesMixin:
         if not ok: return ring, ei, floops, stripes, False
         c_pose = cur.get("amcl") or cur.get("odom") or [ring[ei]["x"], ring[ei]["y"], 0.0]
         ring, cur, c_pose, floops, stripes, ok = self._apply_edge_replan_if_any(rs, ectx, ring, ei, cur, zid, z_idx, zname, zone_poly, c_pose, floops, stripes)
-        if not ok: return ring, ei, floops, stripes, False
-        self._active_edge_skips = int(ectx.get("consec_skips", 0))
-        st, target_idx, target_wp, ok = self._step_edge_waypoint(rs, ring, ei, cur, did_rc, c_pose, zname)
-        return self._finish_edge_ring_step(rs, ectx, ring, ei, st, target_idx, target_wp, zname, floops, stripes, ok)
+        return run_achievable_edge_step(self, rs, ectx, ring, ei, cur, did_rc, c_pose, zname, floops, stripes, ok)
 
     def _edge_ring_step_or_cancel(self, rs, ectx, ring, ei, zid, z_idx, zname, zone_poly, floops, stripes):
         if self.cancel_ev.is_set():

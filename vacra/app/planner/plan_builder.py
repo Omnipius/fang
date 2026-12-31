@@ -132,12 +132,12 @@ def _order_furniture_loops(raw_floops: list, z: dict, z_mask: np.ndarray, cur_rc
     return order_furniture_loops_opt(raw_floops, z, z_mask, cur_rc, ctx, _snap_floop_pts, _floop_pt_dist, rot_fn=_rotate_closed_loop)
 
 
-def _expand_and_subdivide_edge(pts: list, z_obs_dist: np.ndarray, ctx: dict, ref_xy: tuple = None) -> list:
+def _expand_and_subdivide_edge(pts: list, z_obs_dist: np.ndarray, ctx: dict, ref_xy: tuple = None, zone_nav_mask=None) -> list:
     ws = str(ctx.get("wall_sensor", "right"))
     raw_world = _annotate_edge_corners(_to_world_wps(pts, ctx["h"], ctx["res"], ctx["ox"], ctx["oy"]), ctx["inside_backup_m"], ctx["outside_backup_max_m"], wall_sensor=ws)
-    nav_mask = ctx["edge_safe_tight"]
-    expanded = _expand_kinematic_edge_waypoints(raw_world, z_obs_dist, ctx["solid_obs"], nav_mask, ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"], ctx["kin"], ref_xy=ref_xy)
-    return _subdivide_waypoints_max_step(expanded, max_step_m=1.0, solid_obs=ctx["solid_obs"], nav_mask=nav_mask, res=ctx["res"], ox=ctx["ox"], oy=ctx["oy"], h=ctx["h"], w=ctx["w"], d_half_w=ctx["d_half_w"], wall_sensor=ws)
+    expanded = _expand_kinematic_edge_waypoints(raw_world, z_obs_dist, ctx["solid_obs"], ctx["edge_safe_tight"], ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"], ctx["kin"], ref_xy=ref_xy)
+    subdiv_mask = zone_nav_mask if zone_nav_mask is not None else ctx["edge_safe_tight"]
+    return _subdivide_waypoints_max_step(expanded, max_step_m=1.0, solid_obs=ctx["solid_obs"], nav_mask=subdiv_mask, res=ctx["res"], ox=ctx["ox"], oy=ctx["oy"], h=ctx["h"], w=ctx["w"], d_half_w=ctx["d_half_w"], wall_sensor=ws)
 
 
 def _zone_edge_masks(z: dict, ctx: dict) -> tuple:
@@ -277,8 +277,9 @@ def _emit_zone_paths(z: dict, z_mask, z_edge, floops, z_stripe_pts, state: dict,
     h, w, res, ox, oy = ctx["h"], ctx["w"], ctx["res"], ctx["ox"], ctx["oy"]
     roi = zone_mask_roi(z_mask, h, w, cells_for_m(0.80, res, min_cells=16))
     z_obs_dist = np.maximum(0.0, (_distance_from_obstacles(ctx["raw_obs"], bound_box=roi, max_dist=0.60 / max(0.01, res)) - 0.5) * res)
-    edge_world = _expand_and_subdivide_edge(z_edge, z_obs_dist, ctx, ref_xy=ref_xy)
-    floop_world = [_expand_and_subdivide_edge(fl, z_obs_dist, ctx, ref_xy=loop_ref_xy(fl, ox, oy, h, res)) for fl in floops]
+    zone_edge_nav = ctx["edge_safe_tight"] & _disk_dilation(z_mask, max(1.0, 0.20 / max(0.01, res)))
+    edge_world = _expand_and_subdivide_edge(z_edge, z_obs_dist, ctx, ref_xy=ref_xy, zone_nav_mask=zone_edge_nav)
+    floop_world = [_expand_and_subdivide_edge(fl, z_obs_dist, ctx, ref_xy=loop_ref_xy(fl, ox, oy, h, res), zone_nav_mask=zone_edge_nav) for fl in floops]
     nav_m = ctx["safe_leg"] if ctx.get("has_leg_probes") else ctx["safe"]
     stripe_world = _subdivide_waypoints_max_step(_expand_kinematic_stripe_waypoints(_to_world_wps(z_stripe_pts, h, res, ox, oy)), max_step_m=1.0, solid_obs=ctx["solid_obs"], nav_mask=nav_m, res=res, ox=ox, oy=oy, h=h, w=w, d_half_w=ctx["d_half_w"], wall_sensor=str(ctx.get("wall_sensor", "right")))
     _emit_kin_loop_segments(state, edge_world, "edge", 0, z["id"], ctx)
@@ -303,7 +304,8 @@ def _accum_zone_stats(state: dict, all_edge: list, stripe_world: list, sweep_inf
 def _build_single_zone(z: dict, state: dict, ctx: dict, next_rc=None):
     z_mask, cleanable, edge_cleanable, stripe_cleanable = _zone_edge_masks(z, ctx)
     cells = int(np.count_nonzero(cleanable | edge_cleanable | (ctx["safe_leg"] & z_mask)))
-    if cells == 0:
+    min_reach = min(max(1, int(np.count_nonzero(z_mask)) // 4), area_cells_for_m2(0.15, ctx["res"], min_cells=12))
+    if cells < min_reach:
         return None
     state["total_cleanable_cells"] += cells
     zone_in_rc = state["cur_rc"]

@@ -20,6 +20,8 @@ from local_replan_helpers import (
     roi_bounds_empty,
     trim_chain_pts,
     wrap_angle,
+    zone_reachable_from_pose,
+    zone_with_door_margin,
 )
 from planner.edge_planner import _subdivide_waypoints_max_step
 from planner.grid_routing import (
@@ -290,7 +292,7 @@ def _chain_to_patch_wps(chain: list, roi: dict, start_xy: tuple, goal_xy: tuple,
         return []
     drives = _subdivide_waypoints_max_step(
         _pts_to_drives(pts, goal_xy, zid, zname, phase), max_step_m=1.0,
-        solid_obs=roi["solid_obs"], nav_mask=roi["edge_safe_tight"],
+        solid_obs=roi["solid_obs"], nav_mask=roi["edge_safe_tight"] & zone_with_door_margin(roi),
         res=roi["res"], ox=roi["ox"], oy=roi["oy"], h=roi["h"], w=roi["w"], d_half_w=roi["d_half_w"], wall_sensor=roi.get("wall_sensor", "right"),
     )
     return _insert_patch_rotates(drives, pts, start_xy, zid, zname, phase)
@@ -298,7 +300,7 @@ def _chain_to_patch_wps(chain: list, roi: dict, start_xy: tuple, goal_xy: tuple,
 
 def _pick_route_mask(roi: dict, s_rc: tuple, g_rc: tuple) -> np.ndarray:
     both_in = rc_in_zone(roi, s_rc) and rc_in_zone(roi, g_rc)
-    return (roi["edge_safe_tight"] & roi["zone_sub"]) if both_in else roi["edge_safe_tight"]
+    return roi["edge_safe_tight"] & (roi["zone_sub"] if both_in else zone_with_door_margin(roi))
 
 
 def _pick_arc_anchor(ring: list, ei: int, first_blk: int, pose_xy: tuple) -> tuple:
@@ -488,6 +490,7 @@ def patch_zone_plan_local(
 ):
     """Surgically patch an existing zone plan for localized added obstacles without full plan_coverage."""
     if not _zone_patch_eligible(zp, map_pgm, live_env_pgm, meta): return None
-    poly, zid, zname = zp.get("polygon") or [], zp.get("zone_id", ""), zp.get("zone_name", "")
-    parts = _patch_zone_parts(zp, pose_xy, poly, lane_spacing_m, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname, kin, (wall_clearance_m, edge_clearance_m, leg_clearance_m))
+    poly, zid, zname, clrs = zp.get("polygon") or [], zp.get("zone_id", ""), zp.get("zone_name", ""), (wall_clearance_m, edge_clearance_m, leg_clearance_m)
+    if not zone_reachable_from_pose(pose_xy, poly, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, kin, clrs, build_local_roi_masks): return None
+    parts = _patch_zone_parts(zp, pose_xy, poly, lane_spacing_m, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname, kin, clrs)
     return None if parts is None else _assemble_patched_zp(zp, parts[0], parts[1], parts[2], zid)

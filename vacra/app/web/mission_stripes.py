@@ -26,6 +26,7 @@ from web.mission_stripes_helpers import (
 )
 from web.replan_guard import ReplanGuard
 from web.transit_replan import try_local_fl_replan, try_local_stripe_replan, zone_needs_live_replan
+from web.waypoint_achievability import achievable_chain_blocked_fn, advance_stripe_to_achievable, run_achievable_furn_step
 
 
 def _is_first_try(ctx: dict) -> bool:
@@ -142,8 +143,7 @@ class MissionStripesMixin:
         new_fl, new_st = self._maybe_replan_fl_step(rs, fctx, fl, w_idx, cur, zid, zname, z_idx, zone_poly)
         if new_fl is not None:
             return new_fl, new_st, w_idx, True
-        nxt_idx, ok = self._exec_furniture_wp(rs, fl, w_idx, fctx["f_base"], cur, did_rc, zname)
-        return None, None, nxt_idx, ok
+        return run_achievable_furn_step(self, rs, fctx, fl, w_idx, cur, did_rc, zname)
 
     def _run_one_fl_finish(self, fctx: dict, fl: list, floops: list, stripes: list, new_fl, new_st, ok: bool) -> tuple:
         if not ok:
@@ -184,7 +184,8 @@ class MissionStripesMixin:
         return finish_furn_drive_impl(self, rs, fl, w_idx, t_idx, tw, st, ok, zname)
 
     def _exec_furniture_drive(self, rs: dict, fl: list, w_idx: int, c_pose, did_rc: bool, zname: str):
-        t_idx, via, end_corner = self._chain_straight_drive_run(fl, w_idx, blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=scaled_wp_clr(self, -0.018, 0.07, 0.15)))
+        bfn = achievable_chain_blocked_fn(self, c_pose, scaled_wp_clr(self, -0.018, 0.07, 0.15), scaled_wp_clr(self, -0.048, 0.07, 0.12))
+        t_idx, via, end_corner = self._chain_straight_drive_run(fl, w_idx, blocked_fn=bfn)
         tw = fl[t_idx]
         if t_idx > w_idx and count_step_once(rs, (zname, "furn_chain", id(fl), w_idx, t_idx), t_idx - w_idx):
             with self.lock:
@@ -366,7 +367,8 @@ class MissionStripesMixin:
                 self.wp_index, self.message = rs["step_done"], f"Cleaning {zname} ({rs['step_done']}/{rs['total_steps']})"
 
     def _exec_stripe_drive_chain(self, rs: dict, ctx: dict, stripes: list, idx: int, zname: str, cur: dict, did_rc: bool) -> bool:
-        t_idx, via, _ = self._chain_straight_drive_run(stripes, idx, blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=scaled_wp_clr(self, 0.012, 0.09, 0.18)))
+        bfn = achievable_chain_blocked_fn(self, _cur_xy(cur, stripes[idx]), scaled_wp_clr(self, 0.012, 0.09, 0.18), scaled_wp_clr(self, -0.018, 0.10, 0.15))
+        t_idx, via, _ = self._chain_straight_drive_run(stripes, idx, blocked_fn=bfn)
         tw = stripes[t_idx]
         self._bump_stripe_chain_step(rs, ctx, idx, t_idx, zname, seq_id=id(stripes))
         line_s = None if (did_rc or idx == 0) else (stripes[idx - 1]["x"], stripes[idx - 1]["y"])
@@ -378,15 +380,12 @@ class MissionStripesMixin:
         return self._handle_stripe_result(rs, ctx, st, len(stripes), zname, next_idx=t_idx + 1)
 
     def _exec_stripe_step(self, rs: dict, ctx: dict, stripes: list, z_idx: int, zname: str, cur: dict, did_rc: bool) -> bool:
-        idx, wp = ctx["idx"], stripes[ctx["idx"]]
-        if not ensure_stripe_engaged_impl(self, rs, cur, idx, zname):
-            return False
+        if not ensure_stripe_engaged_impl(self, rs, cur, ctx["idx"], zname): return False
+        idx, did_rc = advance_stripe_to_achievable(self, rs, ctx, stripes, cur, did_rc, zname)
+        if idx >= len(stripes): return True
+        wp = stripes[idx]
         self._prep_stripe_motors_and_idx(rs, ctx, wp, z_idx, zname, cur, seq_id=id(stripes))
-        if wp.get("action") == "rotate":
-            return self._exec_stripe_rotate(rs, ctx, stripes, wp, cur, zname)
-        if self._waypoint_blocked_by_live_env(wp, clearance_m=scaled_wp_clr(self, 0.012, 0.09, 0.18)):
-            return self._advance_stripe_skip(ctx, idx + 1)
-        return self._exec_stripe_drive_chain(rs, ctx, stripes, idx, zname, cur, did_rc)
+        return self._exec_stripe_rotate(rs, ctx, stripes, wp, cur, zname) if wp.get("action") == "rotate" else self._exec_stripe_drive_chain(rs, ctx, stripes, idx, zname, cur, did_rc)
 
     def _handle_stripe_rotate_fault(self, rs: dict, ctx: dict, zname: str) -> bool: return handle_stripe_rotate_fault_impl(self, rs, ctx, zname)
     def _keep_motors_after_rotate(self, rs: dict) -> bool: return self._motors_desired_on or not (rs["vacuum"] or rs["brush"])

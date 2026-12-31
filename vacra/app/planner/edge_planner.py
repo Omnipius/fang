@@ -10,7 +10,7 @@ from planner.edge_planner_helpers import (
     add_mid_if_corner, cand_rot_back_ok, closed_ring_flag, expand_arc_or_nudge,
     in_start_xy, in_yaw_from_delta, maybe_set_mid_wp_yaw, needs_stripe_rotate,
     out_yaw_from_next, reacq_step_check, ring_edge_d_yaw, safe_mid_reengage,
-    sample_arc_pt, subdiv_leg_yaw_update, subdiv_straight_skip,
+    sample_arc_pt, subdiv_chain_valid, subdiv_leg_yaw_update, subdiv_straight_skip,
     try_nudge_out_step, update_best_pull,
 )
 from planner.grid_routing import (
@@ -280,7 +280,7 @@ def _route_subdiv_points(px, py, cx, cy, nav_mask, res, ox, oy, h, w) -> list:
     if _line_clear_on_mask(nav_mask, a_rc, b_rc):
         return [(px, py), (cx, cy)]
     chain = _route_on_mask(nav_mask, a_rc, b_rc)
-    if len(chain) < 2:
+    if not subdiv_chain_valid(nav_mask, chain, res, px, py, cx, cy, _line_clear_on_mask):
         return [(px, py), (cx, cy)]
     return [(px, py)] + [(ox + p[1] * res, oy + (h - 1 - p[0]) * res) for p in chain[1:-1]] + [(cx, cy)]
 

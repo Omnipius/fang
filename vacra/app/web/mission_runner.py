@@ -359,7 +359,9 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
             return False, None, None, False
         if entry_idx is None:
             return None, None, None, True
+        from web.mission_replan_helpers import edge_zone_unusable
         zp, edge_wps, entry_idx = pre.adopt_if_ready(self, rs, zp, z_idx, entry_idx, edge_wps)
+        if edge_zone_unusable(zp, edge_wps, entry_idx): return False, [], [], True
         floops, stripes, ok = self._run_edge_ring(rs, zp, z_idx, edge_wps, entry_idx)
         return True, floops, stripes, ok
 
@@ -416,18 +418,18 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
             return zp, False
         return self._pre_zone_prepare(rs, zp, z_idx)
 
+    def _enter_or_skip_zone(self, rs: dict, zp: dict, z_idx: int, zname: str, edge_wps: list, floops: list, stripes: list) -> bool:
+        if zp.get("_unreachable"): return self._skip_unreachable_zone(rs, zname, edge_wps, floops, stripes)
+        entered, fl_upd, st_upd, ok = self._try_enter_zone(rs, edge_wps, stripes, zname, zp, z_idx)
+        if not ok: return False
+        if fl_upd is not None: floops, stripes = self._effective_floops(rs, fl_upd), st_upd
+        return self._run_zone_body(rs, zp, z_idx, floops, stripes) if entered else self._skip_unreachable_zone(rs, zname, edge_wps, floops, stripes)
+
     def _run_single_zone(self, rs: dict, zp: dict, z_idx: int) -> bool:
         zp, ok = self._prepare_single_zone(rs, zp, z_idx)
-        if not ok:
-            return False
-        zname = zp["zone_name"]
+        if not ok: return False
         edge_wps, floops, stripes = self._zone_inputs(rs, zp)
-        entered, fl_upd, st_upd, ok = self._try_enter_zone(rs, edge_wps, stripes, zname, zp, z_idx)
-        if not ok:
-            return False
-        if fl_upd is not None:
-            floops, stripes = self._effective_floops(rs, fl_upd), st_upd
-        return self._run_zone_body(rs, zp, z_idx, floops, stripes) if entered else self._skip_unreachable_zone(rs, zname, edge_wps, floops, stripes)
+        return self._enter_or_skip_zone(rs, zp, z_idx, zp["zone_name"], edge_wps, floops, stripes)
 
     def _undock_if_needed(self):
         from web.standby_helpers import undock_skip_or_err

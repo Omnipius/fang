@@ -115,3 +115,14 @@ def expand_arc_or_nudge(expanded: list, work_wps: list, i: int, end_idx: int, px
         return
     if i + 1 < end_idx:
         nudge_fn(expanded, work_wps, i, px, py, bx, by, yaw_out, l_out, ctx)
+
+
+def subdiv_chain_valid(nav_mask, chain: list, res: float, px: float, py: float, cx: float, cy: float, line_clear_fn) -> bool:
+    """Reject subdivision routes that cross walls or detour excessively around closed rooms."""
+    if len(chain) < 2:
+        return False
+    pairs = list(zip(chain[:-1], chain[1:]))
+    if not all(line_clear_fn(nav_mask, a, b) for a, b in pairs):
+        return False
+    plen_m = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in pairs) * max(0.01, float(res))
+    return plen_m <= max(3.5, 2.8 * math.hypot(cx - px, cy - py) + 1.5)
