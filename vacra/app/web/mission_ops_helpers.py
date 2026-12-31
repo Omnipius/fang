@@ -77,7 +77,7 @@ def _dijkstra_grid_dist(pgm_p: str, yaml_p: str, ax: float, ay: float, dx: float
     if not _grid_cell_inb(tr, tc, h, arr.shape[1]):
         return None
     dmap = downsample_dijkstra_grid(free, (sr, sc), res, coarse_res=max(0.10, res), targets={(tr, tc)})
-    val = float(dmap[tr, tc])
+    val = float(dmap[tr, tc]) * res
     return val if math.isfinite(val) else None
 
 

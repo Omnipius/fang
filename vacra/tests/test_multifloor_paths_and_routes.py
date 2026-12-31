@@ -250,6 +250,15 @@ class MapYamlMqttAndSafetyTests(unittest.TestCase):
             pgm, yml = _write_wall_map(td)
             d_wall = estimate_dock_return_dist_m([1.0, 1.5], dock_xy=(2.0, 1.5), map_pgm=pgm, map_yaml=yml)
             self.assertGreater(d_wall, 1.15)
+            self.assertLess(d_wall, 3.0)
+            pgm2 = os.path.join(td, "map_2cm.pgm")
+            yml2 = os.path.join(td, "map_2cm.yaml")
+            Image.fromarray(np.full((100, 100), 254, dtype=np.uint8)).save(pgm2)
+            with open(yml2, "w", encoding="utf-8") as fp:
+                fp.write("image: map_2cm.pgm\nresolution: 0.02\norigin: [0.0, 0.0, 0.0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n")
+            d_open = estimate_dock_return_dist_m([0.5, 1.0], dock_xy=(1.5, 1.0), map_pgm=pgm2, map_yaml=yml2)
+            self.assertGreaterEqual(d_open, 0.8)
+            self.assertLessEqual(d_open, 1.3)
 
     def test_cliff_guard_and_configurable_tilt_threshold(self):
         hdr = _read_text(os.path.join(BRIDGE_DIR, "00_header_and_types.h"))
