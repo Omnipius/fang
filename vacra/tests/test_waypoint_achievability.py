@@ -228,6 +228,58 @@ class WaypointAchievabilityTests(unittest.TestCase):
             _, _, end_wi, ok = sr._step_one_fl_wp({"step_done": 0}, {"f_base": 0}, fl[:2], 0, "z", "Kitchen", 0, [])
         self.assertEqual((ok, end_wi), (True, 2))
 
+    def test_stripe_clearance_preserves_passable_leg_corridor_and_skips_blocked_obs(self):
+        # D3-like half_w=0.168 gives stripe clr=0.150m, scan clr=0.138m.
+        seen_clrs = []
+        runner, _ = _make_runner(scan=[], pose=(0.5, 1.0, 0.0))
+
+        def _check_dist(wp, clearance_m=None):
+            seen_clrs.append(clearance_m)
+            # Simulate live obstacle 0.155m from wp 0, 0.085m from wp 1, and 0.300m from wp 2.
+            dist_to_obs = {1.0: 0.155, 1.5: 0.085, 2.0: 0.300}[round(wp["x"], 2)]
+            return dist_to_obs < float(clearance_m)
+
+        runner._waypoint_blocked_by_live_env = _check_dist
+        stripes = [_wp(1.0, 1.0), _wp(1.5, 1.0), _wp(2.0, 1.0)]
+        stripes[0]["phase"] = stripes[1]["phase"] = stripes[2]["phase"] = "stripe"
+        ctx = {"idx": 0, "rec_tries": 0, "snag_tries": 0}
+        with patch("web.waypoint_achievability._ap", return_value={}):
+            nxt, did_rc = wa.advance_stripe_to_achievable(runner, {"step_done": 0}, ctx, stripes, {"amcl": [0.5, 1.0, 0.0]}, False, "Dining")
+        self.assertEqual((nxt, did_rc), (0, False))
+        self.assertAlmostEqual(seen_clrs[0], 0.150, places=3)
+        self.assertTrue(all(c <= 0.150 + 1e-9 for c in seen_clrs if c is not None))
+
+        # Starting at truly blocked wp (0.085m clearance) skips ahead to wp 2.
+        ctx2 = {"idx": 1, "rec_tries": 0, "snag_tries": 0}
+        with patch("web.waypoint_achievability._ap", return_value={}):
+            nxt2, did_rc2 = wa.advance_stripe_to_achievable(runner, {"step_done": 0}, ctx2, stripes, {"amcl": [0.5, 1.0, 0.0]}, False, "Dining")
+        self.assertEqual((nxt2, did_rc2), (2, True))
+
+    def test_shifted_static_and_live_small_legs_do_not_falsely_seal_reachability(self):
+        with tempfile.TemporaryDirectory() as td:
+            res, h, w = 0.02, 100, 100
+            base = np.full((h, w), 0, dtype=np.uint8)
+            base[5:95, 5:95] = 254
+            # Static chair leg pair leaving a 0.30m gap (cols 42..43 and 59..60).
+            base[48:50, 42:44] = 0
+            base[48:50, 59:61] = 0
+            # Live map shifts both legs 3 cols (6cm) right; old positions are now free (254).
+            live = np.full((h, w), 0, dtype=np.uint8)
+            live[5:95, 5:95] = 254
+            live[48:50, 45:47] = 0
+            live[48:50, 62:64] = 0
+            map_pgm = os.path.join(td, "map.pgm")
+            live_pgm = os.path.join(td, "map_live_plan.pgm")
+            Image.fromarray(base, "L").save(map_pgm, format="PPM")
+            Image.fromarray(live, "L").save(live_pgm, format="PPM")
+            meta = {"resolution": res, "origin": [0.0, 0.0, 0.0], "width": w, "height": h}
+            ap = {"map_pgm": map_pgm, "live_env_pgm": live_pgm}
+            runner, _ = _make_runner(meta=meta, scan=[], pose=(1.08, 0.40, 0.0))
+            with patch("web.waypoint_achievability._ap", return_value=ap):
+                checker = wa.AchievabilityChecker(runner, (1.08, 0.40), clearance_m=0.14, scan_clr_m=0.12)
+            # Center of shifted gap (col 54 -> x=1.08, row 49 -> y=1.00) must remain reachable.
+            self.assertTrue(checker.is_achievable(_wp(1.08, 1.00)))
+
 
 if __name__ == "__main__":
     unittest.main()

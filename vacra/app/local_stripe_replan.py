@@ -16,7 +16,10 @@ from local_replan import (
     roi2w,
     w2roi,
 )
-from local_stripe_replan_helpers import sample_run_pts_with_perp, select_run_patch_nav, step_recentered_subrun
+from local_stripe_replan_helpers import (
+    filter_patched_subruns, reachable_subrun_mask, sample_run_pts_with_perp,
+    select_run_patch_nav, step_recentered_subrun,
+)
 from planner.edge_planner import _expand_kinematic_stripe_waypoints, _subdivide_waypoints_max_step
 from planner.grid_routing import _disk_dilation, _line_clear_on_mask, _route_on_mask
 from planner.stripe_planner import _plan_stripes_for_angle
@@ -240,6 +243,8 @@ def _patch_affected_run(run: list, roi: dict, zid: str, zname: str, next_rid: in
     drives = [w for w in run if w.get("action", "drive") == "drive"]
     nav = select_run_patch_nav(drives, roi, _sample_run_pts, w2roi)
     subs = _bridge_safe_subruns(_split_safe_subruns(drives, roi, nav=nav), roi, base_nav=nav)
+    reach = reachable_subrun_mask(nav, roi, pose_xy, w2roi)
+    subs = filter_patched_subruns(subs, roi, reach, w2roi, _pts_len_m)
     out, cur_xy = [], pose_xy
     for sub in subs:
         cur_xy = _append_subrun_wps(out, sub, zid, zname, next_rid, tracker, cur_xy)

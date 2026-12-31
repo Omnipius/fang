@@ -18,6 +18,7 @@ from web.mission_phases_helpers import (
 )
 from web.paths import active_paths as _ap
 from web.transit_replan import _runner_kin
+from web.waypoint_achievability_helpers import cached_live_diff_masks
 
 _CACHE_LOCK = threading.Lock()
 _BASE_CACHE = OrderedDict()
@@ -199,15 +200,6 @@ def _build_scan_occ_mask(novel_pts: list, shape: tuple, meta_t: tuple, min_hits:
     return (cnt > 0) & (_box_sum_5x5(cnt) >= max(1, int(min_hits)))
 
 
-def _live_diff_masks(base_arr: np.ndarray, live_arr):
-    if live_arr is None:
-        empty = np.zeros(base_arr.shape, dtype=bool)
-        return empty, empty
-    live_added = (base_arr >= 100) & (live_arr < 100)
-    live_cleared = ((base_arr < 230) & (live_arr >= 230)) | (live_arr == 255)
-    return live_added, live_cleared
-
-
 def _snap_pose_rc(nav_mask: np.ndarray, pose_xy: tuple, meta_t: tuple):
     res, ox, oy = meta_t
     rc = _world_to_rc(float(pose_xy[0]), float(pose_xy[1]), res, ox, oy, nav_mask.shape[0])
@@ -255,7 +247,7 @@ def _get_reach_ctx(runner, pose_xy, scan_pts: list, min_scan_hits: int):
         return list(scan_pts), None, meta_t
     novel_pts = _filter_novel_scan_pts(scan_pts, wall_dil, meta_t)
     live_arr, live_sig = _load_live_arr(ap.get("live_env_pgm", ""), base_arr.shape)
-    live_added, live_cleared = _live_diff_masks(base_arr, live_arr)
+    live_added, live_cleared = cached_live_diff_masks(base_arr, live_arr, meta_t[0], base_sig, live_sig)
     scan_occ = _build_scan_occ_mask(novel_pts, base_arr.shape, meta_t, min_scan_hits)
     reach = _reach_if_barrier(runner, base_arr, live_added, live_cleared, scan_occ, meta_t, pose_xy, base_sig, live_sig)
     return novel_pts, reach, meta_t
@@ -373,7 +365,7 @@ def _furn_clrs(runner) -> tuple:
 
 
 def _stripe_clrs(runner) -> tuple:
-    return scaled_wp_clr(runner, 0.012, 0.09, 0.18), scaled_wp_clr(runner, -0.018, 0.10, 0.15)
+    return scaled_wp_clr(runner, -0.018, 0.08, 0.145), scaled_wp_clr(runner, -0.030, 0.08, 0.130)
 
 
 def achievable_chain_blocked_fn(runner, c_pose, clearance_m: float, scan_clr_m: float):

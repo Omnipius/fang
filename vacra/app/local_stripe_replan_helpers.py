@@ -5,7 +5,7 @@
 import math
 import numpy as np
 
-from planner.grid_routing import _disk_dilation, _line_clear_on_mask
+from planner.grid_routing import _disk_dilation, _keep_reachable_component, _line_clear_on_mask, _nearest_true_rc
 
 
 def _seg_unit_perp(a: dict, b: dict) -> tuple:
@@ -107,3 +107,47 @@ def step_recentered_subrun(subs: list, cur: list, roi: dict, nav: np.ndarray, sa
     if cur:
         flush_fn(subs, cur)
     return []
+
+
+def _in_roi_bounds(nav: np.ndarray, pr: int, pc: int) -> bool:
+    return 0 <= pr < nav.shape[0] and 0 <= pc < nav.shape[1]
+
+
+def _pose_rc_in_roi(roi: dict, nav: np.ndarray, pose_xy, w2roi_fn):
+    if pose_xy is None or nav is None or not np.any(nav):
+        return None
+    pr, pc = w2roi_fn(roi, float(pose_xy[0]), float(pose_xy[1]))
+    return (pr, pc) if _in_roi_bounds(nav, pr, pc) else None
+
+
+def reachable_subrun_mask(nav: np.ndarray, roi: dict, pose_xy, w2roi_fn, max_snap_m: float = 0.35) -> np.ndarray:
+    """Return nav restricted to the component reachable from pose_xy, or nav if pose is outside/unsnapped."""
+    rc = _pose_rc_in_roi(roi, nav, pose_xy, w2roi_fn)
+    if rc is None:
+        return nav
+    snap = _nearest_true_rc(nav, rc)
+    if snap is None or math.hypot(snap[0] - rc[0], snap[1] - rc[1]) * float(roi["res"]) > max_snap_m:
+        return nav
+    return _keep_reachable_component(nav, snap)
+
+
+def subrun_reachable_on_mask(sub: list, roi: dict, reach_mask: np.ndarray, w2roi_fn) -> bool:
+    """Return True when start, midpoint, and end of sub all sit on reach_mask."""
+    if not sub:
+        return False
+    checks = (sub[0], sub[len(sub) // 2], sub[-1])
+    return all(_rc_free(reach_mask, *w2roi_fn(roi, pt[0], pt[1])) for pt in checks)
+
+
+def _keep_patched_subrun(sub: list, was_split: bool, roi: dict, reach_mask: np.ndarray, w2roi_fn, pts_len_fn, min_split_m: float) -> bool:
+    if was_split and pts_len_fn(sub) < min_split_m:
+        return False
+    return subrun_reachable_on_mask(sub, roi, reach_mask, w2roi_fn)
+
+
+def filter_patched_subruns(subs: list, roi: dict, reach_mask: np.ndarray, w2roi_fn, pts_len_fn, min_split_m: float = 0.40) -> list:
+    """Drop unreachable subruns and tiny unbridgeable split stubs left on opposite sides of an obstacle."""
+    if not subs:
+        return []
+    was_split = len(subs) >= 2
+    return [s for s in subs if _keep_patched_subrun(s, was_split, roi, reach_mask, w2roi_fn, pts_len_fn, min_split_m)]

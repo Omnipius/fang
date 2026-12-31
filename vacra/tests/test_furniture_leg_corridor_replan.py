@@ -18,6 +18,7 @@ if APP_DIR not in sys.path:
 import local_replan as lr
 from local_replan_helpers import _compute_full_split
 from local_stripe_replan import patch_stripes_local
+from local_stripe_replan_helpers import filter_patched_subruns, reachable_subrun_mask
 from planner.live_map_prep import _drop_stale_shifted_legs, _merge_live_env
 
 
@@ -157,6 +158,29 @@ class FurnitureLegCorridorReplanTests(unittest.TestCase):
             ys = [w["y"] for w in patched_w if w.get("action", "drive") == "drive"]
             # Must NOT jump straight across the sealed solid wall (no single segment crossing y=1.0..1.4).
             self.assertTrue(any(abs(b - a) > 0.30 for a, b in zip(ys[:-1], ys[1:])) or len(ys) < 4)
+
+    def test_filter_patched_subruns_drops_unreachable_and_short_split_stubs(self):
+        nav = np.ones((100, 100), dtype=bool)
+        # Solid horizontal divider seals rows 45..55.
+        nav[45:55, :] = False
+        roi = {"h": 100, "w": 100, "res": 0.02, "ox": 0.0, "oy": 0.0}
+        reach = reachable_subrun_mask(nav, roi, (0.5, 0.4), lr.w2roi)
+        # Bottom half (y < 0.90) is reachable; top half (y > 1.10) is sealed off.
+        len_fn = lambda pts: sum(((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5 for a, b in zip(pts[:-1], pts[1:]))
+        single_short = [[(0.5, 0.30), (0.5, 0.55)]]  # 0.25m, intact single run
+        self.assertEqual(len(filter_patched_subruns(single_short, roi, reach, lr.w2roi, len_fn)), 1)
+
+        split_stubs = [
+            [(0.5, 0.30), (0.5, 0.55)],  # 0.25m stub on reachable side -> drop
+            [(1.5, 0.30), (1.5, 0.55)],  # 0.25m stub on reachable side -> drop
+            [(0.5, 1.25), (0.5, 1.85)],  # 0.60m on unreachable side -> drop
+            [(1.0, 0.20), (1.0, 0.75)],  # 0.55m on reachable side -> keep
+        ]
+        kept = filter_patched_subruns(split_stubs, roi, reach, lr.w2roi, len_fn)
+        self.assertEqual(kept, [[(1.0, 0.20), (1.0, 0.75)]])
+
+        # Pose far outside ROI leaves nav unfiltered.
+        self.assertIs(reachable_subrun_mask(nav, roi, (9.0, 9.0), lr.w2roi), nav)
 
 
 if __name__ == "__main__":
