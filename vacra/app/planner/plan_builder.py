@@ -34,6 +34,7 @@ from planner.pocket_planner import _bbox_slice, _plan_leg_maze_probes, _plan_poc
 from planner.ring_cleaner import _extract_edge_loops, _extract_furniture_loops, _find_edge_entry, _rotate_closed_loop
 from planner.stripe_planner import _room_orthogonal_angles
 from planner.sweep_subdivider import _reverse_runs, plan_subdivided_stripes
+from planner.sweep_trim_helpers import compute_edge_sweep_inset_m, trim_ordered_runs_against_covered
 from planner.zone_order import _zone_mask as _get_zone_mask, find_zone_doorway_rc, order_zones_optimal
 
 EDGE_SWEEP_INSET_FRAC = 0.76
@@ -145,9 +146,11 @@ def _zone_edge_masks(z: dict, ctx: dict) -> tuple:
     cleanable = ctx["safe"] & z_mask
     z_inset, div_band = compute_divider_inset_mask(z_mask, ctx["edge_safe_walls"], ctx["lane_spacing_m"], ctx["res"])
     ctx["edge_tighten"] = {**ctx["edge_tighten"], "div_band": div_band}
-    edge_cleanable = resolve_edge_stripe_mask(ctx["edge_safe_tight"] & z_inset, ctx["edge_safe_walls"] & z_inset)
-    ec_stripe = resolve_edge_stripe_mask(ctx["edge_safe_rect"] & z_inset, ctx["edge_safe_walls"] & z_inset)
-    inset = max(1, int(round(EDGE_SWEEP_INSET_FRAC * ctx["lane_spacing_m"] / ctx["res"])))
+    wall_edge = ctx["edge_safe_walls"] & z_inset
+    edge_cleanable = resolve_edge_stripe_mask(ctx["edge_safe_tight"] & z_inset, wall_edge)
+    ec_stripe = resolve_edge_stripe_mask(ctx["edge_safe_rect"] & z_inset, wall_edge)
+    ctx["ec_stripe"] = ec_stripe
+    inset = max(1, int(round(compute_edge_sweep_inset_m(ctx["kin"], ctx["d_half_w"], ctx["lane_spacing_m"]) / ctx["res"])))
     return z_mask, cleanable, edge_cleanable, resolve_stripe_cleanable(ec_stripe, cleanable, ctx["perimeter_pass"], inset, _box_erosion)
 
 
@@ -249,17 +252,24 @@ def _plan_post_probe_pockets(covered, cleanable, chosen: dict, probe_clusters: l
     return filter_pockets_by_cleanable_gain(raw, covered, cleanable, res, brush_half_w, 0.055, _bbox_slice, _stamp_polyline)
 
 
+def _effective_stripe_mask(stripe_cleanable, cleanable, edge_cov, ec_s):
+    base = (ec_s & cleanable) if ec_s is not None else cleanable
+    return stripe_cleanable | (base & (~edge_cov))
+
+
 def _plan_zone_sweeps(z: dict, z_mask, cleanable, edge_cleanable, stripe_cleanable, z_edge, floops, cur_rc: tuple, ctx: dict, next_rc=None) -> tuple:
     h, w, res, ox, oy = ctx["h"], ctx["w"], ctx["res"], ctx["ox"], ctx["oy"]
-    covered, angles = np.zeros((h, w), dtype=bool), _room_orthogonal_angles(z["polygon"], res, ox, oy, h)
-    chosen = _choose_zone_stripes(stripe_cleanable, z, z_mask, cur_rc, next_rc, ctx)
-    _stamp_loops_and_runs(covered, chosen.get("runs") or [], [z_edge] + floops, res=res, brush_half_w=ctx.get("brush_half_w", 0.140))
+    edge_cov, angles = np.zeros((h, w), dtype=bool), _room_orthogonal_angles(z["polygon"], res, ox, oy, h)
+    _stamp_loops_and_runs(edge_cov, [], [z_edge] + floops, res=res, brush_half_w=ctx.get("brush_half_w", 0.140))
+    chosen = _choose_zone_stripes(_effective_stripe_mask(stripe_cleanable, cleanable, edge_cov, ctx.get("ec_stripe")), z, z_mask, cur_rc, next_rc, ctx)
+    covered = edge_cov.copy()
+    _stamp_loops_and_runs(covered, chosen.get("runs") or [], [], res=res, brush_half_w=ctx.get("brush_half_w", 0.140))
     pocket_runs = _plan_zone_pockets(covered, edge_cleanable, cleanable, chosen, angles, cur_rc, ctx)
     probe_clusters = filter_and_cluster_leg_probes(_plan_leg_maze_probes(ctx["safe_leg"], z_mask, ctx["small_obs"], covered, angles, cur_rc, res=res), ctx["safe_leg"], z_mask, covered, cur_rc, res=res)
     extra_pockets = _plan_post_probe_pockets(covered, cleanable, chosen, probe_clusters, angles, cur_rc, ctx)
     if extra_pockets:
         pocket_runs = list(pocket_runs) + extra_pockets
-    ordered_runs = _collect_zone_runs(chosen, pocket_runs, probe_clusters, z_mask, cur_rc, next_rc, ctx)
+    ordered_runs = trim_ordered_runs_against_covered(_collect_zone_runs(chosen, pocket_runs, probe_clusters, z_mask, cur_rc, next_rc, ctx), edge_cov, res, ctx["kin"], _stamp_polyline)
     ctx["has_leg_probes"] = bool(probe_clusters)
     sweep_info = {"angle_deg": chosen["angle_deg"], "num_runs": len(ordered_runs), "u_turns": max(0, len(ordered_runs) - 1), "diversion_turns": int(chosen.get("diversion_turns", 0)), "leg_probe_count": sum(len(cl) for cl in probe_clusters), "subzone_count": int(chosen.get("subzone_count", 1))}
     z_stripe_pts = _build_stripe_pts(ordered_runs, z, ctx)
